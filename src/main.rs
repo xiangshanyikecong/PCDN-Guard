@@ -930,6 +930,10 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
     let mut done: Vec<enforce::throttle::Target> = Vec::new();
     let mut released: Vec<enforce::throttle::Target> = Vec::new();
     let mut ok = 0usize;
+    // Every refusal, kept rather than only printed: a command that touched none of the pids it was
+    // given has not produced the state the operator asked for, and a script reading the exit code
+    // cannot see that in a line already scrolled past.
+    let mut errs: Vec<String> = Vec::new();
     for p in &pids {
         if off {
             // A release is written against the record, not against a fresh read of the process: the
@@ -950,8 +954,11 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
             if rel.clean() {
                 ok += 1;
                 released.extend(rel.done);
-            } else if let Some((_, e)) = rel.failed.first() {
-                eprintln!("[throttle] pid {p}: {e}");
+            } else {
+                for (pid, e) in &rel.failed {
+                    eprintln!("[throttle] pid {pid}: {e}");
+                    errs.push(format!("pid {pid}: {e}"));
+                }
             }
             continue;
         }
@@ -962,7 +969,10 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
                 ok += 1;
                 done.push(applied);
             }
-            Err(e) => eprintln!("[throttle] pid {p}: {e}"),
+            Err(e) => {
+                eprintln!("[throttle] pid {p}: {e}");
+                errs.push(format!("pid {p}: {e}"));
+            }
         }
     }
     // The record has to survive before the change is worth keeping. A process left at IDLE with no
@@ -1005,10 +1015,25 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
             None => println!("  pid {p}: priority unreadable (gone or protected)"),
         }
     }
+    let left = errs.len();
+    let total = pids.len();
+    let detail = errs.join("; ");
     if off {
+        if left > 0 {
+            return Err(anyhow::anyhow!(t!(
+                "{left}/{total} 个 pid 未能恢复：{detail}；记录已保留，可稍后重试或 `unblock-all`",
+                "{left} of {total} pid(s) were not released: {detail}; their rows stay in the ledger, retry or run `unblock-all`"
+            )));
+        }
         return Ok(());
     }
     let Some(e) = record_err else {
+        if left > 0 {
+            return Err(anyhow::anyhow!(t!(
+                "{left}/{total} 个 pid 未能限流：{detail}",
+                "{left} of {total} pid(s) were not throttled: {detail}"
+            )));
+        }
         println!("priority drops to IDLE and the process stops claiming the machine; a bandwidth cap needs the tunnel shaper");
         return Ok(());
     };
