@@ -53,6 +53,14 @@ pub fn path() -> Option<PathBuf> {
     Some(w.join("System32").join("drivers").join("etc").join("hosts"))
 }
 
+/// The single key form for an endpoint: exactly what [`apply`] commits into the region, so a caller
+/// that holds a domain between calls must store it through this function too. A rule spelling like
+/// `Node.Example.com` compared against a hold kept under the writer's lowercased key misses, and
+/// the miss reinstalls an entry "Restore all" had just taken out.
+pub fn canonical(domain: &str) -> String {
+    domain.trim().to_ascii_lowercase()
+}
+
 /// A single hostname token: anything looser could smuggle a line into a file the whole
 /// machine reads, which is a far better privilege-escalation target than any PCDN node.
 pub fn valid(d: &str) -> bool {
@@ -176,10 +184,20 @@ fn strip(text: &[u8]) -> Option<Vec<u8>> {
 /// the same write access as editing hosts does, so the lock can never refuse an edit the operator
 /// could otherwise make, and it never leaves state in a directory nobody thinks to clean.
 fn edit_lock(file: &Path) -> anyhow::Result<crate::win::FileLock> {
-    crate::win::FileLock::acquire(file, Duration::from_secs(5)).map_err(|e| {
-        // Every refusal here is about a writer that is still working: its lock goes away when it
-        // finishes, so the edit is worth another window rather than a closed lever.
-        anyhow::Error::new(Conflict(e.to_string()))
+    crate::win::FileLock::try_acquire(file, Duration::from_secs(5)).map_err(|busy| {
+        let msg = crate::win::FileLock::busy_text(file, &busy);
+        match busy {
+            // A writer that is still working: its lock goes away when it finishes, so the edit is
+            // worth another window rather than a closed lever.
+            crate::win::LockBusy::Reentrant | crate::win::LockBusy::Held(_) => {
+                anyhow::Error::new(Conflict(msg))
+            }
+            // The sidecar itself could not be opened (an ACL on the directory, a gone path).
+            // Marking that a conflict had `guard.rs` retry it as "temporary": every window burned
+            // the full five-second deadline and logged the same permanent failure forever, with
+            // the lever never closed. Surfaced as a plain error so the caller closes it.
+            crate::win::LockBusy::Io(_) => anyhow::anyhow!(msg),
+        }
     })
 }
 
@@ -367,7 +385,7 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
     let mut report = Report::default();
     let mut have = domains(&text);
     for d in add {
-        let d = d.trim().to_ascii_lowercase();
+        let d = canonical(d);
         if !valid(&d) {
             if d.starts_with("*.") && valid(&d[2..]) {
                 // A suffix needs the DNS layer; writing the apex alone would look like it worked.
@@ -430,7 +448,7 @@ fn backup(file: &Path) -> anyhow::Result<Option<PathBuf>> {
 pub fn remove(file: &Path, drop: &[String]) -> anyhow::Result<usize> {
     let _lock = edit_lock(file)?;
     let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
-    let gone: Vec<String> = drop.iter().map(|d| d.trim().to_ascii_lowercase()).collect();
+    let gone: Vec<String> = drop.iter().map(|d| canonical(d)).collect();
     let have = domains(&text);
     let keep: Vec<String> = have.iter().filter(|d| !gone.contains(d)).cloned().collect();
     let removed = gone.iter().filter(|d| have.contains(d)).count();
@@ -450,13 +468,18 @@ pub fn remove(file: &Path, drop: &[String]) -> anyhow::Result<usize> {
     Ok(removed)
 }
 
-/// Take the whole region out. The backup is left in place for the operator to diff or restore.
-pub fn clear(file: &Path) -> anyhow::Result<usize> {
+/// Take the whole region out, and say which names came with it. The backup is left in place for the
+/// operator to diff or restore.
+///
+/// The caller needs the names, not the count: an entry an earlier run wrote is in this region but in
+/// no live `sunk` set, and a release that holds back only the names it knows about lets the next
+/// window reinstall the ones it did not.
+pub fn clear(file: &Path) -> anyhow::Result<Vec<String>> {
     let _lock = edit_lock(file)?;
     let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
-    let gone = domains(&text).len();
-    if gone == 0 && locate(&text).is_none() {
-        return Ok(0);
+    let gone = domains(&text);
+    if gone.is_empty() && locate(&text).is_none() {
+        return Ok(Vec::new());
     }
     let next = strip(&text).unwrap_or_else(|| text.clone());
     if commit(file, &text, &next)? == Written::BitPending {
@@ -482,8 +505,9 @@ pub fn is_ours_bytes(text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at, remove,
-        restore_bit, splice, strip, valid, write_back, Conflict, Written, BEGIN, END, SINK4,
+        apply, canonical, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at,
+        remove, restore_bit, splice, strip, valid, write_back, Conflict, Written, BEGIN, END,
+        SINK4,
     };
     use std::path::Path;
 
@@ -541,13 +565,46 @@ mod tests {
         let f = tmp("hosts2");
         std::fs::write(&f, before.clone()).unwrap();
         apply(&f, &["p2p.qq.com".to_string()]).unwrap();
-        assert_eq!(clear(&f).unwrap(), 1);
+        assert_eq!(clear(&f).unwrap(), vec!["p2p.qq.com".to_string()]);
         assert_eq!(
             std::fs::read(&f).unwrap(),
             before,
             "clear did not restore the file"
         );
-        assert_eq!(clear(&f).unwrap(), 0, "a second clear found work again");
+        assert!(
+            clear(&f).unwrap().is_empty(),
+            "a second clear found work again"
+        );
+        cleanup(&f);
+    }
+
+    #[test]
+    fn clear_names_an_entry_it_never_applied() {
+        // A row written by an earlier run, or by hand inside our markers, is still removed by this
+        // clear. The caller holds names back from the next window, so a count would hide it and the
+        // same entry would go straight back in.
+        let f = tmp("hosts-foreign");
+        let mut text = stock();
+        text.extend(
+            format!("{BEGIN}\r\n127.0.0.1\told.example.com\r\n0.0.0.0\tnode.example.com\r\n")
+                .into_bytes(),
+        );
+        text.extend(format!("{END}\r\n").into_bytes());
+        std::fs::write(&f, &text).unwrap();
+        let gone = clear(&f).unwrap();
+        assert_eq!(
+            gone,
+            vec![
+                "node.example.com".to_string(),
+                "old.example.com".to_string()
+            ],
+            "clear reported a different set than it took out"
+        );
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "clear left a row behind"
+        );
         cleanup(&f);
     }
 
@@ -654,7 +711,7 @@ mod tests {
         assert_eq!(strip(&text), None);
         let f = tmp("hosts-quote");
         std::fs::write(&f, &text).unwrap();
-        assert_eq!(clear(&f).unwrap(), 0);
+        assert!(clear(&f).unwrap().is_empty());
         assert_eq!(std::fs::read(&f).unwrap(), text, "clear ate the file");
         cleanup(&f);
     }
@@ -797,6 +854,65 @@ mod tests {
         std::fs::write(&f, stock()).unwrap();
         std::fs::write(crate::win::FileLock::sidecar(&f), "4294967295").unwrap();
         assert!(edit_lock(&f).is_ok(), "a phantom pid blocked the edit");
+        cleanup(&f);
+    }
+
+    /// A sidecar that cannot be opened at all is not a writer that
+    /// will finish. Parked as a `Conflict`, `guard.rs` kept the lever open and burned the full
+    /// lock deadline on the same permanent failure every window.
+    ///
+    /// A directory stands in for an un-openable path: `CreateFileW` refuses it with access denied
+    /// (not a sharing violation), which is exactly the shape of a locked-out hosts directory.
+    #[test]
+    fn a_sidecar_that_cannot_be_opened_is_not_a_conflict() {
+        let f = tmp("hosts-lockio");
+        std::fs::write(&f, stock()).unwrap();
+        let sidecar = crate::win::FileLock::sidecar(&f);
+        std::fs::create_dir_all(&sidecar).unwrap();
+        let err = apply(&f, &["a.com".to_string()]).unwrap_err();
+        assert!(
+            err.downcast_ref::<Conflict>().is_none(),
+            "an un-openable sidecar was parked as retryable: {err}"
+        );
+        std::fs::remove_dir(&sidecar).unwrap();
+        cleanup(&f);
+    }
+
+    /// The other half of that split: a refusal caused by a writer that is still working — here
+    /// answered as `Reentrant` before `CreateFileW` — must stay a `Conflict` so the next window
+    /// retries it.
+    #[test]
+    fn a_live_writer_still_reads_as_a_conflict() {
+        let f = tmp("hosts-conflict");
+        std::fs::write(&f, stock()).unwrap();
+        let held = edit_lock(&f).unwrap();
+        let err = apply(&f, &["a.com".to_string()]).unwrap_err();
+        assert!(
+            err.downcast_ref::<Conflict>().is_some(),
+            "a busy file stopped being retryable: {err}"
+        );
+        drop(held);
+        cleanup(&f);
+    }
+
+    /// The region keys every endpoint through
+    /// [`canonical`], so a caller that holds and compares the same form can never miss its own
+    /// entry because a rule spelled it differently.
+    #[test]
+    fn the_writer_key_survives_a_mixed_case_spelling() {
+        assert_eq!(canonical(" Node.Example.com "), "node.example.com");
+        let f = tmp("hosts-key");
+        std::fs::write(&f, stock()).unwrap();
+        apply(&f, &["Node.Example.com".to_string()]).unwrap();
+        let r = apply(&f, &["NODE.EXAMPLE.COM".to_string()]).unwrap();
+        assert!(
+            r.added.is_empty(),
+            "the same endpoint re-landed under a new spelling"
+        );
+        assert_eq!(
+            domains(&std::fs::read(&f).unwrap()),
+            vec![canonical("Node.Example.com")]
+        );
         cleanup(&f);
     }
 

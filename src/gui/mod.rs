@@ -19,6 +19,7 @@ use egui::{
 use egui_plot::{uniform_grid_spacer, Corner, Legend, Line, Plot, PlotPoints};
 
 use crate::config::Config;
+use crate::enforce::hosts;
 use crate::guard::{Engine, Kind, Panel as EnginePanel, ProcRow};
 use crate::i18n::{self, Lang};
 use crate::score::Mode;
@@ -476,7 +477,8 @@ fn engine_loop(
         };
         // A throttle or a block that has not been persisted yet is one closed window away from
         // being unrecoverable, so flush every window rather than only on exit.
-        eng.report_state(eng.flush_state());
+        let closing = eng.flush_state();
+        eng.report_state(closing);
         let mut g = lock(&shared);
         for l in lines {
             g.log.push_back(Entry {
@@ -548,17 +550,7 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<Reply> {
         }
         Cmd::Dry(d) => {
             eng.set_dry(d);
-            Reply::line(
-                Kind::Info,
-                if d {
-                    t!(
-                        "已开启演练 — 引擎只报告、不自行处置，但手动恢复仍会真的生效",
-                        "dry run on — the engine reports instead of acting, but Release still takes effect"
-                    )
-                } else {
-                    t!("已关闭演练 — 开始执行处置", "dry run off — enforcing")
-                },
-            )
+            Reply::line(Kind::Info, dry_notice(d))
         }
         Cmd::Lang(l) => {
             // `set_lang` puts its own confirmation in the engine's queue.
@@ -604,13 +596,26 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<Reply> {
 /// but `--config` and a hand-typed path can point at a folder nobody made yet, and a bare
 /// `File::create` error would then read as a permissions problem. The bytes land through a staged
 /// rename beside the target, so a write that dies halfway — a full disk is the usual one — leaves
-/// the previous file intact and parseable instead of truncated. The engine thread is the only
-/// caller, so the staging name is never raced inside a run.
+/// the previous file intact and parseable instead of truncated. The staging name is unique per
+/// call, so two GUI processes saving the same path cannot rename each other's bytes and report
+/// success for a file that holds the other one's settings.
 fn write_config(path: &Path, json: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
     replace_atomic(path, json.as_bytes())
+}
+
+/// Splits the manual-cut input into endpoints keyed the way the hosts writer commits them. A
+/// spelling like `Node.Example.com` must produce `node.example.com` here: the engine holds sinks
+/// and restores under the writer's key, and a raw-cased hand cut would sit in the file under one
+/// name while the holds remembered another.
+fn endpoint_tokens(input: &str) -> Vec<String> {
+    input
+        .split([',', ' ', '\n', ';'])
+        .map(hosts::canonical)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// Append one line the UI triggered, outside of a measurement window, and hand the panel back in
@@ -762,6 +767,29 @@ fn restore_all_hint() -> String {
          goes quiet. the domains this command cleared out of hosts stay cleared the same way: the \
          engine remembers the endpoints it removed, so the next window cannot sinkhole them back until \
          the mode changes or that family stops being judged on its own."
+    )
+}
+
+/// What the rehearsal switch promises. "Report only" describes what the scorer does on its own; the
+/// controls the operator presses are carried out for real either way, and an endpoint named by hand is
+/// one of them. Leaving that half unsaid made a dry run look inert while the hosts file was being edited.
+fn dry_notice(on: bool) -> String {
+    if on {
+        t!(
+            "已开启演练 — 引擎只报告、不自行处置；手动恢复和你亲手填写的域名截断仍会真的写入",
+            "dry run on — the engine reports instead of acting, but Release and a domain you name by \
+             hand are still written for real"
+        )
+    } else {
+        t!("已关闭演练 — 开始执行处置", "dry run off — enforcing")
+    }
+}
+
+/// The same promise, where an empty action list would otherwise read as "nothing works right now".
+fn dry_idle_notice() -> String {
+    t!(
+        "演练模式 —— 引擎不会自行处置；手动恢复和手填的域名截断仍然生效",
+        "dry run — the engine acts on nothing by itself; Release and a domain you name by hand still act"
     )
 }
 
@@ -1219,10 +1247,7 @@ fn nice_axis_step(span: f64) -> f64 {
 fn acted(ui: &mut Ui, p: &Palette, a: &mut App, panel: &EnginePanel) {
     if panel.acted.is_empty() {
         let idle = if panel.dry {
-            t!(
-                "演练模式 —— 引擎不会自行处置；手动恢复仍然生效",
-                "dry run — the engine acts on nothing by itself; Release still acts"
-            )
+            dry_idle_notice()
         } else {
             t!("当前没有进程被处置", "nothing is being enforced right now")
         };
@@ -1609,13 +1634,7 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
                     .add_sized([140.0, 30.0], Button::new(t!("写入 hosts", "Add to hosts")))
                     .clicked()
                 {
-                    let doms: Vec<String> = a
-                        .endpoint_input
-                        .split([',', ' ', '\n', ';'])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| s.to_lowercase())
-                        .collect();
+                    let doms = endpoint_tokens(&a.endpoint_input);
                     if doms.is_empty() {
                         a.toast = Some((t!("没有需要截断的域名", "nothing to cut"), Kind::Fail));
                     } else {
@@ -2065,9 +2084,11 @@ fn toast(ctx: &egui::Context, p: &Palette, msg: String, kind: Kind) {
 #[cfg(test)]
 mod tests {
     use super::{
-        armed_matches, close_outcome, lock, pending_mode, restore_all_hint, save_bounced,
-        save_needs_confirm, write_config, App, Armed, Cmd, Refused, Shared, CONFIRM_TTL,
+        armed_matches, close_outcome, dry_idle_notice, dry_notice, endpoint_tokens, lock,
+        pending_mode, restore_all_hint, save_bounced, save_needs_confirm, write_config, App, Armed,
+        Cmd, Refused, Shared, CONFIRM_TTL,
     };
+    use crate::enforce::hosts;
     use crate::i18n::{with_lang, Lang};
     use crate::score::Mode;
     use std::path::{Path, PathBuf};
@@ -2281,7 +2302,9 @@ mod tests {
 
     /// `std::fs::write` truncates the target before it fills it, so a save that fails halfway leaves
     /// the next launch with a file it cannot parse. Staging next to the target and renaming keeps
-    /// the config the operator had.
+    /// the config the operator had. The staging name is unique per call, so the
+    /// failure is forced through the target — a read-only destination, which Windows refuses to
+    /// rename over — rather than through a hand-named staging file.
     #[test]
     fn a_failed_save_keeps_the_config_that_was_there() {
         let dir = tmp("atomic");
@@ -2289,24 +2312,61 @@ mod tests {
         let f = dir.join("config.json");
         let prev = r#"{"mode":"observe"}"#;
         std::fs::write(&f, prev).unwrap();
-        // The staging file `replace_atomic` uses, sitting there as a directory: the write fails and
-        // the only way it can fail without touching the target is if the target is replaced whole.
-        let stage = dir.join("config.json.pcdn-guard.new");
-        std::fs::create_dir_all(&stage).unwrap();
+        let mut p = std::fs::metadata(&f).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&f, p).unwrap();
         assert!(write_config(&f, r#"{"mode":"hard-block"}"#).is_err());
         assert_eq!(std::fs::read_to_string(&f).unwrap(), prev);
-        std::fs::remove_dir_all(&stage).unwrap();
+        // Whatever the per-call staging file was named, none of them outlives the failed save.
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pcdn-guard.new"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "staging files survived the failure: {strays:?}"
+        );
+        // Windows-only: taking the read-only attribute back off is what lets the rename land; the
+        // Unix lint has no meaning for an NTFS attribute.
+        #[allow(clippy::permissions_set_readonly_false)]
+        let uncork = |file: &Path| {
+            let mut p = std::fs::metadata(file).unwrap().permissions();
+            p.set_readonly(false);
+            std::fs::set_permissions(file, p).unwrap();
+        };
+        uncork(&f);
         write_config(&f, r#"{"mode":"hard-block"}"#).unwrap();
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),
             r#"{"mode":"hard-block"}"#
         );
-        assert!(!stage.exists(), "the staging file outlived the rename");
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pcdn-guard.new"))
+            .collect();
+        assert!(strays.is_empty(), "the staging file outlived the rename");
         // A first save to a hand-typed path whose parent nobody made still lands.
         let nested = dir.join("deep").join("deeper").join("config.json");
         write_config(&nested, "{}").unwrap();
         assert_eq!(std::fs::read_to_string(&nested).unwrap(), "{}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The hand-typed cut goes out under the same key the
+    /// hosts writer commits, so the engine's `sunk`/hold bookkeeping recognises it. A raw spelling
+    /// here would write `node.example.com` into hosts while the verdict kept comparing
+    /// `Node.Example.com` past the hold and reinstalling the entry.
+    #[test]
+    fn hand_cut_endpoints_take_the_hosts_writer_key() {
+        let toks = endpoint_tokens("Node.Example.com,  PCDN.Example.CN pcdn.example.com;");
+        assert_eq!(
+            toks,
+            vec!["node.example.com", "pcdn.example.cn", "pcdn.example.com"]
+        );
+        assert_eq!(toks[0], hosts::canonical("NODE.Example.COM"));
+        assert!(endpoint_tokens("  ,, ;").is_empty());
     }
 
     /// Both halves of "Restore all" hold, and the hint says so without promising more than the
@@ -2320,5 +2380,35 @@ mod tests {
         let zh = with_lang(Lang::Zh, restore_all_hint);
         assert!(zh.contains("域名同样保持"), "{zh}");
         assert_ne!(en, zh);
+    }
+
+    /// Rehearsal leaves the hand controls live, and the notice is the only place the operator learns
+    /// that: a banner saying merely "the engine reports" reads as an inert window while the endpoint
+    /// box is still editing a file the whole machine reads.
+    #[test]
+    fn the_rehearsal_notice_admits_the_controls_that_still_write() {
+        let en_on = with_lang(Lang::En, || dry_notice(true));
+        let en_idle = with_lang(Lang::En, dry_idle_notice);
+        assert!(
+            en_on.contains("Release") && en_on.contains("name by hand"),
+            "{en_on}"
+        );
+        assert!(
+            en_idle.contains("Release") && en_idle.contains("name by hand"),
+            "{en_idle}"
+        );
+        let zh_on = with_lang(Lang::Zh, || dry_notice(true));
+        let zh_idle = with_lang(Lang::Zh, dry_idle_notice);
+        assert!(
+            zh_on.contains("手动恢复") && zh_on.contains("域名截断"),
+            "{zh_on}"
+        );
+        assert!(
+            zh_idle.contains("手动恢复") && zh_idle.contains("域名截断"),
+            "{zh_idle}"
+        );
+        // Turning it off says the opposite thing, and says it in both languages.
+        assert!(with_lang(Lang::En, || dry_notice(false)).contains("enforcing"));
+        assert_ne!(en_on, zh_on);
     }
 }

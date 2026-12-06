@@ -54,13 +54,17 @@ pub struct Snapshot {
     pub nic_up: f64,
     pub nic_down: f64,
     pub tcp_up_total: f64,
-    /// TCP bytes moved by a pid this window could not be tied to one process instance. They are
-    /// inside `tcp_up_total` — dropping them there would hand the same traffic to the residual and
-    /// then to whoever happens to hold a UDP socket.
+    /// TCP bytes moved by a pid this window could not be tied to one process instance, including the
+    /// ones an earlier window discarded for that reason. They are inside `tcp_up_total` — dropping
+    /// them there would hand the same traffic to the residual and then to whoever happens to hold a
+    /// UDP socket.
     pub unproven_up: f64,
     /// NIC minus attributed TCP: QUIC/UDP, tunnel and frame overhead all hide here.
     pub unattributed_up: f64,
     pub procs: Vec<ProcStat>,
+    /// Whether the kernel reader was alive for this window — not whether it had anything to say. An
+    /// alive reader on a UDP-only machine reports no TCP events at all, and its residual is the whole
+    /// case; a dead one makes every figure in this snapshot an apportionment of one NIC counter.
     pub etw_ok: bool,
     /// Why the kernel trace is not delivering byte counts, when it is not. A pump that never
     /// attached leaves the run measuring rates from NIC counters alone, and the operator has to
@@ -68,11 +72,32 @@ pub struct Snapshot {
     pub etw_err: Option<String>,
 }
 
+impl Snapshot {
+    /// Whether this window has no usable TCP attribution.
+    ///
+    /// Two independent sources can say so and either one is enough: the sampler's own reading of the
+    /// reader thread, and the failure that thread reported when it stopped delivering. A window whose
+    /// TCP delta was merely empty is not blind — a node that uploads only over UDP is precisely the
+    /// case this tool is run for, and its reader is alive and silent.
+    pub fn tcp_blind(&self) -> bool {
+        !self.etw_ok || self.etw_err.is_some()
+    }
+}
+
 pub struct Sampler {
     session: etw::Session,
     last_nic: Vec<nic::Iface>,
     uplink: Option<u32>,
+    /// Creation stamp per pid, as of the last time that pid's queued events were drained. Only a pid
+    /// with an entry here can be charged for a window's bytes.
     gen: HashMap<u32, u64>,
+    /// A stamp seen but not yet drained under: the pid changed hands (or appeared) recently, and the
+    /// window in between is spent throwing whatever the kernel still had queued for the old owner.
+    staged: HashMap<u32, u64>,
+    /// TCP upload bytes dropped from a pid whose identity could not be proven. They were sent after
+    /// that window's NIC snapshot, so the next window's NIC delta contains them: they have to be
+    /// credited back into the aggregate or the residual grows by exactly the traffic TCP did name.
+    discarded_up: u64,
     last: Instant,
 }
 
@@ -114,18 +139,21 @@ pub fn attribution(
 
 /// Split one window's byte counters into enforceable rows and the totals they came from.
 ///
-/// Returns `(rows, tcp_up_total, unproven_up)`. The total covers *every* pid: dropping an
-/// unproven process from it as well would make its traffic look like unattributed residual and
-/// hand it to whichever process happens to hold idle UDP sockets — the misattribution the identity
-/// check exists to stop, arriving by another route.
+/// Returns `(rows, tcp_up_total, unproven_up)`. The total covers *every* pid, plus `carried_up`:
+/// the upload bytes a previous window purged from a pid it could not prove, which this window's NIC
+/// counter contains. Dropping an unproven process from the total as well would make its traffic look
+/// like unattributed residual and hand it to whichever process happens to hold idle UDP sockets —
+/// the misattribution the identity check exists to stop, arriving by another route.
 fn attribute(
     delta: &HashMap<u32, etw::PidBytes>,
     kind: &HashMap<u32, Attribution>,
     secs: f64,
+    carried_up: u64,
 ) -> (Vec<ProcStat>, f64, f64) {
     let mut rows = Vec::new();
-    let mut total = 0.0;
-    let mut unproven = 0.0;
+    let carried = carried_up as f64 / secs;
+    let mut total = carried;
+    let mut unproven = carried;
     for (pid, d) in delta {
         let bytes = d.up as f64 / secs;
         total += bytes;
@@ -153,6 +181,84 @@ fn public_listener(local: IpAddr, state: u32) -> bool {
     state == tables::TCP_LISTEN && !local.is_loopback()
 }
 
+/// The identity baseline for the next window, and every pid whose queued bytes have to go first.
+///
+/// `gen` says who owned a pid the last time its event queue was drained, which is the only thing a
+/// window's byte counters may be charged against. So a stamp may be adopted at the end of a window
+/// only if that window's purge covered the pid — otherwise the generation advances past bytes nobody
+/// drained, and the successor opens its first verified window already carrying its predecessor's
+/// traffic. That is the same-pid, two-stamp error the identity check exists to stop, delayed by one
+/// window, and it arrives through two doors: a pid that produced traffic while changing hands, and a
+/// pid that changed hands quietly between the drain and the process snapshot. The second door is why
+/// this walks `names` and not just the classified pids.
+///
+/// A newly adopted stamp is therefore confirmed twice: staged on the window that discovers it,
+/// believed from the window after the purge that followed. One window of latency on a process that
+/// just started is cheap; a block aimed at an innocent pid is not.
+fn advance_baseline(
+    names: &HashMap<u32, procs::ProcInfo>,
+    gen: &HashMap<u32, u64>,
+    staged: &HashMap<u32, u64>,
+    kind: &HashMap<u32, Attribution>,
+) -> (Vec<u32>, HashMap<u32, u64>, HashMap<u32, u64>) {
+    let mut purge: HashSet<u32> = kind
+        .iter()
+        .filter(|(_, a)| **a == Attribution::Unproven)
+        .map(|(p, _)| *p)
+        .collect();
+    let mut next_gen = HashMap::new();
+    let mut next_staged = HashMap::new();
+    for (pid, info) in names {
+        let now = info.created;
+        if now == 0 {
+            // No readable stamp: nothing to remember. Any traffic under this pid is already in
+            // `purge`, because `attribution` cannot confirm an identity it cannot read.
+            continue;
+        }
+        if gen.get(pid).copied() == Some(now) {
+            // Still the instance the queue was last drained for, so nothing has piled up since.
+            next_gen.insert(*pid, now);
+            continue;
+        }
+        purge.insert(*pid);
+        if staged.get(pid).copied() == Some(now) {
+            next_gen.insert(*pid, now);
+        } else {
+            next_staged.insert(*pid, now);
+        }
+    }
+    let mut purge: Vec<u32> = purge.into_iter().collect();
+    purge.sort_unstable();
+    (purge, next_gen, next_staged)
+}
+
+/// Apportion the uplink TCP could not account for over the processes holding bound UDP sockets.
+///
+/// Every socket-holder stays in the denominator, including one whose identity this window could not
+/// prove. Dropping its weight redistributes its share onto the *proven* processes, which is the
+/// misattribution the identity check exists to prevent arriving as a bigger number in someone else's
+/// row — and `CutUdp` is gated on that number. Its own share stays unassigned instead.
+fn spread_residual(stats: &mut HashMap<u32, ProcStat>, unattributed: f64) {
+    let weight: Vec<(u32, f64)> = stats
+        .iter()
+        .filter(|(_, s)| s.udp_fanout > 0)
+        .map(|(p, s)| (*p, s.udp_fanout as f64 + 0.25 * s.udp_socks as f64))
+        .collect();
+    let wsum: f64 = weight.iter().map(|(_, w)| w).sum();
+    if wsum <= 0.0 {
+        return;
+    }
+    for (pid, w) in weight {
+        let Some(s) = stats.get_mut(&pid) else {
+            continue;
+        };
+        if s.unproven {
+            continue;
+        }
+        s.udp_est_up = unattributed * w / wsum;
+    }
+}
+
 impl Sampler {
     /// Needs elevation: the kernel session that makes TCPIP publish byte counts is admin-only.
     /// A session that starts but cannot be read is an error for the same reason: every rate this
@@ -167,6 +273,8 @@ impl Sampler {
             last_nic,
             uplink,
             gen: HashMap::new(),
+            staged: HashMap::new(),
+            discarded_up: 0,
             last: Instant::now(),
         })
     }
@@ -232,7 +340,11 @@ impl Sampler {
         );
 
         let mut stats: HashMap<u32, ProcStat> = HashMap::new();
-        let (rows, tcp_up_total, unproven_up) = attribute(&delta, &kind, secs);
+        // The bytes a previous window had to throw away are inside this window's NIC counter, so
+        // they stay inside the TCP aggregate too: dropped from both sides, real TCP traffic would
+        // reappear as unattributed residual and be shared out over UDP sockets.
+        let owed = std::mem::take(&mut self.discarded_up);
+        let (rows, tcp_up_total, unproven_up) = attribute(&delta, &kind, secs, owed);
         for s in rows {
             stats.insert(s.pid, s);
         }
@@ -312,19 +424,7 @@ impl Sampler {
         if !residual_sane {
             unattributed = 0.0;
         }
-        let weight: HashMap<u32, f64> = stats
-            .iter()
-            .filter(|(_, s)| s.udp_fanout > 0 && !s.unproven)
-            .map(|(p, s)| (*p, s.udp_fanout as f64 + 0.25 * s.udp_socks as f64))
-            .collect();
-        let wsum: f64 = weight.values().sum();
-        if wsum > 0.0 {
-            for (pid, w) in weight {
-                if let Some(s) = stats.get_mut(&pid) {
-                    s.udp_est_up = unattributed * w / wsum;
-                }
-            }
-        }
+        spread_residual(&mut stats, unattributed);
 
         let mut procs: Vec<ProcStat> = stats.into_values().collect();
         procs.sort_by(|a, b| {
@@ -335,22 +435,12 @@ impl Sampler {
 
         // Whatever the kernel queue still holds for a pid this window could not name was written
         // by whoever owned it before the snapshot, not by the process whose stamp is in `names`.
-        // Adopt the new stamp only after throwing those counts away, otherwise the replacement
-        // opens its first verified window already carrying its predecessor's traffic.
-        let ambiguous: Vec<u32> = kind
-            .iter()
-            .filter(|(_, a)| **a == Attribution::Unproven)
-            .map(|(p, _)| *p)
-            .collect();
-        if !ambiguous.is_empty() {
-            etw::forget_pids(&ambiguous);
-        }
-
-        self.gen = names
-            .iter()
-            .map(|(p, i)| (*p, i.created))
-            .filter(|(_, c)| *c != 0)
-            .collect();
+        // The generation may only move to that new stamp once the stale counts are gone, and the
+        // window that follows them is still the predecessor's: hence stage, purge, believe.
+        let (purge, gen, staged) = advance_baseline(&names, &self.gen, &self.staged, &kind);
+        self.discarded_up += etw::forget_pids(&purge);
+        self.gen = gen;
+        self.staged = staged;
 
         Snapshot {
             secs,
@@ -361,7 +451,9 @@ impl Sampler {
             unproven_up,
             unattributed_up: unattributed,
             procs,
-            etw_ok: !delta.is_empty() || tcp_up_total > 0.0,
+            // The reader's own state, not the window's traffic: an empty delta on a live reader is a
+            // machine that is not sending TCP, which is when the residual matters most.
+            etw_ok: self.session.attached(),
             etw_err: etw::pump_error(),
         }
     }
@@ -456,7 +548,7 @@ mod tests {
         .into();
         let kind: HashMap<u32, Attribution> =
             [(42, Attribution::Verified), (43, Attribution::Unproven)].into();
-        let (rows, total, unproven) = attribute(&delta, &kind, 2.0);
+        let (rows, total, unproven) = attribute(&delta, &kind, 2.0, 0);
         assert_eq!(
             total, 5_000_000.0,
             "a dropped pid becomes fake UDP residual"
@@ -468,6 +560,207 @@ mod tests {
             "an unproven pid got an enforceable row"
         );
         assert_eq!(rows[0].tcp_up, 4_000_000.0);
+    }
+
+    /// Purging a pid throws away bytes the *next* window's NIC counter still contains.
+    /// They have to be credited back into that window's aggregate, or the residual grows by exactly
+    /// the traffic TCP did name and gets shared out over whoever holds a bound socket.
+    #[test]
+    fn bytes_discarded_last_window_stay_in_this_windows_aggregate() {
+        let delta: HashMap<u32, etw::PidBytes> = [(42u32, pid_bytes(2_000_000, 0))].into();
+        let kind: HashMap<u32, Attribution> = [(42, Attribution::Verified)].into();
+        let (rows, total, unproven) = attribute(&delta, &kind, 2.0, 6_000_000);
+        assert_eq!(total, 4_000_000.0, "the carried bytes left the TCP total");
+        assert_eq!(
+            unproven, 3_000_000.0,
+            "the carried bytes were charged to a process instead of the window"
+        );
+        assert_eq!(rows.len(), 1, "discarded bytes reached an enforceable row");
+        // The residual the judge reads: 8 MB/s on the wire, 4 MB/s named by TCP, so the half that
+        // was carried over is not sitting in the unattributed side any more.
+        assert_eq!((8_000_000.0 - total).max(0.0), 4_000_000.0);
+    }
+
+    /// An unproven process is still the one holding the sockets that produced the
+    /// residual's shape. Removing its weight from the denominator donates its share to a stable
+    /// process, and that inflated estimate is what clears the `CutUdp` gate.
+    #[test]
+    fn an_unproven_socket_holder_keeps_its_own_share_of_the_residual() {
+        let mut stats: HashMap<u32, ProcStat> = [
+            (
+                7u32,
+                ProcStat {
+                    pid: 7,
+                    udp_fanout: 96,
+                    unproven: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                8u32,
+                ProcStat {
+                    pid: 8,
+                    udp_fanout: 24,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into();
+        spread_residual(&mut stats, 8_000_000.0);
+        assert_eq!(
+            stats[&7].udp_est_up, 0.0,
+            "an unproven process was handed the estimate"
+        );
+        // 24 of 120 weight, not 24 of 24: the node's own 6.4 MB/s stays unassigned.
+        assert_eq!(
+            stats[&8].udp_est_up, 1_600_000.0,
+            "the unproven process's share was transferred to a stable one"
+        );
+    }
+
+    /// A pid that holds no UDP weight of its own must not dilute the rows that do, and a window with
+    /// no socket-holder at all distributes nothing.
+    #[test]
+    fn only_bound_sockets_weigh_in_the_residual_split() {
+        let mut stats: HashMap<u32, ProcStat> = [
+            (
+                7u32,
+                ProcStat {
+                    pid: 7,
+                    udp_fanout: 0,
+                    udp_socks: 40,
+                    ..Default::default()
+                },
+            ),
+            (
+                8u32,
+                ProcStat {
+                    pid: 8,
+                    udp_fanout: 8,
+                    udp_socks: 8,
+                    ..Default::default()
+                },
+            ),
+        ]
+        .into();
+        spread_residual(&mut stats, 4_000_000.0);
+        assert_eq!(stats[&7].udp_est_up, 0.0);
+        assert_eq!(stats[&8].udp_est_up, 4_000_000.0);
+        let mut idle: HashMap<u32, ProcStat> = [(
+            9u32,
+            ProcStat {
+                pid: 9,
+                tcp_up: 1_000_000.0,
+                ..Default::default()
+            },
+        )]
+        .into();
+        spread_residual(&mut idle, 4_000_000.0);
+        assert_eq!(
+            idle[&9].udp_est_up, 0.0,
+            "no UDP weight and still an estimate"
+        );
+    }
+
+    /// Round-3 findings 4 and 6: the generation may only move to a new stamp once that pid's queued events
+    /// were drained under it. Adopting the stamp of an identity we have never drained for lets the
+    /// bytes the kernel is still holding for the *predecessor* be verified as the successor's.
+    #[test]
+    fn a_purged_pid_does_not_advance_its_generation() {
+        let names: HashMap<u32, procs::ProcInfo> =
+            [(42u32, proc(42, 0x0200)), (43, proc(43, 0x0190))].into();
+        let gen: HashMap<u32, u64> = [(42, 0x0190u64), (43, 0x0190)].into();
+        let staged: HashMap<u32, u64> = HashMap::new();
+        let kind: HashMap<u32, Attribution> = [
+            (42, Attribution::Unproven),
+            (43, Attribution::Verified),
+            // A pid with traffic that is already gone: nothing in `names` to carry it forward.
+            (44, Attribution::Unproven),
+        ]
+        .into();
+        let (purge, next_gen, next_staged) = advance_baseline(&names, &gen, &staged, &kind);
+        assert_eq!(
+            purge,
+            vec![42, 44],
+            "the pid that changed hands was not drained before its stamp moved"
+        );
+        assert_eq!(
+            next_gen.get(&42).copied(),
+            None,
+            "the successor was believed on the strength of one sighting"
+        );
+        assert_eq!(next_staged.get(&42).copied(), Some(0x0200));
+        assert_eq!(next_gen.get(&43).copied(), Some(0x0190));
+        assert_eq!(next_staged.get(&43).copied(), None);
+        assert_eq!(next_gen.get(&44).copied(), None);
+    }
+
+    /// The successor's first *verified* window is the one after the purge that followed the sighting,
+    /// so a late event for the predecessor can only ever land in a window nobody charges to anyone.
+    #[test]
+    fn a_staged_identity_is_believed_only_after_a_full_window_over_it() {
+        let names: HashMap<u32, procs::ProcInfo> = [(42u32, proc(42, 0x0200))].into();
+        let gen: HashMap<u32, u64> = HashMap::new();
+        let staged: HashMap<u32, u64> = HashMap::new();
+
+        // Window 1: first sighting, and it is already sending.
+        let kind: HashMap<u32, Attribution> = [(42, Attribution::Unproven)].into();
+        let (purge, gen, staged) = advance_baseline(&names, &gen, &staged, &kind);
+        assert_eq!(purge, vec![42]);
+        assert_eq!(staged.get(&42).copied(), Some(0x0200));
+
+        // Window 2: still unproven, because the baseline above never covered this window's bytes.
+        let (purge, gen, staged) = advance_baseline(&names, &gen, &staged, &kind);
+        assert_eq!(
+            purge,
+            vec![42],
+            "the second window's queue survived the change"
+        );
+        assert_eq!(staged, HashMap::new());
+        assert_eq!(gen.get(&42).copied(), Some(0x0200));
+
+        // Window 3: the queue was drained twice under this stamp, so its bytes are evidence.
+        let kind = [(42, Attribution::Verified)].into();
+        let (purge, gen, staged) = advance_baseline(&names, &gen, &staged, &kind);
+        assert!(purge.is_empty(), "a verified pid's counts were thrown away");
+        assert_eq!(gen.get(&42).copied(), Some(0x0200));
+        assert!(staged.is_empty());
+    }
+
+    /// The quiet door: a pid can change hands between the drain and the process snapshot
+    /// without producing a single classified event. Nothing marks it in `kind`, so the old code let
+    /// the new owner's stamp be adopted straight away.
+    #[test]
+    fn a_pid_that_changed_hands_silently_is_drained_too() {
+        let names: HashMap<u32, procs::ProcInfo> =
+            [(60u32, proc(60, 0x0300)), (61, proc(61, 0x0190))].into();
+        let gen: HashMap<u32, u64> = [(60, 0x0190u64), (61, 0x0190)].into();
+        let staged: HashMap<u32, u64> = HashMap::new();
+        let kind: HashMap<u32, Attribution> = HashMap::new();
+        let (purge, next_gen, next_staged) = advance_baseline(&names, &gen, &staged, &kind);
+        assert_eq!(
+            purge,
+            vec![60],
+            "a recycled pid kept the predecessor's queued bytes"
+        );
+        assert_eq!(next_gen.get(&60).copied(), None);
+        assert_eq!(next_staged.get(&60).copied(), Some(0x0300));
+        // The untouched neighbour keeps its baseline and is not purged for being idle.
+        assert_eq!(next_gen.get(&61).copied(), Some(0x0190));
+        assert_eq!(next_staged.get(&61).copied(), None);
+    }
+
+    /// A process we cannot open contributes no identity, and holding on to the last stamp we did
+    /// read for it would let a successor be verified against a process it is not.
+    #[test]
+    fn an_unreadable_stamp_leaves_no_baseline_behind() {
+        let names: HashMap<u32, procs::ProcInfo> = [(70u32, proc(70, 0))].into();
+        let gen: HashMap<u32, u64> = [(70, 0x0190u64)].into();
+        let staged: HashMap<u32, u64> = HashMap::new();
+        let kind: HashMap<u32, Attribution> = [(70, Attribution::Unproven)].into();
+        let (purge, next_gen, next_staged) = advance_baseline(&names, &gen, &staged, &kind);
+        assert_eq!(purge, vec![70]);
+        assert!(next_gen.is_empty() && next_staged.is_empty());
     }
 
     #[test]
@@ -506,5 +799,44 @@ mod tests {
         up.insert(2, 0);
         assert_eq!(nic::select_uplink_on(&ifaces, &up, &[3]), Some(3));
         assert_eq!(nic::select_uplink_on(&ifaces, &up, &[]), Some(3));
+    }
+
+    /// Findings 0 and 2, on the collector's side of the line: what blinds a window is the reader's
+    /// state, never the size of its TCP delta. A node that uploads only over UDP leaves an empty
+    /// delta on a healthy reader, and reading that emptiness as a dead one caps the case under
+    /// `Suspect` — `hard-block` then never cuts the datagrams that are the whole reason it runs. A
+    /// reader that delivered a few records and then died is blind on the strength of its own report,
+    /// whatever the liveness bit still says.
+    #[test]
+    fn only_the_reader_decides_whether_a_window_is_blind() {
+        // 3.8 MB/s on the uplink and nothing named by TCP: the quiet-link window from the finding.
+        let window = |etw_ok: bool, etw_err: Option<&str>| Snapshot {
+            secs: 2.0,
+            uplink: "2 Ethernet".into(),
+            nic_up: 3_800_000.0,
+            nic_down: 0.0,
+            tcp_up_total: 0.0,
+            unproven_up: 0.0,
+            unattributed_up: 3_800_000.0,
+            procs: Vec::new(),
+            etw_ok,
+            etw_err: etw_err.map(str::to_string),
+        };
+        assert!(
+            !window(true, None).tcp_blind(),
+            "a healthy reader with no TCP events was called blind"
+        );
+        assert!(
+            window(false, None).tcp_blind(),
+            "a reader that never attached produced a measured window"
+        );
+        assert!(
+            window(true, Some("ProcessTrace: the trace is not running")).tcp_blind(),
+            "a pump that failed mid-window was still believed"
+        );
+        assert!(
+            window(false, Some("OpenTraceW: access denied")).tcp_blind(),
+            "neither source of blindness was believed"
+        );
     }
 }

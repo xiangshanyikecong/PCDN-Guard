@@ -223,10 +223,18 @@ impl Judge {
         let t = self.hist.entry((p.pid, p.created)).or_default();
         t.seen = 0;
         t.ewma_up = t.ewma_up * 0.5 + up * 0.5;
-        if up > 128.0 * KB {
-            t.active += 1;
-        } else {
-            t.active = 0;
+        // The streak is what the enforcement ladder is gated on, so only a window that measured this
+        // process may lengthen it. In a blind window `up` is an apportionment of one NIC counter, and
+        // seven of them would otherwise carry a single measured 300 KB/s window past `Block`.
+        // Such a window breaks the streak either: an ETW hiccup lasting one sample would otherwise
+        // throw away the history the measured windows built and make the node climb from zero again,
+        // which is a punishment the reader's failure would be paying for.
+        if !snap.tcp_blind() {
+            if up > 128.0 * KB {
+                t.active += 1;
+            } else {
+                t.active = 0;
+            }
         }
 
         let mut score: i32 = 0;
@@ -413,11 +421,13 @@ impl Judge {
         }
 
         // Whether this window's TCP byte counts describe *this* process. The sampler keeps an
-        // unproven pid's bytes in `tcp_up_total` and out of its row, and with no ETW events nothing
-        // was counted per process at all. Either way the only upload figure left is the apportioned
-        // NIC residual — and that apportionment is weighted by the socket count below, so without
-        // this gate a process would be convicted on a number it manufactured by holding sockets.
-        let attributed = snap.etw_ok && !p.unproven;
+        // unproven pid's bytes in `tcp_up_total` and out of its row, and a reader that stopped
+        // delivering counted nothing per process at all. Either way the only upload figure left is
+        // the apportioned NIC residual — and that apportionment is weighted by the socket count
+        // below, so without this gate a process would be convicted on a number it manufactured by
+        // holding sockets. A quiet TCP window is not in here: with the reader alive, an empty delta
+        // means the traffic really is off TCP, which is the case the residual exists to describe.
+        let attributed = !snap.tcp_blind() && !p.unproven;
         // Where the upload actually lives. A node client pushes datagrams, and the TCP provider
         // never reports those, so the endpoint count and the apportioned residual have to be
         // read together. Two shapes earn the flag: many bound sockets (a node talking to dozens
@@ -496,14 +506,14 @@ impl Judge {
         // 40 the apportioned-estimate hatch uses: under `Suspect`, hence under every rung of
         // `decide`. The reason goes into the line too, because a dead pump and a quiet link look
         // identical in the rates and only the pump error says which one this window was.
-        if !snap.etw_ok {
+        if snap.tcp_blind() {
             let why = match snap.etw_err.as_deref() {
                 Some(e) => t!("（{e}）", " ({e})"),
                 None => String::new(),
             };
             evidence.push(t!(
-                "??  本窗口没有 ETW 字节事件{why}：TCP 归因是盲的，上行只剩分摊的残余 — 只报告，不予处置",
-                "??  no ETW byte events this window{why}: TCP attribution is blind, so the upload is only an apportioned residual — reported, not actioned"
+                "??  ETW 读取器已停止交付字节事件{why}：本窗口的 TCP 归因是盲的，上行只剩分摊的残余 — 只报告，不予处置",
+                "??  the ETW reader has stopped delivering byte events{why}: this window's TCP attribution is blind, so the upload is only an apportioned residual — reported, not actioned"
             ));
             score = score.min(40);
         } else if p.unproven {
@@ -516,7 +526,7 @@ impl Judge {
             ));
             score = score.min(40);
         }
-        if snap.etw_ok && snap.unproven_up > 256.0 * KB {
+        if !snap.tcp_blind() && snap.unproven_up > 256.0 * KB {
             // Not this row's doing and not this row's evidence either: those bytes sit inside
             // `tcp_up_total`, so they hold the residual — and with it every UDP estimate graded
             // above — down by their size.
@@ -1183,6 +1193,132 @@ mod tests {
             best.1,
             Action::None,
             "a window with no byte attribution actioned: {best:?}"
+        );
+    }
+
+    /// The window a live reader produces on a UDP-only machine — no TCP bytes at
+    /// all, the whole uplink in the residual. Emptiness used to be read as a dead reader, which capped
+    /// the score at 40 and left `hard-block` unable to cut the datagrams, and one unrelated TCP event
+    /// elsewhere on the box could restore the cut without the node changing anything.
+    #[test]
+    fn a_live_reader_with_no_tcp_events_still_supports_a_datagram_cut() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let quiet = || {
+            let mut p = uploader();
+            p.tcp_up = 0.0;
+            p.udp_est_up = 3_800_000.0;
+            p.udp_fanout = 40;
+            let mut s = snap(3_800_000.0, p);
+            s.tcp_up_total = 0.0;
+            s.unattributed_up = 3_800_000.0;
+            s
+        };
+        let mut best = (0u16, Action::None);
+        for _ in 0..8 {
+            let v = j.evaluate(&quiet(), Mode::HardBlock).pop().unwrap().1;
+            assert!(
+                v.score > 40,
+                "a healthy-but-quiet window was capped as blind: {:?}",
+                v.evidence
+            );
+            best = (
+                v.score.max(best.0),
+                if v.action > best.1 { v.action } else { best.1 },
+            );
+        }
+        assert_eq!(
+            best.1,
+            Action::CutUdp,
+            "a silent TCP reader still read as a dead one: {best:?}"
+        );
+    }
+
+    /// A pump can deliver records and then die inside the same window, leaving the liveness
+    /// bit set. The reported failure decides on its own, so such a window stays blind and cannot turn
+    /// residual bytes into a cut aimed at whatever process holds the sockets.
+    #[test]
+    fn a_pump_failure_blinds_the_window_even_if_the_reader_reported_alive() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let mut best = (0u16, Action::None);
+        for _ in 0..8 {
+            let mut sn = snap(3_800_000.0, {
+                let mut p = uploader();
+                p.tcp_up = 0.0;
+                p.udp_est_up = 3_800_000.0;
+                p.udp_fanout = 40;
+                p
+            });
+            sn.tcp_up_total = 12_000.0;
+            sn.unattributed_up = 3_800_000.0;
+            sn.etw_err = Some("ProcessTrace: the trace is not running".into());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert!(v.score <= 40, "a window whose pump failed scored {v:?}");
+            assert!(
+                v.evidence
+                    .iter()
+                    .any(|e| e.contains("the trace is not running")),
+                "the pump failure never reached the operator: {:?}",
+                v.evidence
+            );
+            best = (
+                v.score.max(best.0),
+                if v.action > best.1 { v.action } else { best.1 },
+            );
+        }
+        assert_eq!(
+            best.1,
+            Action::None,
+            "a failed pump still handed out a lever: {best:?}"
+        );
+    }
+
+    /// The cap only stops the window it is applied to. A blind window's estimated upload
+    /// was also being credited into the streak that decides whether a *later* measured window gets
+    /// blocked, so eight blind windows plus one 300 KB/s window reached Block on borrowed evidence.
+    #[test]
+    fn blind_windows_do_not_lenngthen_the_streak_that_gates_enforcement() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        // One and the same process instance throughout: the streak lives on the (pid, created) pair,
+        // and the blind windows have to be charged to it to be worth testing.
+        let blind_row = || ProcStat {
+            pid: 4242,
+            name: "wxk_pcdn_node.exe".into(),
+            image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
+            udp_est_up: 3_800_000.0,
+            udp_fanout: 40,
+            ..Default::default()
+        };
+        let measured = || {
+            let mut p = uploader();
+            p.tcp_up = 300_000.0;
+            snap(500_000.0, p)
+        };
+        let mut scarred = Judge::new(reg.clone());
+        for _ in 0..8 {
+            scarred.evaluate(&blind_snap(3_800_000.0, blind_row()), Mode::HardBlock);
+        }
+        let before = scarred
+            .evaluate(&measured(), Mode::HardBlock)
+            .pop()
+            .unwrap()
+            .1;
+        let mut fresh = Judge::new(reg);
+        let alone = fresh
+            .evaluate(&measured(), Mode::HardBlock)
+            .pop()
+            .unwrap()
+            .1;
+        assert_eq!(
+            before.score, alone.score,
+            "eight blind windows moved the ladder: {} against {}",
+            before.score, alone.score
+        );
+        assert!(
+            before.action < Action::Block,
+            "blind windows carried a 300 KB/s measurement to Block: {:?}",
+            before.evidence
         );
     }
 

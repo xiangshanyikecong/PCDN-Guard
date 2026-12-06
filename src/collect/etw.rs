@@ -296,22 +296,33 @@ pub fn pump_error() -> Option<String> {
     PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// Drop the byte counters and flow records queued for these pids.
+/// Drop the byte counters and flow records queued for these pids, and report the upload bytes thrown
+/// away with them.
 ///
 /// A pid whose owner this window could not prove still has events sitting in the kernel queue: they
 /// were written by whoever held it before the process snapshot ran. Carrying them into the next
 /// window charges a dead process's traffic to its successor, which is the exact error the identity
 /// check exists to prevent — one window later.
-pub fn forget_pids(pids: &[u32]) {
+///
+/// The discarded bytes are not free to lose: the sender put them on the wire after this window's NIC
+/// snapshot, so the *next* NIC delta contains them. A caller that drops them on the floor makes the
+/// next window's residual larger than the traffic TCP failed to name, and the residual is split by
+/// UDP socket count.
+pub fn forget_pids(pids: &[u32]) -> u64 {
     if pids.is_empty() {
-        return;
+        return 0;
     }
     with_state(|s| {
+        let mut lost = 0u64;
         for p in pids {
-            s.counts.remove(p);
+            if let Some(d) = s.counts.remove(p) {
+                lost += d.up;
+            }
         }
         s.flows.retain(|f| !pids.contains(&f.pid));
-    });
+        lost
+    })
+    .unwrap_or(0)
 }
 
 /// Deterministic on purpose: the session claims `SYSTEM_TRACE_CONTROL`, which is one
@@ -510,7 +521,29 @@ pub fn start(label: &str, capture_raw: bool) -> anyhow::Result<Session> {
     })
 }
 
+/// Whether the reader thread is finished with the process-global capture state.
+///
+/// `StopTraceW` is what unblocks `ProcessTrace`, and the thread signals on the way out, so a
+/// receiver that reports nothing means the thread is still able to run `on_event`. A session that
+/// never started a pump has nothing to wait for.
+fn pump_exited(done: &mut Option<std::sync::mpsc::Receiver<()>>) -> bool {
+    match done.take() {
+        Some(rx) => rx.recv_timeout(PUMP_JOIN).is_ok(),
+        None => true,
+    }
+}
+
 impl Session {
+    /// Whether this session's reader thread is attached and still believed to be delivering.
+    ///
+    /// The sampler needs this instead of an event count: a machine whose only uploader runs on UDP
+    /// produces an empty TCP delta on a perfectly healthy reader, and treating that as a dead one
+    /// disables the very case the tool exists for. A reader that reported a failure is not attached,
+    /// whatever it delivered before it died.
+    pub fn attached(&self) -> bool {
+        self.pumped && pump_error().is_none()
+    }
+
     /// Start the real-time pump and wait for it to attach.
     ///
     /// ProcessTrace blocks, so the reader lives on its own thread — but a thread that cannot open
@@ -544,6 +577,9 @@ impl Session {
                 let why = format!("OpenTraceW: {}", crate::win::last_error());
                 let _ = tx.send(Err(why.clone()));
                 set_pump_error(why);
+                // `stop` waits for this signal before releasing the slot, and a thread that leaves
+                // without it is indistinguishable from one still inside `ProcessTrace`.
+                let _ = tx_done.send(());
                 return;
             }
             let _ = tx.send(Ok(()));
@@ -591,6 +627,12 @@ impl Session {
     /// session's events into the new window's counters. `StopTraceW` is what ends the thread, and
     /// waiting for it is the only thing that makes releasing `LIVE` honest.
     pub fn stop(&mut self) {
+        // Ownership is settled before a single global is touched. `Drop` runs this after an explicit
+        // `stop`, and by then a successor may hold the slot: tearing down a second time would clear
+        // that session's counters, switch its raw capture off and mark it as being stopped.
+        let Some(claim) = self.claim.take() else {
+            return;
+        };
         let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
         let mut blob = vec![0u8; props_size + self.name.len() * 2];
         TEARING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -607,15 +649,19 @@ impl Session {
                 EVENT_TRACE_CONTROL_STOP,
             );
         }
-        if let Some(rx) = self.done.take() {
-            // The thread signals after `ProcessTrace` returns, which the stop control above is what
-            // unblocks. A timeout is not a licence to continue: leaving the reader attached to a
-            // dead session and freeing the slot for a successor is the failure this waits for.
-            if rx.recv_timeout(PUMP_JOIN).is_err() {
-                set_pump_error(format!(
-                    "the reader thread did not exit {PUMP_JOIN:?} after the session was stopped"
-                ));
-            }
+        if !pump_exited(&mut self.done) {
+            set_pump_error(format!(
+                "the reader thread did not exit {PUMP_JOIN:?} after the session was stopped"
+            ));
+            self.pumped = false;
+            // The reader is still attached to a session this process just failed to kill, so it can
+            // run `on_event` into the global state at any moment. Releasing the slot here hands a
+            // live capture to a successor that would reset that state and then read the old
+            // session's events as its own; the pump's own failure report would arrive in the new
+            // run's labels too. The claim is therefore leaked — no other process can take the name
+            // either — and `LIVE` stays held: this run has no trustworthy capture left to sell.
+            std::mem::forget(claim);
+            return;
         }
         // Nothing may be delivered after this point, so the decode state is no longer in use.
         with_state(|s| {
@@ -624,9 +670,8 @@ impl Session {
             s.flows.clear();
             s.raw.clear();
         });
-        if self.claim.take().is_some() {
-            LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
-        }
+        drop(claim);
+        LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
         self.pumped = false;
     }
 }
@@ -640,6 +685,10 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tests below share the process-global capture state that the real callbacks write, so
+    /// they take turns instead of clearing each other's fixtures.
+    static TEST_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn v4(ip: &str) -> [u8; 4] {
         let o: Vec<u8> = ip
@@ -762,6 +811,7 @@ mod tests {
     /// traffic". Being kept is not being believed — it never reaches the per-process counters.
     #[test]
     fn an_unknown_opcode_still_reaches_the_probe_buffer() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
         let payload = v4_event("127.0.0.2", 18097, "127.0.0.1", 50799, 4096, 16);
         let mut rec = EVENT_RECORD::default();
         rec.EventHeader.ProviderId = TCPIP_CLASSIC;
@@ -775,22 +825,229 @@ mod tests {
             s.capture_raw = true;
             s.raw.clear();
             s.counts.clear();
+            s.flows.clear();
         });
         unsafe { on_event(&mut rec) };
-        let (kept, counted) = with_state(|s| {
+        let (kept, charged) = with_state(|s| {
             let kept = s
                 .raw
                 .iter()
                 .any(|e| e.opcode == 0xFE && e.pid == 4242 && e.data.len() == payload.len());
-            (kept, s.counts.contains_key(&4242))
+            (kept, s.counts.keys().copied().collect::<Vec<_>>())
         })
         .unwrap();
         with_state(|s| {
             s.capture_raw = false;
             s.raw.clear();
             s.counts.clear();
+            s.flows.clear();
         });
         assert!(kept, "the probe dropped the one opcode it is run to see");
-        assert!(!counted, "an undecoded payload must not be attributed");
+        // Checked against the whole map, not against 4242: the payload names pid 0x7f8c, and
+        // attribution uses the payload pid, so a header-pid assertion would keep passing if a
+        // future opcode fallback started decoding buffers it cannot identify.
+        assert!(
+            charged.is_empty(),
+            "an undecoded payload was attributed: {charged:?}"
+        );
+    }
+
+    /// The collector's half of the discarded-bytes rule: bytes removed from an unproven pid have
+    /// already been counted by the uplink adapter, so the caller has to be told how much it threw
+    /// away and carry that into
+    /// the next window's aggregate. Silently discarding them inflates the residual by exactly the
+    /// traffic TCP did name.
+    #[test]
+    fn the_purge_reports_the_upload_bytes_it_threw_away() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        with_state(|s| {
+            s.counts.clear();
+            s.flows.clear();
+            s.counts.insert(
+                4242,
+                PidBytes {
+                    up: 5_000,
+                    down: 9_000,
+                    up_local: 4_000,
+                    ..Default::default()
+                },
+            );
+            s.counts.insert(
+                4243,
+                PidBytes {
+                    up: 2_500,
+                    ..Default::default()
+                },
+            );
+        });
+        let lost = forget_pids(&[4242]);
+        let (still_there, other) = with_state(|s| {
+            (
+                s.counts.contains_key(&4242),
+                s.counts.get(&4243).map(|b| b.up),
+            )
+        })
+        .unwrap();
+        with_state(|s| {
+            s.counts.clear();
+            s.flows.clear();
+        });
+        assert_eq!(lost, 5_000, "the discarded upload was not reported back");
+        assert!(!still_there, "the unproven pid survived the purge");
+        assert_eq!(
+            other,
+            Some(2_500),
+            "the purge reached a pid it was not given"
+        );
+    }
+
+    /// A reader that never reports back is still attached to the session, and its
+    /// callbacks can land in the global state after the slot was released.
+    #[test]
+    fn a_reader_that_never_reports_back_has_not_exited() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut done = Some(rx);
+        drop(tx);
+        assert!(
+            !pump_exited(&mut done),
+            "a thread that died without signalling was treated as finished"
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut done = Some(rx);
+        tx.send(()).expect("receiver alive");
+        assert!(
+            pump_exited(&mut done),
+            "an exited reader was still waited for"
+        );
+        assert!(
+            done.is_none(),
+            "the receiver outlived the wait it was given for"
+        );
+    }
+
+    #[test]
+    fn a_session_that_never_started_a_pump_has_nothing_to_wait_for() {
+        let mut done: Option<std::sync::mpsc::Receiver<()>> = None;
+        assert!(
+            pump_exited(&mut done),
+            "a session that never attached a reader blocked its own slot"
+        );
+    }
+
+    /// `Drop` runs `stop` a second time, and by then a successor may hold the slot. The
+    /// ownership test has to come before every side effect, or the older session clears the newer
+    /// one's counters, switches its raw capture off and marks it as tearing down.
+    #[test]
+    fn stopping_a_session_that_no_longer_owns_the_slot_changes_nothing() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut dying = Session {
+            logger: Default::default(),
+            name: logger_name("slot-owner"),
+            claim: None,
+            pumped: false,
+            done: None,
+        };
+        // The state a *different*, live session is collecting into.
+        with_state(|s| {
+            s.capture_raw = true;
+            s.counts.insert(
+                4242,
+                PidBytes {
+                    up: 9_999,
+                    ..Default::default()
+                },
+            );
+            s.flows.push(Flow {
+                pid: 4242,
+                bytes: 9_999,
+                sent: true,
+                local: None,
+                remote: None,
+                local_port: 0,
+                remote_port: 0,
+            });
+            s.raw.clear();
+        });
+        TEARING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        dying.stop();
+        let (kept_counts, kept_flows, raw_on) =
+            with_state(|s| (s.counts.contains_key(&4242), s.flows.len(), s.capture_raw)).unwrap();
+        let tearing = TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
+        with_state(|s| {
+            s.capture_raw = false;
+            s.counts.clear();
+            s.flows.clear();
+            s.raw.clear();
+        });
+        assert!(
+            kept_counts && kept_flows == 1,
+            "a session that lost the slot wiped the capture buffers: {kept_counts} / {kept_flows}"
+        );
+        assert!(
+            raw_on,
+            "a session that lost the slot disabled the live raw capture"
+        );
+        assert!(
+            !tearing,
+            "a session that lost the slot marked the live capture as being torn down"
+        );
+    }
+
+    /// Finding 9, the half `pump_exited` alone cannot show: when the wait for the reader times out,
+    /// `stop` has to *keep* the capture rather than sell it. A thread still inside `ProcessTrace` can
+    /// run `on_event` into the global state at any moment and can still report its failure, so the
+    /// claim stays held and `LIVE` stays taken — a successor would reset those buffers, then read the
+    /// dead session's events and its error as its own. The old code recorded the error, dropped the
+    /// claim and cleared `LIVE` anyway.
+    #[test]
+    fn a_session_whose_reader_never_returns_keeps_the_capture() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let target =
+            std::env::temp_dir().join(format!("pcdn-guard-etw-slot-{}.txt", std::process::id()));
+        std::fs::write(&target, b"claim").expect("temp claim target");
+        let claim = match crate::win::FileLock::try_acquire(&target, std::time::Duration::ZERO) {
+            Ok(c) => c,
+            // Another run left its claim on this pid's temp name; take the sidecar out of the way.
+            Err(e) => panic!("the test claim is not free: {e:?}"),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        // The reader is stuck: nothing will ever signal on this channel, so the join times out.
+        drop(tx);
+        let prev_live = LIVE.load(std::sync::atomic::Ordering::SeqCst);
+        let prev_err = PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let prev_tearing = TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
+        LIVE.store(1, std::sync::atomic::Ordering::SeqCst);
+        let mut dying = Session {
+            logger: Default::default(),
+            name: logger_name("stuck-reader"),
+            claim: Some(claim),
+            pumped: true,
+            done: Some(rx),
+        };
+        dying.stop();
+        let retaken = crate::win::FileLock::try_acquire(&target, std::time::Duration::ZERO);
+        let live = LIVE.load(std::sync::atomic::Ordering::SeqCst);
+        let attached = dying.attached();
+        let err = pump_error();
+        *PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()) = prev_err;
+        TEARING_DOWN.store(prev_tearing, std::sync::atomic::Ordering::SeqCst);
+        LIVE.store(prev_live, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::fs::remove_file(&target);
+        // The claim is deliberately leaked, so its sidecar outlives the test and the remove below
+        // answers with a sharing violation. Both are what the assertion is about.
+        let _ = std::fs::remove_file(crate::win::FileLock::sidecar(&target));
+        assert!(
+            retaken.is_err(),
+            "the slot was released while its reader was still able to deliver"
+        );
+        assert_eq!(
+            live, 1,
+            "a stuck reader handed the in-process capture slot to a successor"
+        );
+        assert!(
+            !attached,
+            "a session whose reader never returned still reported itself as delivering"
+        );
+        assert!(err.is_some(), "the stuck reader left no failure to report");
     }
 }

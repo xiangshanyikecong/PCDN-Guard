@@ -59,10 +59,11 @@ fn main() {
             let span = num(4, 100);
             let port = bind_port(&at(2, "0.0.0.0:21000"));
             // The *last* socket in the span has to fit, not one past it: `--usink 65535 1` names a
-            // real port. Summed in u64 the way `bind_port` already keeps it, so no wrap to hide.
-            let last = port + span.saturating_sub(1);
-            if span == 0 || last > u16::MAX as u64 {
-                eprintln!("usink: needs at least one port, and the span has to end by 65535 (asked for {port}+{span})");
+            // real port. The whole range has to survive the `u16` conversion *before* it: a span of
+            // 65536 ends inside 65535 from port 0 yet casts to zero sockets, and a span near
+            // `u64::MAX` overflows the summed end — debug panics, release wraps past the check.
+            if !usink_range_ok(port, span) {
+                eprintln!("usink: needs 1..=65535 consecutive ports ending by 65535 (asked for {port}+{span})");
                 return;
             }
             usink(&at(2, "0.0.0.0:21000"), num(3, 30), span as u16)
@@ -105,6 +106,16 @@ fn bind_port(bind: &str) -> u64 {
         Some((_, p)) => p.parse().unwrap_or(21_000),
         None => 21_000,
     }
+}
+
+/// Whether `usink` can open `span` consecutive sockets from `port` and still hand the span to the
+/// receiver as a `u16`. Checked addition only: `port + span - 1` in plain u64 overflows for a
+/// span near `u64::MAX`, which panics a debug build and lets a release build wrap past the range
+/// test, and a representable-but-huge span (65536) casts down to zero open sockets.
+fn usink_range_ok(port: u64, span: u64) -> bool {
+    span >= 1
+        && span <= u16::MAX as u64
+        && matches!(port.checked_add(span - 1), Some(last) if last <= u16::MAX as u64)
 }
 
 fn report(stop: &Instant, sent: &AtomicU64) {
@@ -522,5 +533,33 @@ fn probe(dst: &str) {
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::usink_range_ok;
+
+    /// The end-of-range test runs on checked arithmetic and in
+    /// u16 terms *before* the conversion, so neither a span that casts down to zero sockets nor one
+    /// whose sum overflows can reach the receiver. `65535 + 1` is the boundary that stays valid.
+    #[test]
+    fn usink_ranges_are_rejected_before_the_u16_conversion() {
+        // 39: representable as u64, zero sockets after `span as u16`.
+        assert!(!usink_range_ok(0, 65536));
+        assert!(!usink_range_ok(21_000, 65_536));
+        assert!(!usink_range_ok(21_000, u64::MAX));
+        // 40: the sums that used to panic a debug build and wrap past the check in a release one.
+        assert!(!usink_range_ok(u64::MAX, u64::MAX));
+        assert!(!usink_range_ok(u64::MAX, 2));
+        // Out of the port range, or nothing to open.
+        assert!(!usink_range_ok(65_536, 1));
+        assert!(!usink_range_ok(65_535, 2));
+        assert!(!usink_range_ok(21_000, 0));
+        // The boundaries that stay valid.
+        assert!(usink_range_ok(65_535, 1));
+        assert!(usink_range_ok(60_000, 1));
+        assert!(usink_range_ok(21_000, 100));
+        assert!(usink_range_ok(1, 65_535));
     }
 }

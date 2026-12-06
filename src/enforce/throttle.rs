@@ -88,45 +88,76 @@ pub struct Target {
 /// corrupt file, and a caller that then rewrote the ledger would replace the only copy of those
 /// classes with whatever it happens to hold — which is how a process ends up stranded at IDLE. The
 /// pairs carry no instance stamp, so they land as `created: 0` and every write path treats them as
-/// unanchored: released only if the process is still sitting where we left it.
+/// unanchored.
+///
+/// The shapes are told apart by their own structure, never by which one is tried first: a sequence
+/// is a legacy pair exactly when it holds two numbers, anything else is refused. A derived
+/// struct-as-seq visitor would otherwise accept `[42, 32]` as a full record with the trailing
+/// fields defaulted — `pid = 42, created = 32, priority = 0` — and that reading is the dangerous
+/// one: a stamp that can never match reads as "pid changed hands", the release counts the row as
+/// finished work, and the process keeps our IDLE class with its record deleted.
 impl<'de> serde::Deserialize<'de> for Target {
     fn deserialize<D>(d: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        #[derive(serde::Deserialize)]
-        #[serde(untagged)]
-        enum Wire {
-            Full {
-                pid: u32,
-                #[serde(default)]
-                created: u64,
-                #[serde(default)]
-                priority: u32,
-                #[serde(default)]
-                power: bool,
-            },
-            Legacy([u32; 2]),
+        struct Reading;
+
+        impl<'de> serde::de::Visitor<'de> for Reading {
+            type Value = Target;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a throttle record, or an old [pid, original class] pair")
+            }
+
+            fn visit_seq<A>(self, mut a: A) -> Result<Target, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+                A::Error: serde::de::Error,
+            {
+                let pid: u32 = a
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(0, &"2 numbers"))?;
+                let priority: u32 = a
+                    .next_element()?
+                    .ok_or_else(|| serde::de::Error::invalid_length(1, &"2 numbers"))?;
+                if a.next_element::<u32>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(3, &"2 numbers"));
+                }
+                Ok(Target {
+                    pid,
+                    created: 0,
+                    priority,
+                    power: false,
+                })
+            }
+
+            fn visit_map<A>(self, mut a: A) -> Result<Target, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+                A::Error: serde::de::Error,
+            {
+                let mut pid = None;
+                let mut out = Target::default();
+                while let Some(k) = a.next_key::<String>()? {
+                    match k.as_str() {
+                        "pid" => pid = Some(a.next_value()?),
+                        "created" => out.created = a.next_value()?,
+                        "priority" => out.priority = a.next_value()?,
+                        "power" => out.power = a.next_value()?,
+                        // A field this build does not know is still somebody's undo record: keep
+                        // the row and the class it carries rather than calling the file corrupt.
+                        _ => {
+                            a.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                out.pid = pid.ok_or_else(|| serde::de::Error::missing_field("pid"))?;
+                Ok(out)
+            }
         }
-        Ok(match Wire::deserialize(d)? {
-            Wire::Full {
-                pid,
-                created,
-                priority,
-                power,
-            } => Target {
-                pid,
-                created,
-                priority,
-                power,
-            },
-            Wire::Legacy([pid, priority]) => Target {
-                pid,
-                created: 0,
-                priority,
-                power: false,
-            },
-        })
+
+        d.deserialize_any(Reading)
     }
 }
 
@@ -160,8 +191,10 @@ pub fn target(pid: u32) -> Target {
     }
 }
 
-fn instance(t: Target) -> Instance {
-    let now = procs::stamp(t.pid);
+/// What one stamp reading says about a record. Split out of [`instance`] because the refusal branch
+/// is the one no test can otherwise reach without a protected process: what the OS will not answer
+/// must be classified by the same code that writes, and never quietly filed under "changed hands".
+fn classify(t: Target, now: procs::Stamp) -> Instance {
     if t.created == 0 {
         // A record with no stamp can never match an instance, so it can only be alive or finished.
         // Reading a refusal as an exit here is what forgets a throttle that is still in place.
@@ -183,12 +216,19 @@ fn instance(t: Target) -> Instance {
     }
 }
 
-impl Target {
-    /// Whether anything is still worth doing to this pid.
-    pub fn live(&self) -> bool {
-        !matches!(instance(*self), Instance::Gone | Instance::Reused)
-    }
+fn instance(t: Target) -> Instance {
+    classify(t, procs::stamp(t.pid))
+}
 
+/// Whether a pid that reported `now` is still worth a write.
+///
+/// A refusal to identify the pid answers yes: the class on it may still be ours, and a row dropped
+/// on a "maybe" is a throttle nobody can ever undo.
+fn pending(now: Instance) -> bool {
+    !matches!(now, Instance::Gone | Instance::Reused)
+}
+
+impl Target {
     /// Whether two records claim the same throttle.
     ///
     /// A pid alone is not an identity — the number comes back around — so two rows on one pid are
@@ -223,6 +263,26 @@ pub fn priority(pid: u32) -> Option<u32> {
     }
 }
 
+/// Whether a ledger row still describes a live throttle, given what the process reads back.
+///
+/// A release that finished leaves the pid at the class the row saved, so a different answer means
+/// the number is being held down right now — by us, or by a second writer that recorded its own
+/// undo against the same pid and stamp. A creation stamp cannot tell the two apart, and retiring
+/// their row would strand the process at IDLE with nothing left to read.
+///
+/// `None` is the process being gone, protected, or unreadable: no live throttle the row can still
+/// stand for, so keeping it would leave a phantom undo.
+fn applied_now(row: &Target, current: Option<u32>) -> bool {
+    matches!(current, Some(cur) if cur != row.priority)
+}
+
+impl Target {
+    /// [`applied_now`] with the class read off the live process.
+    pub fn still_applied(&self) -> bool {
+        applied_now(self, priority(self.pid))
+    }
+}
+
 /// Apply or lift the soft tier, and hand back the record of what was actually done.
 ///
 /// Two levers, because they fail differently. Priority is queryable and yields CPU to the
@@ -234,10 +294,19 @@ pub fn priority(pid: u32) -> Option<u32> {
 ///
 /// Both directions refuse to touch a record whose original class was never read: throttling such
 /// a pid would strand it at IDLE with nothing to restore to, and releasing it would be a guess at
-/// someone else's privilege level. The returned `Target` is what belongs in the undo ledger —
-/// `power` says whether a second lever is now out there, and an `Err` means nothing was changed.
+/// someone else's privilege level. A release additionally refuses a record with no instance stamp,
+/// however readable its saved class is — nothing ties that class to the process standing on the
+/// number. The returned `Target` is what belongs in the undo ledger — `power` says whether a second
+/// lever is now out there, and an `Err` means nothing was changed.
 pub fn set(t: Target, on: bool) -> anyhow::Result<Target> {
-    match instance(t) {
+    set_as(t, on, instance(t))
+}
+
+/// [`set`] with the pid already classified by the caller. The seam exists for the one branch no test
+/// can otherwise provoke without a protected process: a refusal to say whose pid this is must stop
+/// the write and keep the record, and that has to be the same code the engine runs.
+fn set_as(t: Target, on: bool, now: Instance) -> anyhow::Result<Target> {
+    match now {
         Instance::Reused => {
             anyhow::bail!(
                 "pid {} is a different process now than the one we throttled; leaving it alone",
@@ -268,26 +337,28 @@ pub fn set(t: Target, on: bool) -> anyhow::Result<Target> {
         );
     }
     if !on && t.created == 0 {
-        // Nothing identifies the instance, so the only evidence our change is still on it is the
-        // class we left there. Anything else means the priority belongs to somebody else's decision
-        // now, and writing the recorded class back would be a change dressed as a restore.
-        match priority(t.pid) {
-            Some(p) if p == IDLE_PRIORITY_CLASS.0 => {}
-            Some(_) => return Ok(Target { power: false, ..t }),
-            None => anyhow::bail!("pid {} could not be read to check its priority", t.pid),
-        }
+        // Nothing in this record identifies the instance it was written against, so no reading of
+        // the live process can tell our IDLE from an IDLE somebody else chose: a different process
+        // that legitimately runs idle passes the class check, and writing the dead process's saved
+        // class to it would be a privilege change dressed as a restore. The row stays on the ledger
+        // with the reason, and the operator decides — `throttle --off --pid N` after confirming who
+        // holds the number, or leave it and let the process' own lifetime settle it.
+        anyhow::bail!(
+            "the creation time of pid {} is unknown, so its IDLE class cannot be tied to the process we throttled; leaving it alone",
+            t.pid
+        );
     }
     let h = open(
         t.pid,
         PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
     )?;
-    // Asked of the handle this call is about to write through, not of an earlier probe:
-    // `instance()` above is a cheap pre-check against the ledger, and this is the last word. Between
+    // Asked of the handle this call is about to write through, not of the caller's earlier probe:
+    // that classification is a cheap pre-check against the ledger, and this is the last word. Between
     // the two, a throttled process can exit and its pid be handed to something else, and the
     // stranger would take our IDLE class (or our restore) with it.
     if t.created != 0 {
-        let now = procs::created_of(h);
-        if now != t.created {
+        let born = procs::created_of(h);
+        if born != t.created {
             let _ = unsafe { CloseHandle(h) };
             anyhow::bail!(
                 "pid {} is a different process now than the one we recorded; leaving it alone",
@@ -364,15 +435,22 @@ impl Release {
 
 /// Release every target we were told about. A pid that changed hands or exited counts as
 /// finished: there is nothing left to undo, and reporting it as a failure would bury the ones
-/// that matter.
+/// that matter. A pid the OS will not identify, or a record that cannot name its instance, is the
+/// opposite: unfinished, so its row survives with the reason attached.
 pub fn release_all(targets: &[Target]) -> Release {
+    release_reading(targets, &procs::stamp)
+}
+
+/// [`release_all`] with the stamps read by `read`, for the same reason as [`set_as`].
+fn release_reading(targets: &[Target], read: &dyn Fn(u32) -> procs::Stamp) -> Release {
     let mut out = Release::default();
     for t in targets {
-        if !t.live() {
+        let now = classify(*t, read(t.pid));
+        if !pending(now) {
             out.done.push(*t);
             continue;
         }
-        match set(*t, false) {
+        match set_as(*t, false, now) {
             Ok(_) => out.done.push(*t),
             Err(e) => out.failed.push((t.pid, e.to_string())),
         }
@@ -396,8 +474,9 @@ mod tests {
     fn our_own_process_is_the_same_instance() {
         let t = target(std::process::id());
         assert_ne!(t.created, 0, "the runner must report its own creation time");
-        assert_eq!(instance(t), Instance::Same);
-        assert!(t.live());
+        let now = instance(t);
+        assert_eq!(now, Instance::Same);
+        assert!(pending(now));
     }
 
     #[test]
@@ -422,7 +501,7 @@ mod tests {
             power: false,
         };
         // Self is openable, so the honest reading of this record is Recused. A protected pid reads
-        // as Unreadable, which `live()` keeps and `set()` refuses; the assertion that holds for
+        // as Unreadable, which the sweep keeps and `set()` refuses; the assertion that holds for
         // both is that an unreadable pid is never counted as done.
         assert!(
             !matches!(instance(t), Instance::Gone),
@@ -438,8 +517,9 @@ mod tests {
             priority: 0,
             power: false,
         };
-        assert_eq!(instance(t), Instance::Reused);
-        assert!(!t.live());
+        let now = instance(t);
+        assert_eq!(now, Instance::Reused);
+        assert!(!pending(now));
     }
 
     #[test]
@@ -452,8 +532,9 @@ mod tests {
             priority: 0,
             power: false,
         };
-        assert_eq!(instance(t), Instance::Gone);
-        assert!(!t.live());
+        let now = instance(t);
+        assert_eq!(now, Instance::Gone);
+        assert!(!pending(now));
     }
 
     #[test]
@@ -559,10 +640,12 @@ mod tests {
         priority(pid).unwrap_or(0x0020)
     }
 
-    /// The one release an unstamped record may claim: the process still shows the class we leave
-    /// behind, so the recorded original is a restore rather than a change of privilege.
+    /// The one release an unstamped record used to claim: the process still shows the class we leave
+    /// behind. That is not ownership — a different process that legitimately runs at IDLE passes the
+    /// same check, and the dead instance's saved class would be written onto it as if it were a
+    /// restore. The row is kept and the reason reported instead.
     #[test]
-    fn an_unstamped_release_only_lifts_a_process_still_at_idle() {
+    fn an_unstamped_release_refuses_a_process_still_at_idle() {
         let _g = solo();
         let pid = std::process::id();
         let live = target(pid);
@@ -575,13 +658,26 @@ mod tests {
             created: 0,
             ..applied
         };
-        let back = set(blind, false).unwrap();
-        assert!(!back.power, "an unstamped release reports nothing left");
+        let e = set(blind, false).unwrap_err().to_string();
+        assert!(e.contains("creation time"), "{e}");
+        assert_eq!(
+            priority(pid),
+            Some(IDLE_PRIORITY_CLASS.0),
+            "the refused release left the class exactly as it found it"
+        );
+        let r = release_all(std::slice::from_ref(&blind));
+        assert!(
+            r.done.is_empty(),
+            "an unidentifiable row is not finished work: {r:?}"
+        );
+        assert_eq!(r.failed.len(), 1, "the operator has to hear why: {r:?}");
+        // The same record with its stamp is a restore we may run, and the process comes back.
+        assert!(!set(applied, false).unwrap().power);
         assert_eq!(priority(pid), Some(live.priority));
     }
 
-    /// And when the class is no longer ours, an unstamped record has no business touching it: the
-    /// process reads as finished work instead of being rewritten.
+    /// And when the class is no longer ours, an unstamped record has even less to say about it: the
+    /// row survives as unfinished work rather than being spent on a guess.
     #[test]
     fn an_unstamped_release_walks_away_from_a_foreign_class() {
         let _g = solo();
@@ -598,12 +694,11 @@ mod tests {
             power: false,
         };
         let r = release_all(std::slice::from_ref(&blind));
-        assert_eq!(
-            r.done,
-            vec![blind],
-            "a class we did not leave is not our work to change"
+        assert!(
+            r.done.is_empty(),
+            "a record that cannot name its instance never retires its own row"
         );
-        assert!(r.clean(), "reported as finished, not as a failure: {r:?}");
+        assert_eq!(r.failed.len(), 1, "{r:?}");
         assert_eq!(priority(pid), Some(before), "nothing was written");
     }
 
@@ -636,8 +731,83 @@ mod tests {
         assert!(instance(live) == Instance::Same);
     }
 
-    /// The ledger is what `unblock-all` has to work from after a crash, so a record written by an
-    /// older build (no `power` field) still deserialises.
+    /// Finding #25: the branch the stale-stamp test cannot reach. A stamp read that was *refused* is
+    /// neither a recycle nor an exit: the row has to survive, and the write must never start. Driven
+    /// through the real release sweep by injecting the refusal, so a mis-map of `Stamp::Unknown` to
+    /// `Reused` — which silently forgives a process still holding our class — fails here.
+    #[test]
+    fn a_refused_stamp_read_holds_the_row_and_the_write() {
+        let _g = solo();
+        let pid = std::process::id();
+        let live = target(pid);
+        assert_ne!(live.created, 0, "the runner must be able to stamp itself");
+        assert_ne!(
+            live.priority, 0,
+            "the runner must be able to read its own class"
+        );
+        assert_eq!(
+            classify(live, procs::Stamp::Unknown),
+            Instance::Unreadable,
+            "a refusal is not a recycled pid"
+        );
+        assert!(
+            pending(Instance::Unreadable),
+            "a refusal is unfinished work, never a completed release"
+        );
+        let before = priority(pid).expect("the runner can read its own class");
+        let r = release_reading(std::slice::from_ref(&live), &|_| procs::Stamp::Unknown);
+        assert!(
+            r.done.is_empty(),
+            "a refused read forgave a throttle that is still in place: {r:?}"
+        );
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert!(
+            r.failed[0].1.contains("will not say"),
+            "the row reports the refusal, not a guess: {}",
+            r.failed[0].1
+        );
+        assert_eq!(
+            priority(pid),
+            Some(before),
+            "no SetPriorityClass was attempted on an unverifiable pid"
+        );
+    }
+
+    /// A finished release is what makes a row spent, and the only evidence for that is the class the
+    /// process carries now. A row whose pid reads back something else is a live throttle — possibly a
+    /// second writer's, recorded with the same stamp and the same saved class — so it cannot be
+    /// dropped as the tail of our own.
+    #[test]
+    fn a_row_is_spent_only_at_the_class_it_saved() {
+        let row = Target {
+            pid: 5,
+            created: 9,
+            priority: 0x20,
+            power: false,
+        };
+        assert!(
+            !applied_now(&row, Some(0x20)),
+            "restored to NORMAL: nothing left for the row to undo"
+        );
+        assert!(
+            applied_now(&row, Some(0x40)),
+            "held down at BELOW_NORMAL while the row says it was restored"
+        );
+        assert!(
+            applied_now(&row, Some(0x4000)),
+            "a class nobody chose is still a live throttle"
+        );
+        assert!(
+            !applied_now(&row, None),
+            "gone or protected: the row describes no live throttle"
+        );
+    }
+
+    /// The ledger is what `unblock-all` has to work from after a crash, so both shapes it has ever
+    /// had still load — and neither is allowed to borrow the other's fields. Finding #23: an old row
+    /// is the pair `[pid, original class]`, and reading it as a record whose trailing fields default
+    /// would hand the class to `created`, leave `priority` at 0, and turn a live throttle into a
+    /// pid that "changed hands" the moment anyone tried to release it.
     #[test]
     fn an_old_record_still_loads() {
         let t: Target = serde_json::from_str(r#"{"pid":1,"created":2,"priority":32}"#).unwrap();
@@ -651,6 +821,36 @@ mod tests {
             }
         );
         assert!(serde_json::from_str::<Target>(r#"{"pid":1}"#).is_ok());
+
+        let pair: Target = serde_json::from_str("[42, 32]").unwrap();
+        assert_eq!(
+            pair,
+            Target {
+                pid: 42,
+                created: 0,
+                priority: 32,
+                power: false
+            },
+            "the legacy pair's class ended up in the stamp"
+        );
+        // A full record survives the round trip through what `set` hands the ledger.
+        let full = Target {
+            pid: 7,
+            created: 99,
+            priority: 0x0040,
+            power: true,
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), full);
+        // A sequence that is neither of the two shapes is a corrupt file, and says so: guessing
+        // here is what strands a process at IDLE with its only undo record rewritten.
+        for bad in ["[42]", "[42, 32, 1, true]", r#""42""#, "null"] {
+            assert!(
+                serde_json::from_str::<Target>(bad).is_err(),
+                "{bad} was accepted as a throttle record"
+            );
+        }
+        assert!(serde_json::from_str::<Target>(r#"{"created":2,"priority":32}"#).is_err());
     }
     /// A retired claim deletes a ledger row, so it has to match the row this release wrote — not
     /// merely the pid, and not merely the instance either.

@@ -377,11 +377,15 @@ pub fn resolved_image(image: &str) -> anyhow::Result<String> {
 /// anchors a name in four different places depending on how it was spelled; a drive-relative one
 /// (`D:tool.exe`) needs that drive's own working directory, which no call here can read, so it is
 /// refused rather than guessed at from the wrong drive.
-fn split_root(unified: &str) -> anyhow::Result<(String, &str)> {
+///
+/// A `root` is the part a `..` may never leave, so whatever the caller is allowed to walk back out
+/// of has to come back as remainder, not as root — including the current directory a relative name
+/// was anchored in.
+fn split_root(unified: &str) -> anyhow::Result<(String, String)> {
     let b = unified.as_bytes();
     if b.len() >= 3 && b[1] == b':' && b[2] == b'\\' {
         let (root, rest) = unified.split_at(3);
-        return Ok((root.to_owned(), rest));
+        return Ok((root.to_owned(), rest.to_owned()));
     }
     if b.len() >= 2 && b[1] == b':' {
         anyhow::bail!(t!(
@@ -401,7 +405,7 @@ fn split_root(unified: &str) -> anyhow::Result<(String, &str)> {
             ));
         }
         let end = 2 + server.len() + 1 + share.len();
-        return Ok((format!("{}\\", &unified[..end]), &unified[end..]));
+        return Ok((format!("{}\\", &unified[..end]), unified[end..].to_owned()));
     }
     // Everything left is relative, so the command line's own directory is the only base it has.
     let cwd = std::env::current_dir()
@@ -422,9 +426,18 @@ fn split_root(unified: &str) -> anyhow::Result<(String, &str)> {
     }
     if let Some(rel) = unified.strip_prefix('\\') {
         // A leading separator means the current drive's root, not the current directory.
-        return Ok((cwd[..3].to_owned(), rel));
+        return Ok((cwd[..3].to_owned(), rel.to_owned()));
     }
-    Ok((format!("{}\\", cwd.trim_end_matches('\\')), unified))
+    // A bare relative name is anchored in the current directory, and that directory's own
+    // components have to arrive as remainder: `..` may walk back out of the directory the operator
+    // typed the name in, which is exactly what `C:\Apps\Tools` plus `..\node.exe` means to the OS.
+    let tail = cwd[3..].trim_end_matches('\\');
+    let rest = if tail.is_empty() {
+        unified.to_owned()
+    } else {
+        format!("{tail}\\{unified}")
+    };
+    Ok((cwd[..3].to_owned(), rest))
 }
 
 /// Whether `image` sits inside `dir`, compared case-insensitively and by path component.
@@ -661,6 +674,43 @@ mod tests {
         assert!(resolved_image("").is_err());
         assert!(resolved_image("   ").is_err());
         assert!(resolved_image("a\0b.exe").is_err());
+    }
+
+    /// A relative name belongs to the directory it was typed in, and that directory is not a root:
+    /// `..` has to be able to walk back out of it, the way the OS resolves it. Folding only the
+    /// caller's text leaves the parent component parked at the anchor instead, which sends the
+    /// eligibility gate and the filter off to a different executable than the one named.
+    #[test]
+    fn a_parent_component_leaves_the_directory_the_name_was_typed_in() {
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .replace('/', "\\");
+        let Some(up1) = Path::new(&cwd)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('/', "\\"))
+        else {
+            return; // a drive root as the working directory has no parent to walk into
+        };
+        assert_eq!(
+            resolved_image(r"..\node.exe").unwrap(),
+            format!("{up1}\\node.exe")
+        );
+        assert_eq!(
+            resolved_image(r".\..\node.exe").unwrap(),
+            format!("{up1}\\node.exe"),
+            "a `.` anchor does not make the parent pop stop either"
+        );
+        assert_eq!(
+            resolved_image(r"sub\..\..\node.exe").unwrap(),
+            format!("{up1}\\node.exe")
+        );
+        // Past the drive there is nowhere left to go, exactly as above a root: the runaway `..`
+        // collapses onto the volume rather than escaping it.
+        assert_eq!(
+            resolved_image(r"..\..\..\..\..\node.exe").unwrap(),
+            format!("{}node.exe", &cwd[..3])
+        );
     }
 
     /// The gate has to refuse the forms a filter can never answer to, not just the traversal ones:

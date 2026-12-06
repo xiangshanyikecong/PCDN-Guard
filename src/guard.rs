@@ -217,6 +217,12 @@ pub struct Engine {
     /// the next window and reinstall what was just released, which turns "Restore all" into a
     /// one-window pause. The hold ends when the image's own verdict clears or the mode changes.
     released: HashSet<String>,
+    /// Images whose WFP half the operator released while a soft limit could not be restored. The
+    /// block is gone and stays gone for this mode; the row still shows the throttle, because that
+    /// effect really is installed and the next release press has to be able to reach it. Without
+    /// this, the same verdict that produced the block reinstalls the filters a button press removed
+    /// the moment the scorer looks at the process again.
+    released_wfp: HashSet<String>,
     /// Node domains "Restore all" pulled out of hosts, held the same way as a released image. The
     /// image hold cannot cover them: an endpoint is cut for a report-only verdict too, and that
     /// process never gets a track for the release to mark.
@@ -271,6 +277,7 @@ impl Engine {
             own_hosts: HashSet::new(),
             own_pins: HashSet::new(),
             released: HashSet::new(),
+            released_wfp: HashSet::new(),
             held_endpoints: HashSet::new(),
             sinkhole_closed: None,
             n: 0,
@@ -302,6 +309,7 @@ impl Engine {
         // A hand release speaks about the mode it was made in: lifting a throttle under
         // soft-limit is not a promise to spare the same process once the operator asks for blocks.
         self.released.clear();
+        self.released_wfp.clear();
         self.held_endpoints.clear();
         // Opening the engine is cheap and idempotent; doing it here means an operator who
         // elevated after launch still gets real blocks without restarting the run.
@@ -484,20 +492,15 @@ impl Engine {
             // neither does one they just released by hand, or "restore" would last one window.
             if sink_open && spared_by.is_none() && !held {
                 if let Some(doms) = endpoints_for(&self.reg, v) {
-                    for d in doms {
-                        if !self.sunk.contains(d)
-                            && !pending.contains(d)
-                            // Held back by "Restore all": the endpoint was cut, the operator asked
-                            // for it back, and the verdict alone would put it in the file again.
-                            && !self.held_endpoints.contains(d)
-                            // A preview only ever suppresses another preview: it records what the
-                            // dry run would have written, and once the operator turns enforcing on
-                            // the domain has to reach the file.
-                            && !(self.dry && self.preview.contains(d))
-                        {
-                            pending.push(d.clone());
-                        }
-                    }
+                    let more = endpoints_to_cut(
+                        doms,
+                        &self.sunk,
+                        &pending,
+                        &self.held_endpoints,
+                        &self.preview,
+                        self.dry,
+                    );
+                    pending.extend(more);
                 }
             }
             if v.action == Action::None {
@@ -554,7 +557,7 @@ impl Engine {
         rows.sort_by(|a, b| b.up.total_cmp(&a.up));
 
         if !pending.is_empty() {
-            self.sinkhole(&pending);
+            self.sinkhole(&pending, false);
         }
         // Copy, not drain: the heartbeat below still reports this window's tally.
         for (r, c) in spared.iter() {
@@ -572,7 +575,17 @@ impl Engine {
             // Nothing installed and the operator said "restore": keep the judgement on the row,
             // drop the intention. An effect that is still in place keeps its own want, so a release
             // that failed halfway stays offered instead of being quietly re-applied over.
-            t.want = wanted(self.released.contains(image), w.action, t.applied);
+            t.want = wanted(
+                self.released.contains(image),
+                self.released_wfp.contains(image),
+                w.action,
+                t.applied,
+            );
+            if t.applied == Action::None && t.throttled.is_empty() {
+                // Nothing is installed any more, so there is no half-finished release left to
+                // protect: whoever throttled it next, or let the process exit, settled it.
+                self.released_wfp.remove(image);
+            }
         }
         for (image, t) in self.tracks.iter_mut() {
             if !wants.contains_key(image) {
@@ -708,7 +721,10 @@ impl Engine {
             }
             if retired && !added.is_empty() {
                 // Persist immediately: a guard killed by Ctrl-C must still be undoable.
-                ledger = record_throttled(&added).err().map(|e| e.to_string());
+                match record_throttled(&added) {
+                    Ok(rows) => adopt_rows(&mut t.throttled, &rows),
+                    Err(e) => ledger = Some(e.to_string()),
+                }
             }
             if ok && !self.dry {
                 t.applied = want;
@@ -759,7 +775,8 @@ impl Engine {
                 ),
             );
             if want.needs_wfp() && ok && !self.dry {
-                self.report_state(self.flush_state());
+                let closing = self.flush_state();
+                self.report_state(closing);
             }
             let mut log_err: Option<String> = None;
             if let Some(f) = self.log.as_mut() {
@@ -916,8 +933,12 @@ impl Engine {
 
     /// Write the region. One refusal (not elevated, file locked) closes the lever for the run
     /// instead of failing every window against the same wall.
-    fn sinkhole(&mut self, pending: &[String]) {
-        if self.dry {
+    ///
+    /// `by_hand` is the operator naming the domain themselves, and it is the one cut a rehearsal does
+    /// not downgrade: "report only" describes what the scorer decides on its own, not what the
+    /// operator pressed, and a preview they cannot see in the file reads as a broken button.
+    fn sinkhole(&mut self, pending: &[String], by_hand: bool) {
+        if self.dry && !by_hand {
             let n = pending.len();
             let list = pending.join(" ");
             self.say(
@@ -970,7 +991,8 @@ impl Engine {
                              falls back to CDN, peers stop; `unblock-all` reverts"
                         ),
                     );
-                    self.report_state(self.flush_state());
+                    let closing = self.flush_state();
+                    self.report_state(closing);
                 }
             }
             Err(e) => {
@@ -1082,6 +1104,10 @@ impl Engine {
             // block would keep the ledger claiming a block that no longer exists and, worse, let
             // the panel offer "restore" for a decision that was already carried out.
             t.applied = Action::Throttle;
+            // And the block stays gone: the same verdict is still standing, so without this hold the
+            // next window installs the filters this button just removed, and the operator's release
+            // lasts as long as it takes the sampler to blink.
+            self.released_wfp.insert(image.to_string());
         }
         self.book_claims(&freed);
         self.own_images.insert(image.to_string());
@@ -1193,16 +1219,27 @@ impl Engine {
         // `clear` answers the two questions `is_ours` conflated: whether there was anything of
         // ours to remove, and whether the file could be read or written at all.
         let mut hosts_clean = true;
+        let mut cleared: Vec<String> = Vec::new();
         match hosts::path() {
             Some(f) => match hosts::clear(&f) {
-                Ok(0) => {
+                Ok(gone) if gone.is_empty() => {
+                    // Not "the file is untouched": an empty marker pair left by an earlier run is
+                    // removed by this same call, and a name the operator took out of hosts by hand
+                    // leaves nothing here to report.
                     let path = f.display().to_string();
-                    out.push(t!("hosts：{path} 未改动", "hosts: {path} is untouched"));
+                    out.push(t!(
+                        "hosts：{path} 内没有本引擎的域名",
+                        "hosts: no endpoint of ours was in {path}"
+                    ));
                 }
-                Ok(n) => out.push(t!(
-                    "hosts：移除 {n} 个被黑洞的节点域名",
-                    "hosts: removed {n} sinkholed endpoint(s)"
-                )),
+                Ok(gone) => {
+                    let n = gone.len();
+                    out.push(t!(
+                        "hosts：移除 {n} 个被黑洞的节点域名",
+                        "hosts: removed {n} sinkholed endpoint(s)"
+                    ));
+                    cleared = gone;
+                }
                 Err(e) => {
                     hosts_clean = false;
                     out.push(t!("hosts：{e}", "hosts: {e}"));
@@ -1248,11 +1285,12 @@ impl Engine {
         }
         self.own_images.extend(self.tracks.keys().cloned());
         if hosts_clean {
-            self.own_hosts.extend(self.sunk.iter().cloned());
+            let gone = released_hosts(&self.sunk, &cleared);
+            let n = gone.len();
+            self.own_hosts.extend(gone.iter().cloned());
             // Held directly, not through the image: an endpoint can be cut for a process whose
             // verdict is report-only, and that image never gets a track to hold it back from.
-            let n = self.sunk.len();
-            self.held_endpoints.extend(self.sunk.iter().cloned());
+            self.held_endpoints.extend(gone);
             self.sunk.clear();
             self.preview.clear();
             if n > 0 {
@@ -1275,7 +1313,9 @@ impl Engine {
     }
 
     /// Operator-initiated cut: a domain named in the panel goes through the same writer the
-    /// verdict loop uses, so it inherits the dry-run path, the refusal list and the dedup.
+    /// verdict loop uses, so it inherits the refusal list and the dedup. Rehearsal mode does not
+    /// downgrade it — the same rule that lets "Release" work in a dry run, since nothing the scorer
+    /// decided is being applied here.
     pub fn cut_endpoints(&mut self, doms: &[String]) -> String {
         if doms.is_empty() {
             return t!("未填写节点域名", "no endpoint named");
@@ -1284,23 +1324,25 @@ impl Engine {
         // Named by hand, so the automatic hold from an earlier "Restore all" is lifted for these:
         // the operator is retrying the cut, not asking the scorer to guess again. The same press is
         // the explicit retry a closed lever needs — elevation may have arrived since it closed.
-        for d in doms {
-            self.held_endpoints.remove(&d.to_lowercase());
+        let doms: Vec<String> = doms.iter().map(|d| hosts::canonical(d)).collect();
+        for d in &doms {
+            self.held_endpoints.remove(d);
         }
         self.sinkhole_closed = None;
-        self.sinkhole(doms);
+        self.sinkhole(&doms, true);
         let added = self.sunk.len().saturating_sub(before);
         let want = doms.len();
-        if self.dry {
-            return t!(
-                "拟黑洞 {want} 个节点域名（演练模式）",
-                "would sinkhole {want} endpoint(s) (dry run)"
-            );
-        }
-        t!(
+        let done = t!(
             "已黑洞 {added}/{want} 个节点域名",
             "{added} of {want} endpoint(s) now sinkholed"
-        )
+        );
+        if self.dry {
+            return t!(
+                "{done}（演练模式下手动截断仍然生效）",
+                "{done} (a hand cut writes even in a rehearsal)"
+            );
+        }
+        done
     }
 
     /// Snapshot of what the operator should see right now.
@@ -1432,8 +1474,9 @@ impl Engine {
     }
 
     /// Persist what is still applied, so a closed window cannot strand a throttle or a block.
-    pub fn flush_state(&self) -> anyhow::Result<()> {
-        self.persist(&self.ledger())
+    pub fn flush_state(&mut self) -> anyhow::Result<()> {
+        let ours = self.ledger();
+        self.persist(&ours)
     }
 
     /// Write our half of the ledger, keeping what belongs to someone else.
@@ -1445,20 +1488,24 @@ impl Engine {
     /// actions land and as releases are confirmed) are replaced with the current view; everything
     /// else on disk stays. The whole merge runs inside the file's lock, so a CLI writer cannot
     /// lose its record between our read and our write.
-    fn persist(&self, ours: &StateFile) -> anyhow::Result<()> {
+    fn persist(&mut self, ours: &StateFile) -> anyhow::Result<()> {
         // Two claims, because the two questions differ: `writing` is what this run is recording now,
         // `own_pids` is what an earlier release settled without being able to write. A row matching
         // neither belongs to another writer and stays untouched, so a CLI throttle recorded after
         // our last window cannot be dropped between our read and our write.
         let writing = ours.throttled.clone();
-        let claims = &self.own_pids;
+        let claims = self.own_pids.clone();
         let images = &self.own_images;
         let hosts = &self.own_hosts;
-        let pins = &self.own_pins;
+        let pins: HashSet<String> = self.own_pins.iter().cloned().collect();
         let ours_pins = ours.pins.clone();
-        with_state(|st| {
+        let r = with_state(|st| {
             st.throttled.retain(|t| {
-                !writing.iter().any(|w| w.same_claim(t)) && !claims.iter().any(|c| c.still_ours(t))
+                // A claim only entitles this run to delete the row its release finished. If the
+                // process is throttled again — by us or by another writer holding the same class —
+                // the row is a live undo, not the tail of our old one.
+                !writing.iter().any(|w| w.same_claim(t))
+                    && !claims.iter().any(|c| c.still_ours(t) && !t.still_applied())
             });
             st.throttled.extend(ours.throttled.iter().copied());
             st.throttled.sort_by_key(|t| (t.pid, t.created));
@@ -1466,8 +1513,17 @@ impl Engine {
                 .dedup_by(|a, b| a.pid == b.pid && a.created == b.created);
             merge_keys(&mut st.blocked, &ours.blocked, images);
             merge_keys(&mut st.hosts, &ours.hosts, hosts);
-            merge_pins(&mut st.pins, &ours_pins, pins);
-        })
+            merge_pins(&mut st.pins, &ours_pins, &pins);
+        });
+        // A spent pin claim must not outlive the write that applied it. Image and host claims stay,
+        // because those say "this run released it, keep it released"; a pin claim only says "the row I
+        // read before the sweep is mine to delete". Held after that, it silently retires the *next*
+        // row for the same domain and endpoint — one another shell recorded for a filter this engine
+        // never deleted — and `unblock --domain` is left with no address to work from.
+        if r.is_ok() {
+            self.own_pins.clear();
+        }
+        r
     }
 
     /// The closing sentence, identical in shape to the one the console prints.
@@ -1526,15 +1582,65 @@ fn endpoints_for<'r>(reg: &'r Registry, v: &crate::score::Verdict) -> Option<&'r
         .map(|r| r.domains.as_slice())
 }
 
+/// The rule's endpoints that a window still wants cut, named under the key [`hosts::apply`] commits
+/// with. A custom rule can spell `Node.Example.com` while the hosts file, the `sunk` set and the
+/// "Restore all" hold all carry `node.example.com`; comparing the rule's own spelling walks past every
+/// one of them and reinstalls what the operator just took out.
+///
+/// A hold suppresses the write; a preview suppresses only another preview, because a dry run records
+/// what it would have written without the domain ever reaching the file.
+fn endpoints_to_cut(
+    doms: &[String],
+    sunk: &HashSet<String>,
+    pending: &[String],
+    held: &HashSet<String>,
+    preview: &HashSet<String>,
+    dry: bool,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in doms.iter().map(|d| hosts::canonical(d)) {
+        if sunk.contains(&d) || pending.contains(&d) || held.contains(&d) || out.contains(&d) {
+            continue;
+        }
+        if dry && preview.contains(&d) {
+            continue;
+        }
+        out.push(d);
+    }
+    out
+}
+
 /// What a window should *want* from an image. A hand release suppresses the action while leaving
 /// the judgement standing, but only over an image that is actually clear: if a filter or a
 /// throttle record survived the release, the row has to keep asking for the lever that removes it.
-fn wanted(released: bool, verdict: Action, applied: Action) -> Action {
+fn wanted(released: bool, wfp_released: bool, verdict: Action, applied: Action) -> Action {
     if released && applied == Action::None && verdict > Action::None {
         Action::None
+    } else if wfp_released && verdict.needs_wfp() && !applied.needs_wfp() {
+        // The operator's release removed the filters and could not restore the throttle. Asking for
+        // the block again would take back the half of that press that worked, so the want is capped
+        // at what is genuinely still installed — and at nothing, if the throttle went too.
+        if applied == Action::None {
+            Action::None
+        } else {
+            Action::Throttle
+        }
     } else {
         verdict
     }
+}
+
+/// Everything a "Restore all" press has to keep down afterwards: the endpoints this process tracked,
+/// plus every name the hosts file handed back. An entry an earlier run wrote sits in our region and in
+/// no live `sunk` set, and holding back only the tracked names lets the next window sinkhole the rest
+/// straight back in. Names are folded to the key [`hosts::apply`] commits with, which is the form the
+/// hold is read in.
+fn released_hosts(tracked: &HashSet<String>, cleared: &[String]) -> HashSet<String> {
+    tracked
+        .iter()
+        .cloned()
+        .chain(cleared.iter().map(|d| hosts::canonical(d)))
+        .collect()
 }
 
 fn row(p: &ProcStat, v: &crate::score::Verdict, spared: Option<&'static str>) -> ProcRow {
@@ -1696,34 +1802,63 @@ fn apply(
                     ));
                     continue;
                 }
+                // The class the process has right now is committed before this command overwrites it.
+                // Recording after the write only covered a run that lived long enough to record: a
+                // guard stopped between the two left the process at IDLE with no undo on disk. A row
+                // for a write that never landed is taken back out below, so nothing here reports a
+                // throttle that is not running.
+                let pending = match record_throttled(std::slice::from_ref(&live)) {
+                    Ok(rows) => rows.first().copied().unwrap_or(live),
+                    Err(e) => {
+                        errs.push(format!(
+                            "{}: its original class could not be recorded, so it was left alone: {e}",
+                            live.pid
+                        ));
+                        continue;
+                    }
+                };
                 match throttle::set(live, true) {
                     Ok(t) => {
-                        // Written before the next pid is touched, and taken back if it will not
-                        // write. A process left at IDLE with no row on disk has no undo anywhere:
-                        // the ledger in memory dies with this window, and neither `throttle --off`
-                        // nor `unblock-all` can recover a class nothing recorded.
+                        // The write landed; the row is refreshed with what it actually did, power flag
+                        // included. A refresh that fails still has the pending row on disk, so the
+                        // priority is put back rather than held down by a record this run cannot finish.
                         if let Err(e) = record_throttled(std::slice::from_ref(&t)) {
                             match throttle::set(t, false) {
-                                Ok(_) => errs.push(format!(
-                                    "{}: state write failed, so its priority was put back: {e}",
-                                    t.pid
-                                )),
-                                Err(re) => {
-                                    // The rollback is what failed: the row stays in the returned
-                                    // ledger so the next sweep retries the write, and the line says
-                                    // what to do if this run never gets that far.
+                                Ok(_) => {
+                                    let _ = forget_throttled(std::slice::from_ref(&pending));
                                     errs.push(format!(
-                                        "{}: state write failed and the priority could not be restored ({re}) — it is at IDLE with no record, restore it by hand",
+                                        "{}: state write failed, so its priority was put back: {e}",
                                         t.pid
+                                    ))
+                                }
+                                Err(re) => {
+                                    // The rollback is what failed. The pending row is this instance's
+                                    // undo and now describes a live throttle, so it stays, and the line
+                                    // says how to spend it if this run never gets that far.
+                                    errs.push(format!(
+                                        "{}: state write failed and the priority could not be restored ({re}) — it is at IDLE, with its original class recorded; `throttle --off --pid {}` restores it",
+                                        t.pid, t.pid
                                     ));
-                                    done.push(t);
+                                    done.push(pending);
                                 }
                             }
                         } else {
                             done.push(t);
                         }
                     }
-                    Err(e) => errs.push(e.to_string()),
+                    Err(e) => {
+                        // Refused before it wrote anything, so the pending row is not the undo of a
+                        // change. It comes back out; `forget_throttled` only drops a row whose live
+                        // class still equals the saved one, so a write that landed halfway keeps it.
+                        if let Err(re) = forget_throttled(std::slice::from_ref(&pending)) {
+                            errs.push(format!(
+                                "{}: {e} (and its pending record could not be cleared: {re})",
+                                live.pid
+                            ));
+                        } else {
+                            errs.push(e.to_string());
+                        }
+                    }
                 }
             }
             (!done.is_empty() || errs.is_empty(), errs.join("; "), done)
@@ -1930,18 +2065,41 @@ fn merge_pins(disk: &mut Vec<Pin>, ours: &[Pin], owned: &HashSet<String>) {
 
 /// Merge freshly throttled pids into the on-disk record, so a later `unblock-all` from a
 /// different shell restores the exact priority class rather than assuming NORMAL.
-pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<()> {
+///
+/// The rows come back as the ledger now holds them, which is the caller's only chance to agree: a
+/// track that keeps its own pre-merge view is what the next flush writes back, and that view can say
+/// `IDLE` where an earlier writer had saved `NORMAL`.
+pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<Vec<throttle::Target>> {
     if targets.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     with_state(|st| {
+        let mut out = Vec::with_capacity(targets.len());
         for t in targets {
             match st.throttled.iter_mut().find(|x| x.same_claim(t)) {
-                Some(x) => *x = merge_record(*x, *t),
-                None => st.throttled.push(*t),
+                Some(x) => {
+                    *x = merge_record(*x, *t);
+                    out.push(*x);
+                }
+                None => {
+                    st.throttled.push(*t);
+                    out.push(*t);
+                }
             }
         }
+        out
     })
+}
+
+/// Fold the rows the ledger kept back into the track, which is what every later flush writes. A track
+/// row read off an already-throttled process says IDLE; left alone it would overwrite the NORMAL class
+/// an earlier writer saved, and the eventual release would leave the process soft-limited for good.
+fn adopt_rows(track: &mut [throttle::Target], rows: &[throttle::Target]) {
+    for row in rows {
+        if let Some(cur) = track.iter_mut().find(|x| x.same_claim(row)) {
+            *cur = *row;
+        }
+    }
 }
 
 /// Fold a new claim into the row this pid already has.
@@ -1950,6 +2108,13 @@ pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<()> {
 /// turns the undo into a no-op that leaves the process soft-limited forever. So the class already on
 /// disk wins, and the row is only replaced when the stamp says the number changed hands.
 fn merge_record(old: throttle::Target, new: throttle::Target) -> throttle::Target {
+    // An unstamped row cannot be shown to describe the same instance as a stamped one, so its saved
+    // class is not inheritable: a `HIGH` recorded for a process that has since exited would be
+    // written next to the new stamp and handed back to whatever took the number, which is a privilege
+    // change dressed as a restore. The fresh reading is this instance's own.
+    if old.created == 0 && new.created != 0 {
+        return new;
+    }
     if old.created != 0 && new.created != 0 && old.created != new.created {
         return new;
     }
@@ -1984,8 +2149,13 @@ pub fn forget_throttled(done: &[throttle::Target]) -> anyhow::Result<()> {
         // `still_ours`, not `same_claim`: between the release and this write another command may
         // have throttled the same instance again and saved a different original class. That row is
         // its undo, and deleting ours would leave the process soft-limited with nothing to read.
+        //
+        // And a row is only ours to drop once the process really is back at the class the row saved.
+        // A second writer can throttle the same instance and record the *same* class we restored,
+        // which `still_ours` cannot distinguish from our own row — without this check the delete
+        // below is what the other writer's undo becomes.
         st.throttled
-            .retain(|t| !done.iter().any(|d| d.still_ours(t)))
+            .retain(|t| !done.iter().any(|d| d.still_ours(t) && !t.still_applied()))
     })
 }
 
@@ -2009,54 +2179,72 @@ pub fn record_block(domain: &str, pins: &[Pin]) -> anyhow::Result<()> {
     })
 }
 
-/// Take a domain's pins out of the record, and report which of them another domain still holds.
+/// A domain's pins, and which of them a domain that is *still blocked* also claims.
 ///
 /// Two vendor names can resolve to one CDN address; lifting the first must not silently open the
-/// second, so a shared endpoint is returned in `shared` and the caller leaves its filter alone.
-pub fn take_pins(domain: &str) -> anyhow::Result<(Vec<Pin>, Vec<Pin>)> {
+/// second, so those endpoints come back in `shared` and the caller leaves their filters alone. The
+/// other owner has to be a live claim for that to mean anything: a name this tool already released
+/// keeps an old row for retry bookkeeping, and it must not hold this domain's filter shut forever.
+///
+/// Reading leaves the record untouched, which is the point. A release that dies halfway still has
+/// every row to name the filters it left behind, so nothing here has to be handed back before the
+/// engine is opened.
+pub fn read_pins(domain: &str) -> anyhow::Result<(Vec<Pin>, Vec<Pin>)> {
     let domain = domain.to_lowercase();
-    with_state(|st| {
-        let mine: Vec<Pin> = st
-            .pins
-            .iter()
-            .filter(|p| p.domain == domain)
-            .cloned()
-            .collect();
-        let shared: Vec<Pin> = mine
-            .iter()
-            .filter(|p| {
-                st.pins.iter().any(|q| {
-                    q.domain != p.domain && q.ip == p.ip && q.port == p.port && q.proto == p.proto
-                })
-            })
-            .cloned()
-            .collect();
-        st.pins.retain(|p| p.domain != domain);
-        (mine, shared)
+    with_state(|st| partition_pins(st, &domain))
+}
+
+/// The rows under `domain`, and the subset a still-blocked second domain shares.
+fn partition_pins(st: &StateFile, domain: &str) -> (Vec<Pin>, Vec<Pin>) {
+    let mine: Vec<Pin> = st
+        .pins
+        .iter()
+        .filter(|p| p.domain == domain)
+        .cloned()
+        .collect();
+    let shared: Vec<Pin> = mine
+        .iter()
+        .filter(|p| shared_live(st, p))
+        .cloned()
+        .collect();
+    (mine, shared)
+}
+
+/// Whether a domain that is still blocked claims this exact endpoint.
+fn shared_live(st: &StateFile, p: &Pin) -> bool {
+    st.pins.iter().any(|q| {
+        q.domain != p.domain
+            && q.ip == p.ip
+            && q.port == p.port
+            && q.proto == p.proto
+            && st.hosts.iter().any(|h| h == &q.domain)
     })
 }
 
-/// Put pins back under the domain they came from after an undo that could not finish.
+/// Retire the rows a finished release accounted for, and only those.
 ///
-/// Unlike [`record_block`] this does not re-add the hosts entry: that half really was removed, and
-/// claiming it back would make `status` report a sinkhole that is not in the file. The pins are the
-/// part still worth retrying, so they stay in the record until a filter is confirmed gone.
-pub fn restore_pins(domain: &str, pins: &[Pin]) -> anyhow::Result<()> {
+/// The caller passes a row for each filter it confirmed deleted, plus — when it was asked to release
+/// the whole name and nothing failed — the rows it skipped because another blocked domain still
+/// claims them. That last part is safe precisely because the claim is live: the other name's own row
+/// is what lifts the shared filter later, so keeping ours would strand it under a domain that has
+/// nothing left to undo. A row another run recorded while this release was working is not in the
+/// list and stays.
+pub fn retire_pins(domain: &str, done: &[Pin]) -> anyhow::Result<()> {
+    if done.is_empty() {
+        return Ok(());
+    }
     let domain = domain.to_lowercase();
-    let pins = pins.to_vec();
-    with_state(|st| {
-        for p in pins {
-            if !st.pins.iter().any(|x| {
-                x.domain == domain && x.ip == p.ip && x.port == p.port && x.proto == p.proto
-            }) {
-                let mut p = p;
-                p.domain = domain.clone();
-                st.pins.push(p);
-            }
-        }
-        st.pins.sort_by(|a, b| {
-            (&a.domain, &a.ip, a.port, a.proto).cmp(&(&b.domain, &b.ip, b.port, b.proto))
-        });
+    let done = done.to_vec();
+    with_state(|st| retire_rows(st, &domain, &done))
+}
+
+/// Drop the listed rows of one domain, matched the way the release matched their filters.
+fn retire_rows(st: &mut StateFile, domain: &str, done: &[Pin]) {
+    st.pins.retain(|p| {
+        !(p.domain == domain
+            && done
+                .iter()
+                .any(|q| q.ip == p.ip && q.port == p.port && q.proto == p.proto))
     })
 }
 
@@ -2068,9 +2256,10 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_record, wanted};
+    use super::{adopt_rows, endpoints_to_cut, merge_record, released_hosts, wanted};
     use crate::enforce::throttle;
     use crate::score::Action;
+    use std::collections::HashSet;
 
     /// Two throttles of one instance must not turn the undo into a no-op: the second reads
     /// back the IDLE class the first left there, and saving that as "original" releases nothing.
@@ -2112,22 +2301,326 @@ mod tests {
         assert_eq!((m.created, m.priority), (111, 0x40));
     }
 
+    /// The row written before the priority change is the one the write folds into, not a row the write
+    /// replaces: the pending record holds the class the process had, and the refresh adds the power
+    /// flag the pre-write reading could not know. A later window re-reading the process at IDLE must
+    /// still not move that class onto the record, or the undo restores nothing.
+    #[test]
+    fn a_pending_row_is_what_the_write_folds_into() {
+        let pending = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: false,
+        };
+        let applied = throttle::Target {
+            power: true,
+            ..pending
+        };
+        assert_eq!(merge_record(pending, applied), applied);
+        let reread = throttle::Target {
+            priority: 0x40,
+            power: true,
+            ..pending
+        };
+        let folded = merge_record(pending, reread);
+        assert_eq!((folded.priority, folded.power), (0x20, true), "{folded:?}");
+    }
+
+    /// The track is what the next flush writes, so the merged ledger row has to reach it: a row that
+    /// read IDLE off an already-throttled process would otherwise replace the NORMAL class an earlier
+    /// writer saved, and a row for another instance of the number is not this track's to rewrite.
+    #[test]
+    fn the_track_adopts_the_class_the_ledger_kept() {
+        let mine = throttle::Target {
+            pid: 9,
+            created: 200,
+            priority: 0x40,
+            power: true,
+        };
+        let other = throttle::Target {
+            pid: 9,
+            created: 100,
+            priority: 0x80,
+            power: false,
+        };
+        let mut track = vec![mine];
+        // What the disk answered for this instance: the class the first writer recorded.
+        let kept = throttle::Target {
+            priority: 0x20,
+            ..mine
+        };
+        adopt_rows(&mut track, &[kept, other]);
+        assert_eq!(track.len(), 1);
+        assert_eq!(
+            track[0].priority, 0x20,
+            "the flush would overwrite the undo"
+        );
+        assert_eq!(track[0].created, 200);
+    }
+
+    /// A row that never recorded a stamp cannot be shown to describe the process now standing on the
+    /// number: it may belong to one that exited, and `same_claim` matches it to anything for the
+    /// opposite reason — one release must not delete a row it did not finish. So the saved class may
+    /// travel from it to a stamped record, but never the other way round.
+    #[test]
+    fn an_unstamped_class_does_not_become_a_live_process_original() {
+        let legacy = throttle::Target {
+            pid: 8,
+            created: 0,
+            priority: 0x80,
+            power: true,
+        };
+        let fresh = throttle::Target {
+            pid: 8,
+            created: 4242,
+            priority: 0x20,
+            power: false,
+        };
+        let m = merge_record(legacy, fresh);
+        assert_eq!(
+            m.priority, 0x20,
+            "a dead process's HIGH was written as this instance's original class"
+        );
+        assert_eq!(m.created, 4242);
+        assert!(
+            !m.power,
+            "an unverifiable power lever moved onto the new instance"
+        );
+
+        // Two unstamped rows are still one record: with nothing to compare, the class already on
+        // disk is the only reading anybody has.
+        let also = throttle::Target {
+            pid: 8,
+            created: 0,
+            priority: 0x20,
+            power: true,
+        };
+        let m = merge_record(legacy, also);
+        assert_eq!((m.created, m.priority), (0, 0x80));
+        assert!(m.power);
+    }
+
     /// The "Restore all" contract: a release holds the image back for the rest of the mode, but it
     /// is not allowed to hide an effect that is still installed — that row is the only way the
     /// operator gets offered the lever that removes it.
     #[test]
     fn a_release_holds_a_clear_image_but_not_a_live_one() {
-        assert_eq!(wanted(true, Action::Block, Action::None), Action::None);
-        assert_eq!(wanted(true, Action::Throttle, Action::None), Action::None);
-        // Still blocked in the engine: the release failed, so the want survives to offer it again.
-        assert_eq!(wanted(true, Action::Block, Action::Block), Action::Block);
         assert_eq!(
-            wanted(true, Action::CutUdp, Action::Throttle),
-            Action::CutUdp
+            wanted(true, false, Action::Block, Action::None),
+            Action::None
+        );
+        assert_eq!(
+            wanted(true, false, Action::Throttle, Action::None),
+            Action::None
+        );
+        // Still blocked in the engine: the release failed, so the want survives to offer it again.
+        assert_eq!(
+            wanted(true, false, Action::Block, Action::Block),
+            Action::Block
         );
         // Nothing on hold behaves exactly as the verdict says.
-        assert_eq!(wanted(false, Action::Block, Action::None), Action::Block);
-        assert_eq!(wanted(false, Action::None, Action::None), Action::None);
-        assert_eq!(wanted(true, Action::None, Action::None), Action::None);
+        assert_eq!(
+            wanted(false, false, Action::Block, Action::None),
+            Action::Block
+        );
+        assert_eq!(
+            wanted(false, false, Action::None, Action::None),
+            Action::None
+        );
+        assert_eq!(
+            wanted(true, false, Action::None, Action::None),
+            Action::None
+        );
+    }
+
+    /// "Restore all" holds back every name the hosts file gave back, not just the endpoints the engine
+    /// was tracking: an entry an earlier run wrote is in our region and in no live `sunk` set, so a
+    /// hold built from the tracked names alone re-sinkholed it on the next window.
+    #[test]
+    fn restore_all_holds_every_name_the_file_gave_back() {
+        let tracked: HashSet<String> = ["a.com".to_string(), "b.com".to_string()]
+            .into_iter()
+            .collect();
+        let cleared = vec!["B.COM ".to_string(), "c.com".to_string()];
+        let mut got: Vec<String> = released_hosts(&tracked, &cleared).into_iter().collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "a.com".to_string(),
+                "b.com".to_string(),
+                "c.com".to_string()
+            ]
+        );
+    }
+
+    /// The verdict compares endpoints under the writer's key, so a rule spelling that differs only in
+    /// case stops re-cutting a domain "Restore all" released, and two spellings of one name do not
+    /// reach the hosts file as two rows.
+    #[test]
+    fn a_rule_spelling_is_cut_under_the_hosts_key() {
+        let sunk: HashSet<String> = ["node.example.com".to_string()].into_iter().collect();
+        let held: HashSet<String> = ["held.example.com".to_string()].into_iter().collect();
+        let preview: HashSet<String> = ["seen.example.com".to_string()].into_iter().collect();
+        let rule = vec![
+            "Node.Example.com".to_string(),
+            " HELD.example.com ".to_string(),
+            "Seen.Example.com".to_string(),
+            "New.Example.com".to_string(),
+            "new.example.com".to_string(),
+        ];
+        // Enforcing: the sunk and held names drop out, the previewed one still reaches the file, and
+        // the two spellings of the new name collapse into one row.
+        assert_eq!(
+            endpoints_to_cut(&rule, &sunk, &[], &held, &preview, false),
+            vec![
+                "seen.example.com".to_string(),
+                "new.example.com".to_string()
+            ]
+        );
+        // Rehearsal: a name the last preview already named is not previewed twice.
+        assert_eq!(
+            endpoints_to_cut(&rule, &sunk, &[], &held, &preview, true),
+            vec!["new.example.com".to_string()]
+        );
+        // A name already collected for this window is not collected again.
+        let pending = vec!["new.example.com".to_string()];
+        assert_eq!(
+            endpoints_to_cut(&rule, &sunk, &pending, &held, &preview, false),
+            vec!["seen.example.com".to_string()]
+        );
+    }
+
+    /// The half-release contract: a press that lifted the filters but could not restore the throttle
+    /// holds the WFP half only. The verdict is still standing, so asking for the block again would
+    /// take back the part of the release the operator asked for; asking for nothing would hide a
+    /// process still sitting at IDLE, and the retry lever would disappear with the row.
+    #[test]
+    fn a_released_block_stays_released_while_its_throttle_is_pending() {
+        assert_eq!(
+            wanted(false, true, Action::CutUdp, Action::Throttle),
+            Action::Throttle
+        );
+        assert_eq!(
+            wanted(false, true, Action::Block, Action::Throttle),
+            Action::Throttle
+        );
+        // The throttle went too, so the row has nothing left to offer.
+        assert_eq!(
+            wanted(false, true, Action::Block, Action::None),
+            Action::None
+        );
+        // A block that survived the press keeps being offered, hold or no hold.
+        assert_eq!(
+            wanted(false, true, Action::Block, Action::Block),
+            Action::Block
+        );
+        // A soft limit is not a filter: the hold says nothing about it.
+        assert_eq!(
+            wanted(false, true, Action::Throttle, Action::None),
+            Action::Throttle
+        );
+        // And with no hold at all the verdict is the want.
+        assert_eq!(
+            wanted(false, false, Action::Block, Action::None),
+            Action::Block
+        );
+    }
+
+    fn pin(domain: &str, ip: &str, port: Option<u16>) -> super::Pin {
+        super::Pin {
+            domain: domain.into(),
+            ip: ip.into(),
+            port,
+            proto: Some(6),
+        }
+    }
+
+    /// Two names on one CDN address: releasing the first must leave the filter for the second, and
+    /// releasing the second must actually delete it. A row kept for retry bookkeeping under a name
+    /// that has already been released used to count as a shared claim here, so neither release ever
+    /// ran `release_pin` and the endpoint stayed blocked while both commands reported success.
+    #[test]
+    fn the_last_live_name_on_an_endpoint_loses_its_filter() {
+        let mut st = super::StateFile {
+            pins: vec![
+                pin("a.cdn", "1.2.3.4", Some(443)),
+                pin("b.cdn", "1.2.3.4", Some(443)),
+            ],
+            hosts: vec!["a.cdn".into(), "b.cdn".into()],
+            ..Default::default()
+        };
+        let (mine_a, shared_a) = super::partition_pins(&st, "a.cdn");
+        assert_eq!(mine_a.len(), 1);
+        assert_eq!(
+            shared_a.len(),
+            1,
+            "b still claims the endpoint, so a must not lift it"
+        );
+
+        // a is finished: its filters are gone or handed to b, so every row it read is retired, and
+        // the hosts entry goes with them.
+        let mut retire = mine_a.clone();
+        retire.extend(shared_a.iter().cloned());
+        super::retire_rows(&mut st, "a.cdn", &retire);
+        st.hosts.retain(|h| h != "a.cdn");
+        assert_eq!(st.pins, vec![pin("b.cdn", "1.2.3.4", Some(443))]);
+
+        let (mine_b, shared_b) = super::partition_pins(&st, "b.cdn");
+        assert!(
+            shared_b.is_empty(),
+            "a released name held b's endpoint open forever"
+        );
+        super::retire_rows(&mut st, "b.cdn", &mine_b);
+        assert!(st.pins.is_empty(), "b's own row outlived its release");
+    }
+
+    /// A release only accounts for the rows it read. If `block --domain` records another address for
+    /// the same name while the sweep is running, that row names a filter nothing here deleted, so it
+    /// has to survive the prune — dropping it by domain would leave the filter installed with no
+    /// record of it, which is the same hole as never recording it.
+    #[test]
+    fn a_row_recorded_after_the_snapshot_outlives_the_prune() {
+        let mut st = super::StateFile {
+            pins: vec![
+                pin("a.cdn", "1.2.3.4", Some(443)),
+                pin("a.cdn", "5.6.7.8", None),
+                pin("b.cdn", "1.2.3.4", Some(443)),
+            ],
+            hosts: vec!["a.cdn".into(), "b.cdn".into()],
+            ..Default::default()
+        };
+        super::retire_rows(&mut st, "a.cdn", &[pin("a.cdn", "1.2.3.4", Some(443))]);
+        assert!(
+            st.pins
+                .iter()
+                .any(|p| p.domain == "a.cdn" && p.ip == "5.6.7.8"),
+            "the prune was scoped by domain, not by the rows this sweep confirmed"
+        );
+        assert_eq!(
+            st.pins.len(),
+            2,
+            "a row can only be retired under its own domain"
+        );
+    }
+
+    /// Reading is not taking. A sweep that deleted nothing — the engine could not be opened, the
+    /// command was interrupted — must leave every row in place, because those rows are the only
+    /// thing that names the filters still installed.
+    #[test]
+    fn a_sweep_that_confirmed_nothing_retires_nothing() {
+        let st = super::StateFile {
+            pins: vec![pin("a.cdn", "1.2.3.4", Some(443))],
+            hosts: vec!["a.cdn".into()],
+            ..Default::default()
+        };
+        let before = st.pins.clone();
+        let mut after = st;
+        super::retire_rows(&mut after, "a.cdn", &[]);
+        assert_eq!(
+            after.pins, before,
+            "an empty confirmation emptied the record"
+        );
     }
 }

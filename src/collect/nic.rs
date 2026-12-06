@@ -92,16 +92,28 @@ pub fn snapshot() -> anyhow::Result<Vec<Iface>> {
     Ok(out)
 }
 
+/// `ADDRESS_FAMILY` numbers used as the family tag in the tables below. Same constants the
+/// `si_family` match reads.
+const FAM_V4: u16 = 2;
+const FAM_V6: u16 = 23;
+
+fn fam_tag(family: ADDRESS_FAMILY) -> u16 {
+    if family == AF_INET6 {
+        FAM_V6
+    } else {
+        FAM_V4
+    }
+}
+
 /// Interfaces carrying a default route, lowest effective cost first. This is what the OS itself
 /// calls the uplink, so it does not care how much traffic an idle adapter moved last month.
 pub fn default_route_indexes() -> Vec<u32> {
-    order_routes(&route_rows())
+    order_routes(&route_rows(), &interface_metrics())
 }
 
-/// A default route as `(route metric offset, interface index, interface metric)`.
-fn route_rows() -> Vec<(u32, u32, u32)> {
-    let metrics = interface_metrics();
-    let mut hits: Vec<(u32, u32, u32)> = Vec::new();
+/// A default route as `(family tag, route metric offset, interface index)`.
+fn route_rows() -> Vec<(u16, u32, u32)> {
+    let mut hits: Vec<(u16, u32, u32)> = Vec::new();
     for family in [AF_INET, AF_INET6] {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         let code = unsafe { GetIpForwardTable2(family, &mut table) };
@@ -113,8 +125,10 @@ fn route_rows() -> Vec<(u32, u32, u32)> {
             let rows = std::slice::from_raw_parts(hdr.Table.as_ptr(), hdr.NumEntries as usize);
             for r in rows {
                 let unspecified = match r.DestinationPrefix.Prefix.si_family {
-                    ADDRESS_FAMILY(2) => r.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr == 0,
-                    ADDRESS_FAMILY(23) => {
+                    ADDRESS_FAMILY(FAM_V4) => {
+                        r.DestinationPrefix.Prefix.Ipv4.sin_addr.S_un.S_addr == 0
+                    }
+                    ADDRESS_FAMILY(FAM_V6) => {
                         r.DestinationPrefix.Prefix.Ipv6.sin6_addr.u.Byte == [0u8; 16]
                     }
                     _ => false,
@@ -124,11 +138,7 @@ fn route_rows() -> Vec<(u32, u32, u32)> {
                     && !r.Loopback
                     && r.InterfaceIndex != 0
                 {
-                    hits.push((
-                        r.Metric,
-                        r.InterfaceIndex,
-                        metrics.get(&r.InterfaceIndex).copied().unwrap_or(0),
-                    ));
+                    hits.push((fam_tag(family), r.Metric, r.InterfaceIndex));
                 }
             }
             FreeMibTable(table as *const core::ffi::c_void);
@@ -137,10 +147,12 @@ fn route_rows() -> Vec<(u32, u32, u32)> {
     hits
 }
 
-/// `MIB_IPINTERFACE_ROW.Metric` per interface, the half of the route cost that lives on the
-/// adapter rather than the route. Missing rows cost nothing: the route offset still orders them.
-fn interface_metrics() -> HashMap<u32, u32> {
-    let mut out: HashMap<u32, u32> = HashMap::new();
+/// `MIB_IPINTERFACE_ROW.Metric` per `(family tag, interface index)`, the half of the route cost
+/// that lives on the adapter rather than the route. The two families are separate tables with
+/// separate numbers for one interface — see `order_routes`. Missing rows cost nothing: the route
+/// offset still orders them.
+fn interface_metrics() -> HashMap<(u16, u32), u32> {
+    let mut out: HashMap<(u16, u32), u32> = HashMap::new();
     for family in [AF_INET, AF_INET6] {
         let mut table: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
         if unsafe { GetIpInterfaceTable(family, &mut table) } != WIN32_ERROR(0) || table.is_null() {
@@ -150,7 +162,7 @@ fn interface_metrics() -> HashMap<u32, u32> {
             let hdr = &*table;
             let rows = std::slice::from_raw_parts(hdr.Table.as_ptr(), hdr.NumEntries as usize);
             for r in rows {
-                out.entry(r.InterfaceIndex).or_insert(r.Metric);
+                out.insert((fam_tag(family), r.InterfaceIndex), r.Metric);
             }
             FreeMibTable(table as *const core::ffi::c_void);
         }
@@ -162,10 +174,17 @@ fn interface_metrics() -> HashMap<u32, u32> {
 /// and Windows picks the default route by that sum. Sorting on the route half alone keeps a
 /// low-metric route on a high-metric adapter in front of the link actually in use — the interface
 /// Windows assigns automatic metrics to, and the one the guard must read counters from.
-fn order_routes(rows: &[(u32, u32, u32)]) -> Vec<u32> {
+///
+/// The interface half is read under the route's own family tag: automatic metrics are per
+/// address family, so an IPv6 route ranked with the IPv4 number is ordered against a cost the OS
+/// never applied, which can move the whole run onto the wrong adapter's counters.
+fn order_routes(rows: &[(u16, u32, u32)], metrics: &HashMap<(u16, u32), u32>) -> Vec<u32> {
     let mut hits: Vec<(u32, u32)> = rows
         .iter()
-        .map(|&(route, index, iface)| (route.saturating_add(iface), index))
+        .map(|&(family, route, index)| {
+            let iface = metrics.get(&(family, index)).copied().unwrap_or(0);
+            (route.saturating_add(iface), index)
+        })
         .collect();
     hits.sort();
     let mut seen = Vec::new();
@@ -242,6 +261,11 @@ mod tests {
     }
 
     const HW: u8 = 1 << FLAG_HARDWARE;
+
+    /// `(family tag, interface index, metric)` triples as the lookup table `order_routes` reads.
+    fn metrics(rows: &[(u16, u32, u32)]) -> HashMap<(u16, u32), u32> {
+        rows.iter().map(|&(f, i, m)| ((f, i), m)).collect()
+    }
 
     #[test]
     fn a_filter_binding_never_wins_even_with_bigger_counters() {
@@ -356,16 +380,66 @@ mod tests {
     fn a_default_route_costs_its_route_plus_its_interface() {
         // Equal route offsets on adapters with different interface metrics: only the interface
         // half separates them, which is what the Windows comparison uses.
-        assert_eq!(order_routes(&[(10, 7, 500), (10, 3, 25)]), vec![3, 7]);
+        let even = metrics(&[(FAM_V4, 7, 500), (FAM_V4, 3, 25)]);
+        assert_eq!(
+            order_routes(&[(FAM_V4, 10, 7), (FAM_V4, 10, 3)], &even),
+            vec![3, 7]
+        );
         // A small offset on an expensive interface still loses to the sum.
-        assert_eq!(order_routes(&[(0, 7, 1_000), (200, 3, 5)]), vec![3, 7]);
+        let skewed = metrics(&[(FAM_V4, 7, 1_000), (FAM_V4, 3, 5)]);
+        assert_eq!(
+            order_routes(&[(FAM_V4, 0, 7), (FAM_V4, 200, 3)], &skewed),
+            vec![3, 7]
+        );
         // The same interface published by both address families appears once.
-        assert_eq!(order_routes(&[(5, 3, 1), (1, 3, 1)]), vec![3]);
+        let both = metrics(&[(FAM_V4, 3, 1), (FAM_V6, 3, 1)]);
+        assert_eq!(
+            order_routes(&[(FAM_V4, 5, 3), (FAM_V6, 1, 3)], &both),
+            vec![3]
+        );
         // Two families disagree about the route offset: the cheaper total wins, and a saturated
         // sum cannot reorder the rest.
+        let saturating = metrics(&[(FAM_V4, 9, u32::MAX), (FAM_V4, 8, 0)]);
         assert_eq!(
-            order_routes(&[(u32::MAX, 9, u32::MAX), (700, 8, 0), (0, 8, 800)]),
+            order_routes(
+                &[(FAM_V4, u32::MAX, 9), (FAM_V4, 700, 8), (FAM_V4, 0, 8)],
+                &saturating
+            ),
             vec![8, 9]
+        );
+        // An interface with no metric row in the route's family costs its offset alone: the other
+        // family's number is not a substitute for it.
+        let missing = metrics(&[(FAM_V6, 4, 900)]);
+        assert_eq!(
+            order_routes(&[(FAM_V6, 500, 4), (FAM_V6, 600, 5)], &missing),
+            vec![5, 4]
+        );
+    }
+
+    /// Automatic interface metrics are kept per address family, and Windows
+    /// scores each route against its own family's number. One metric per index — the IPv4 table read
+    /// first — ranks an IPv6 default route against a cost that never applied to it, and the whole run
+    /// then reads the counters of whichever adapter that ordering happened to prefer.
+    #[test]
+    fn an_ipv6_route_is_ranked_with_the_ipv6_interface_metric() {
+        let m = metrics(&[
+            (FAM_V4, 7, 1),
+            (FAM_V4, 8, 20),
+            (FAM_V6, 7, 70),
+            (FAM_V6, 8, 30),
+        ]);
+        // The finding's numbers: v6 offsets 20 and 5 against v6 interface metrics 70 and 30, so
+        // 90 versus 35 and interface 8 is the uplink.
+        assert_eq!(
+            order_routes(&[(FAM_V6, 20, 7), (FAM_V6, 5, 8)], &m),
+            vec![8, 7],
+            "an ipv6 route was costed with the ipv4 interface metric"
+        );
+        // The same two offsets read as IPv4 routes land on the other interface, because that index
+        // really is cheaper over the v4 table: the family tag is what picks the number.
+        assert_eq!(
+            order_routes(&[(FAM_V4, 20, 7), (FAM_V4, 5, 8)], &m),
+            vec![7, 8]
         );
     }
 }

@@ -246,7 +246,9 @@ impl FileLock {
                     return Ok(FileLock { handle, path });
                 }
                 Err(busy) => {
-                    if Instant::now() >= deadline {
+                    // `Io` is the permanent variant: waiting on a sidecar that cannot be opened at
+                    // all only burns the deadline on a condition the operator has to fix.
+                    if matches!(busy, LockBusy::Io(_)) || Instant::now() >= deadline {
                         return Err(busy);
                     }
                     std::thread::sleep(std::time::Duration::from_millis(50));
@@ -260,8 +262,16 @@ impl FileLock {
         target: &std::path::Path,
         wait: std::time::Duration,
     ) -> anyhow::Result<FileLock> {
-        Self::try_acquire(target, wait).map_err(|e| match e {
-            LockBusy::Reentrant => anyhow::anyhow!(
+        Self::try_acquire(target, wait)
+            .map_err(|busy| anyhow::anyhow!("{}", Self::busy_text(target, &busy)))
+    }
+
+    /// Why the lock was refused, phrased for the operator. Kept beside [`LockBusy`] so a caller
+    /// that must branch on the variant — `hosts::edit_lock` separates a live writer from an
+    /// un-openable sidecar — says the same sentence about it instead of inventing its own.
+    pub fn busy_text(target: &std::path::Path, busy: &LockBusy) -> String {
+        match busy {
+            LockBusy::Reentrant => format!(
                 "{}: {}",
                 target.display(),
                 t!(
@@ -274,7 +284,7 @@ impl FileLock {
                     Some(pid) => t!("进程 {pid}", "process {pid}"),
                     None => t!("另一个进程", "another process"),
                 };
-                anyhow::anyhow!(
+                format!(
                     "{}: {}",
                     target.display(),
                     t!(
@@ -283,8 +293,8 @@ impl FileLock {
                     )
                 )
             }
-            LockBusy::Io(e) => anyhow::anyhow!("{}: {e}", target.display()),
-        })
+            LockBusy::Io(e) => format!("{}: {e}", target.display()),
+        }
     }
 
     /// The sidecar that stands in for a lock on `target`. Only the tests need to reach it — to
@@ -365,19 +375,30 @@ impl Drop for FileLock {
     }
 }
 
+/// Per-call counter behind the staging name: a process id separates two processes, this separates
+/// two writers inside one process.
+static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Write `bytes` where `target` lives, then move it into place.
 ///
 /// `File::create` truncates first, so a crash or a full disk between the truncate and the last byte
 /// leaves the operator with an empty file where their undo record was. Same-directory rename is
 /// atomic enough here: a reader sees either the old document or the new one. The temp name is
-/// derived from the target so two protected files never share one staging spot.
+/// derived from the target so two protected files never share one staging spot — and made unique
+/// per call so two writers of the *same* target never do either: with a target-only name, one
+/// rename can move the other's staged bytes while the first writer's success message still reads
+/// "written", and the file on disk then carries a config nobody confirmed.
 pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut name = target
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "pcdn-guard".into());
-    name.push_str(".pcdn-guard.new");
+    name.push_str(&format!(
+        ".{}.{}.pcdn-guard.new",
+        std::process::id(),
+        STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let tmp = target.with_file_name(name);
     let wrote = (|| -> std::io::Result<()> {
         let mut f = std::fs::File::create(&tmp)?;
@@ -433,7 +454,7 @@ pub fn win_err(code: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_rate, str_cols, trunc, with_held, FileLock, LockBusy};
+    use super::{human_rate, replace_atomic, str_cols, trunc, with_held, FileLock, LockBusy};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -494,6 +515,144 @@ mod tests {
         );
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(&sidecar);
+    }
+
+    /// Child half of `a_foreign_process_holds_the_sidecar_until_it_exits`: spawned as its own
+    /// process by that test, it claims the sidecar, publishes the ready sentinel, holds the handle
+    /// briefly, then exits. Guarded by the env var and `#[ignore]` so an ordinary test run never
+    /// doubles as the holder.
+    #[test]
+    #[ignore = "spawned as the locking child by a_foreign_process_holds_the_sidecar_until_it_exits"]
+    fn pcdn_guard_lock_child_holder() {
+        let Ok(pair) = std::env::var("PCDN_GUARD_LOCK_CHILD") else {
+            return;
+        };
+        let (target, ready) = pair.split_once('|').expect("target|ready paths");
+        let _lock = FileLock::try_acquire(
+            std::path::Path::new(target),
+            std::time::Duration::from_secs(3),
+        )
+        .expect("child takes the sidecar");
+        std::fs::write(ready, "held").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
+
+    /// Every in-process contender is answered from the claim registry
+    /// before `CreateFileW` runs, so the suite passed even against a sidecar opened with write
+    /// sharing allowed. Only a second *process* reaches the sharing mask, and the handle-backed
+    /// claim has to die with it.
+    #[test]
+    fn a_foreign_process_holds_the_sidecar_until_it_exits() {
+        let f = tmp("lock-foreign");
+        std::fs::write(&f, b"body").unwrap();
+        let sidecar = FileLock::sidecar(&f);
+        let ready = tmp("lock-foreign-ready");
+        let _ = std::fs::remove_file(&sidecar);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("win::tests::pcdn_guard_lock_child_holder")
+            .arg("--ignored")
+            .env(
+                "PCDN_GUARD_LOCK_CHILD",
+                format!("{}|{}", f.display(), ready.display()),
+            )
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the test binary as the second process");
+        // Poll the ready sentinel, never the lock itself: a `try_acquire` here would take the
+        // claim away from the very holder this test waits for.
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while !ready.exists() {
+            if let Ok(Some(st)) = child.try_wait() {
+                panic!("the child exited before claiming the sidecar: {st}");
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "the child never claimed the sidecar"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // This is the refusal the in-process tests cannot produce: `CreateFileW` answering the
+        // other pid's open with a sharing violation. The pid comes from the sidecar body, written
+        // by the holder itself.
+        let err = match FileLock::try_acquire(&f, Duration::ZERO) {
+            Err(err) => err,
+            Ok(_) => panic!("the child's claim was not visible to this process"),
+        };
+        assert!(
+            matches!(&err, LockBusy::Held(pid) if *pid == Some(child.id())),
+            "the child's claim did not read as Held: {err:?}"
+        );
+        let st = child.wait().expect("the child exits on its own");
+        assert!(st.success(), "the child died holding the lock: {st}");
+        assert!(
+            FileLock::try_acquire(&f, Duration::ZERO).is_ok(),
+            "the claim outlived the process that owned the handle"
+        );
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_file(&ready);
+    }
+
+    /// With a target-only staging name, two writers racing on one path
+    /// let one rename move the other's bytes — the first then reports success while its own
+    /// content never lands anywhere, and the second fails although its settings are the ones now
+    /// on disk (a wrong `mode` takes effect on the next launch). Each call must publish its own
+    /// bytes or fail for a reason that is not "my staging file vanished".
+    #[test]
+    fn two_concurrent_writers_never_publish_each_other_bytes() {
+        use std::sync::{Arc, Barrier};
+        let dir = tmp("atomic-share");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        for round in 0..24u64 {
+            // A wide payload keeps both writers inside the staging write long enough that a
+            // shared name would collide; the barrier puts both calls on the same instruction.
+            let bar = Arc::new(Barrier::new(2));
+            let handles = [0u8, 1].map(|k| {
+                let (t, bar) = (target.clone(), bar.clone());
+                let payload = format!("writer-{k}-round-{round}-{}", "x".repeat(4096));
+                std::thread::spawn(move || {
+                    bar.wait();
+                    (replace_atomic(&t, payload.as_bytes()), payload)
+                })
+            });
+            let [h0, h1] = handles;
+            let results = [h0.join().unwrap(), h1.join().unwrap()];
+            let ok: Vec<&str> = results
+                .iter()
+                .filter(|(r, _)| r.is_ok())
+                .map(|(_, p)| p.as_str())
+                .collect();
+            assert!(
+                !ok.is_empty(),
+                "round {round}: both writers failed: {results:?}"
+            );
+            for (r, _) in &results {
+                if let Err(e) = r {
+                    assert_ne!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound,
+                        "a rename took the other writer's staging file out from under it: {e}"
+                    );
+                }
+            }
+            let settled = std::fs::read(&target).unwrap();
+            assert!(
+                ok.iter().any(|p| settled.as_slice() == p.as_bytes()),
+                "round {round}: the file holds bytes that no reported success describes"
+            );
+        }
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pcdn-guard.new"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "staging files outlived their writers: {strays:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
