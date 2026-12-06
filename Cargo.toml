@@ -1,0 +1,53 @@
+[package]
+name = "pcdn-guard"
+version = "0.1.0"
+edition = "2021"
+description = "Detect and stop PCDN clients from eating your upload bandwidth"
+license = "Apache-2.0"
+
+[[bin]]
+name = "pcdn-guard"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+# wgpu, not glow: egui_glow refuses to start without OpenGL 2.0, and RDP/virtual-display hosts
+# (ToDesk, GameViewer, Microsoft Basic Render Driver) only expose OpenGL 1.1. wgpu's DX12 backend
+# runs there, on the WARP software rasterizer if nothing else.
+eframe = { version = "0.38.0", default-features = false, features = [
+    "wgpu",
+    "default_fonts",
+    "accesskit",
+    "wayland",
+    "x11",
+    "web_screen_reader",
+    "clipboard",
+    "links",
+] }
+egui = "0.38.0"
+egui_plot = "0.39.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Time",
+    # GetConsoleOutputCP / SetConsoleOutputCP: the codepage the captured output follows.
+    "Win32_System_Console",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFilteringPlatform",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Rpc",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
