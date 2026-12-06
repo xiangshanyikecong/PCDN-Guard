@@ -424,6 +424,16 @@ pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result
 
 /// The staging slot [`replace_atomic`] will use for `target`: beside it, on its filesystem, named
 /// after it, unique per call.
+///
+/// Beside it because a move across volumes is a copy, and a copy is a window in which the target does not
+/// exist. Named after it because a slot that outlives its call has to be recognizable as what it was
+/// staged for. Unique per call, because a shared name is not: with a target-only name, one rename can move
+/// the other's staged bytes while the first writer's success message still reads "written", and the file
+/// on disk then carries a config nobody confirmed.
+///
+/// The uniqueness is also what makes the survivor of [`publish_staged`] recoverable: it is the one case
+/// where a slot has to stay on disk, and the next write of the same target must not land in it and
+/// overwrite the bytes the error message just told the operator to recover from.
 pub(crate) fn stage_path(target: &std::path::Path) -> std::path::PathBuf {
     let mut name = target
         .file_name()
@@ -445,34 +455,126 @@ pub(crate) fn stage_path(target: &std::path::Path) -> std::path::PathBuf {
 /// finished before the live file is reachable at all.
 ///
 /// `stage` is a parameter rather than derived here because a caller that wants to watch the sequence
-/// fail needs to point it at a slot that cannot hold the bytes.
+/// fail needs to point it at a slot that cannot hold the bytes. A caller that has to look at the live
+/// file *between* the two steps goes to [`stage_bytes`] and [`publish_staged`] instead.
 pub(crate) fn write_via_stage(
     target: &std::path::Path,
     stage: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    use std::io::Write as _;
-    let wrote = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(stage)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        drop(f);
-        let carried = carry_identity(target, stage);
-        if replace_file(target, stage).is_ok() {
-            return Ok(());
-        }
-        // A same-directory rename is the only other move that cannot strand the target half
-        // written, and it carries no identity over — so it runs only once the copy has been given
-        // one, and the reason it could not is what the operator is told instead of a silent
-        // permission downgrade.
-        carried?;
-        std::fs::rename(stage, target)
-    })();
-    if wrote.is_err() {
+    if let Err(e) = write_stage(stage, bytes) {
         let _ = std::fs::remove_file(stage);
+        return Err(e);
     }
-    wrote
+    match publish_staged(target, stage) {
+        Ok(()) => Ok(()),
+        Err(fail) => {
+            fail.discard_stage(stage);
+            Err(fail.err)
+        }
+    }
+}
+
+/// The failure half of a publish: why it did not land, and whether the staging slot has to outlive it.
+pub(crate) struct PublishErr {
+    pub err: std::io::Error,
+    /// The slot is the only copy of the document that still exists, so nothing may delete it.
+    pub keep: bool,
+}
+
+impl PublishErr {
+    /// Throw the slot away unless it is the survivor. A caller that reports its own error text still
+    /// owes the sequence this call: skipping it leaves a stray file, deleting it in the one case it is
+    /// set takes the last copy of the document with it.
+    pub(crate) fn discard_stage(&self, stage: &std::path::Path) {
+        if !self.keep {
+            let _ = std::fs::remove_file(stage);
+        }
+    }
+}
+
+/// Write `bytes` into a fresh staging slot for `target` and hand the slot back, fsynced and unread by
+/// anybody yet. The slot is derived here, unlike [`write_via_stage`], whose caller picks a slot it can
+/// point at something that cannot hold the bytes.
+pub(crate) fn stage_bytes(
+    target: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    let stage = stage_path(target);
+    if let Err(e) = write_stage(&stage, bytes) {
+        let _ = std::fs::remove_file(&stage);
+        return Err(e);
+    }
+    Ok(stage)
+}
+
+fn write_stage(stage: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut f = std::fs::File::create(stage)?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    f.sync_all()?;
+    drop(f);
+    Ok(())
+}
+
+/// Move a slot that already holds the bytes into place for `target`.
+///
+/// One failure gets past the promise the staging exists for, and it is the reason the error carries a
+/// `keep` flag rather than just a cause: `ReplaceFileW` removes the target before it moves the
+/// replacement into its place, and its documented failure states include the gap between those two steps.
+/// The bytes are then put back with a plain rename, which normally ends the matter silently. Only when
+/// even that is refused does the slot have to survive the error path that would otherwise delete it: it is
+/// the only version of the document left on disk, and a `remove_file` there would take the old state and
+/// the new one together. That case keeps the slot and names it in the message.
+pub(crate) fn publish_staged(
+    target: &std::path::Path,
+    stage: &std::path::Path,
+) -> Result<(), PublishErr> {
+    let carried = carry_identity(target, stage);
+    // Whether there was a live document to lose, taken before the move rather than after it: a target
+    // that never existed (`state.json` on its first write) has nothing at stake, and the rename below is
+    // its normal route in.
+    let had_target = std::fs::metadata(target).is_ok();
+    let err = match replace_file(target, stage) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if stage_is_all_that_survives(had_target, std::fs::metadata(target).is_ok()) {
+        // The first answer is to finish by hand what the API started: a same-directory rename puts the
+        // bytes back where they belong and leaves nothing for the operator to recover.
+        if std::fs::rename(stage, target).is_ok() {
+            // The document is live again. What is still owed is the identity, which is reported rather
+            // than swallowed: a hosts file that landed with the directory's inherited ACL is a condition
+            // the operator has to know about.
+            return carried.map_err(|err| PublishErr { keep: false, err });
+        }
+        return Err(PublishErr {
+            keep: true,
+            err: std::io::Error::other(format!(
+                "ReplaceFileW removed {} and then failed ({err}); the rename back failed too, so the \
+                 bytes that would have replaced it are kept at {}",
+                target.display(),
+                stage.display()
+            )),
+        });
+    }
+    // A same-directory rename is the only other move that cannot strand the target half written, and it
+    // carries no identity over — so it runs only once the copy has been given one, and the reason it
+    // could not is what the operator is told instead of a silent permission downgrade.
+    let moved = carried.and_then(|()| std::fs::rename(stage, target));
+    moved.map_err(|err| PublishErr { keep: false, err })
+}
+
+/// The one failure a staged write cannot walk away from: `ReplaceFileW` took the live file out of the
+/// namespace and then could not move the replacement into its place. Nothing else on disk holds either
+/// version, so the stage has to survive the error path that would otherwise delete it.
+///
+/// A target that was never there has no previous version to strand — that is the first `state.json`,
+/// where the rename below is the normal route in — and a target that is still there kept its bytes, so
+/// the staged copy is a duplicate of a write that simply did not happen.
+fn stage_is_all_that_survives(had_target: bool, target_after_move: bool) -> bool {
+    had_target && !target_after_move
 }
 
 /// Give the staged copy what the live file has that its readers and writers depend on: the DACL,
@@ -749,8 +851,8 @@ pub fn win_err(code: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        human_rate, new_claim, read_security, replace_atomic, str_cols, trunc, with_held,
-        write_via_stage, FileLock, LockBusy, ReadHold,
+        human_rate, new_claim, read_security, replace_atomic, stage_is_all_that_survives, str_cols,
+        trunc, with_held, write_via_stage, FileLock, LockBusy, ReadHold,
     };
     use std::path::PathBuf;
     use std::time::Duration;
@@ -989,6 +1091,29 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
         let _ = std::fs::remove_dir_all(&stage);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(fresh);
+    }
+
+    /// The publish error path decides whether the staging slot is trash or the last copy of the
+    /// document, and it decides from two facts the failed call leaves behind. Getting either of them
+    /// wrong is how a state file loses both its versions in one `remove_file`.
+    #[test]
+    fn a_publish_that_took_the_target_away_keeps_its_stage() {
+        assert!(
+            stage_is_all_that_survives(true, false),
+            "the move removed the live file and failed: the stage is all that is left"
+        );
+        assert!(
+            !stage_is_all_that_survives(true, true),
+            "the live file still holds its bytes, so the stage only duplicates a write that did not happen"
+        );
+        assert!(
+            !stage_is_all_that_survives(false, false),
+            "a first write has no previous version to strand"
+        );
+        assert!(
+            !stage_is_all_that_survives(false, true),
+            "a target that appeared under us is not a copy we destroyed"
+        );
     }
 
     /// The stand-in for a third-party holder has to actually hold. `std::fs::File::open` shares

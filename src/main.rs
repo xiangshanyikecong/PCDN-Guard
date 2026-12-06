@@ -509,6 +509,21 @@ fn top_cmd(
     Ok(())
 }
 
+/// Whether a running process answers `--name <want>`.
+///
+/// One rule for every command that takes `--name`. `block` used to accept an arbitrary substring
+/// while `unblock` and `throttle` accepted only the exact spelling, so `block --name node` cut
+/// `node.exe` and the undo that followed answered "no running process matches" with the filter
+/// installed. The extension may be left off (`node` for `node.exe`); a fragment may not — `nod`
+/// names whichever processes happen to contain it, which is how a governance tool ends up cutting an
+/// editor's upload.
+fn name_answers(proc_name: &str, want: &str) -> bool {
+    proc_name.eq_ignore_ascii_case(want)
+        || std::path::Path::new(proc_name)
+            .file_stem()
+            .is_some_and(|s| s.eq_ignore_ascii_case(want))
+}
+
 /// How well a sampled process answers `explain`'s target: 3 for its pid, 2 for its exact image
 /// name, 1 for a substring, 0 for no match.
 fn rank_target(p: &collect::sampler::ProcStat, target: &str) -> u8 {
@@ -625,11 +640,7 @@ fn block_cmd(
         (None, Some(n)) => {
             let snaps = procs::snapshot();
             let mut v = Vec::new();
-            for info in snaps.values().filter(|i| {
-                i.name.eq_ignore_ascii_case(&n)
-                    || i.name.to_lowercase() == n.to_lowercase()
-                    || i.name.to_lowercase().contains(&n.to_lowercase())
-            }) {
+            for info in snaps.values().filter(|i| name_answers(&i.name, &n)) {
                 v.push((info.pid, Some(info.image.clone())));
             }
             v
@@ -942,7 +953,7 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
     if let Some(n) = name {
         for info in procs::snapshot()
             .values()
-            .filter(|i| i.name.eq_ignore_ascii_case(&n))
+            .filter(|i| name_answers(&i.name, &n))
         {
             pids.push(info.pid);
         }
@@ -982,8 +993,19 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
                 // as "only the power throttle is still set". Clearing it needs no class at all, so a
                 // row with nothing recorded behind it gets one more try before it is called failed,
                 // and the refusal below is the refusal to clear the power state.
-                if let Some(t) = rows.first().filter(|t| t.priority == 0) {
-                    match enforce::throttle::clear_power_only(*t) {
+                // Every such row, and only rows this sweep actually refused: the ledger keeps one
+                // record per instance, so a reused pid can hold a blind row next to a row whose
+                // restore genuinely failed. Clearing the blind one has to retire its own record too
+                // — printing "released" while the row stays on disk makes every later run repeat the
+                // same half-finished release, and `unblock-all` count a debt that was paid.
+                let blind: Vec<enforce::throttle::Target> = rel
+                    .failed
+                    .iter()
+                    .filter(|(t, _)| t.priority == 0)
+                    .map(|(t, _)| *t)
+                    .collect();
+                for t in blind {
+                    match enforce::throttle::clear_power_only(t) {
                         Ok(()) => {
                             let cur = enforce::throttle::priority(t.pid).unwrap_or(0);
                             println!(
@@ -991,7 +1013,8 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
                                 t.pid,
                                 pri_name(cur)
                             );
-                            rel.failed.retain(|(p, _)| *p != t.pid);
+                            rel.done.push(t);
+                            rel.failed.retain(|(f, _)| *f != t);
                         }
                         Err(e) => println!("  pid {}: {e}", t.pid),
                     }
@@ -1001,9 +1024,9 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
                 ok += 1;
                 released.extend(rel.done);
             } else {
-                for (pid, e) in &rel.failed {
-                    eprintln!("[throttle] pid {pid}: {e}");
-                    errs.push(format!("pid {pid}: {e}"));
+                for (row, e) in &rel.failed {
+                    eprintln!("[throttle] pid {}: {e}", row.pid);
+                    errs.push(format!("pid {}: {e}", row.pid));
                 }
             }
             continue;
@@ -1198,9 +1221,10 @@ fn pri_name(v: u32) -> &'static str {
 fn throttle_row_owed(
     row: &enforce::throttle::Target,
     done: &[enforce::throttle::Target],
-    failed: &[u32],
+    failed: &[enforce::throttle::Target],
 ) -> bool {
-    !done.iter().any(|d| d.retires_by_record(row)) || failed.contains(&row.pid)
+    !done.iter().any(|d| d.retires_by_record(row))
+        || failed.iter().any(|f| f.retires_by_record(row))
 }
 
 /// Every ledger row naming this pid, in ledger order. The record is per throttled *instance*, so a
@@ -1235,6 +1259,12 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
     // filter is still dropping traffic or a pid is still at IDLE.
     let mut owed: Vec<String> = Vec::new();
     let mut wfp_clean = true;
+    // Read before the engine is walked, exactly as the engine's own `release_all` does: a row that
+    // appears while the filters are being deleted belongs to a `block --domain` that ran in another
+    // shell, and its filter is still installed. Clearing the whole list then threw away the only
+    // record naming a live persistent filter — the images and the hosts region rebuild themselves
+    // from the machine, an endpoint row cannot.
+    let pins_before = guard::load_pins();
     match enforce::wfp::Guard::open() {
         Ok(g) => {
             // A filter the engine refused to delete is still dropping traffic, so it is reported
@@ -1292,10 +1322,10 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
     }
     let (pids, blocked) = guard::load_state();
     let rel = enforce::throttle::release_all(&pids);
-    let failed: Vec<u32> = rel.failed.iter().map(|(p, _)| *p).collect();
+    let failed: Vec<enforce::throttle::Target> = rel.failed.iter().map(|(t, _)| *t).collect();
     out.push(format!("released {} throttled process(es)", rel.done.len()));
-    for (pid, e) in rel.failed.iter().take(3) {
-        out.push(format!("  pid {pid}: {e}"));
+    for (row, e) in rel.failed.iter().take(3) {
+        out.push(format!("  pid {}: {e}", row.pid));
     }
     if !failed.is_empty() {
         owed.push(format!(
@@ -1316,7 +1346,11 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
             if wfp_clean {
                 st.blocked.clear();
                 st.hosts.clear();
-                st.pins.clear();
+                // Row by row, against what this sweep actually deleted: the same rule the pin
+                // retirement in `unblock --domain` follows, for a command that removes every filter
+                // this program owns whoever installed it.
+                let swept: Vec<String> = pins_before.iter().map(guard::pin_token).collect();
+                st.pins.retain(|p| !swept.contains(&guard::pin_token(p)));
             }
             st.throttled.len()
         });
@@ -1414,6 +1448,8 @@ fn unblock_cmd(
         let mut done: Vec<guard::Pin> = Vec::new();
         let mut missed = 0usize;
         let mut removed = 0usize;
+        // What this command was asked to undo and did not, in the order the operator reads it.
+        let mut owed: Vec<String> = Vec::new();
         if !lift.is_empty() {
             match enforce::wfp::Guard::open() {
                 Err(e) => {
@@ -1480,7 +1516,8 @@ fn unblock_cmd(
             Err(e) => {
                 println!(
                     "state: {e} — {kept} pin(s) for {d} are still recorded, re-run to prune them"
-                )
+                );
+                owed.push(format!("the ledger could not be updated: {e}"));
             }
         }
         // The name leaves the ledger only when nothing of it is left. A port-scoped release drops the
@@ -1490,6 +1527,11 @@ fn unblock_cmd(
             if let Err(e) = guard::forget_host(&d) {
                 println!("state: {e}");
             }
+        }
+        if missed > 0 {
+            owed.push(format!(
+                "{missed} endpoint(s) still cut or still recorded ({removed} lifted)"
+            ));
         }
         if missed == 0 {
             if pins.is_empty() {
@@ -1506,6 +1548,15 @@ fn unblock_cmd(
             println!("state: kept {kept} pin(s) for {d}; re-run once the engine is reachable");
             println!("wfp: {removed} filter(s) removed, {missed} still owed");
         }
+        // Same rule `unblock-all` states: a script that reads exit 0 as "this name is open again"
+        // must not see it while a persistent filter is still dropping traffic.
+        if let Some(first) = owed.first() {
+            let olen = owed.len();
+            anyhow::bail!(t!(
+                "{d} 的解除未完成：{first}（共 {olen} 项）",
+                "the release of {d} did not finish: {first} ({olen} item(s) owed)"
+            ))
+        }
         return Ok(());
     }
     let guard = enforce::wfp::Guard::open()?;
@@ -1515,6 +1566,16 @@ fn unblock_cmd(
         // whole-address cut and a single-port cut does not want the first deleted by a command that
         // named the second, so the port-less spelling is only swept when no port was given.
         let n = guard.unblock_remote(a, port, None)?;
+        // The rows come out with the filters. Leaving them behind is what made the row-only claim
+        // rule in `guard::shared_live` strand an endpoint: a release of the *other* name that
+        // resolves there keeps refusing to delete a filter that is already gone.
+        if n > 0 {
+            match guard::retire_endpoint(a, port) {
+                Ok(0) => {}
+                Ok(left) => println!("state: {left} row(s) still recorded for {a}"),
+                Err(e) => println!("state: {e} — endpoint rows for {a} may still be recorded"),
+            }
+        }
         println!(
             "{} {a}{} — {n} filter(s) removed",
             if n > 0 {
@@ -1553,7 +1614,7 @@ fn unblock_cmd(
     if let Some(n) = name {
         for info in procs::snapshot()
             .values()
-            .filter(|i| i.name.eq_ignore_ascii_case(&n))
+            .filter(|i| name_answers(&i.name, &n))
         {
             if info.image.is_empty() {
                 continue;
@@ -1569,6 +1630,7 @@ fn unblock_cmd(
     if images.is_empty() {
         anyhow::bail!("unblock needs --image, a running --name, --ip or --domain");
     }
+    let mut owed: Vec<String> = Vec::new();
     for i in &images {
         // A datagram cut and a full block are different filter families with different names, so
         // one `unblock` has to try both: the operator cannot remember which rung was applied.
@@ -1577,8 +1639,20 @@ fn unblock_cmd(
                 println!("unblocked {i} — {a} full filter(s), {b} udp filter(s) removed")
             }
             (Ok(_), Ok(_)) => println!("no block installed for {i}"),
-            (Err(e), _) | (_, Err(e)) => eprintln!("[unblock] {i}: {e}"),
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("[unblock] {i}: {e}");
+                owed.push(format!("{i}: {e}"));
+            }
         }
+    }
+    // An engine that refused the deletion left the cut in place, and the command has to say so with
+    // its exit code as well as its text: `unblock` is what a script runs to prove traffic is open.
+    if let Some(first) = owed.first() {
+        let n = owed.len();
+        anyhow::bail!(t!(
+            "{n} 个镜像的过滤器未能删除，首个：{first}",
+            "{n} image(s) kept their filters, first: {first}"
+        ))
     }
     Ok(())
 }
@@ -2277,13 +2351,26 @@ mod tests {
     #[test]
     fn a_release_prunes_only_the_rows_it_finished() {
         let snap = [tgt(10, 0x20), tgt(11, 0x20)];
-        let failed = [11u32];
+        let failed = [tgt(11, 0x20)];
         assert!(!throttle_row_owed(&tgt(10, 0x20), &snap, &failed));
         assert!(throttle_row_owed(&tgt(11, 0x20), &snap, &failed));
         // Committed after the snapshot: never touched here, so never ours to drop.
         assert!(throttle_row_owed(&tgt(12, 0x40), &snap, &failed));
         // Same pid restated in between: the newer record is the one a later release has to honour.
         assert!(throttle_row_owed(&tgt(10, 0x40), &snap, &failed));
+        // One number, two instances, and only one of them failed. A blind row (no saved class, the
+        // shape a journaled-but-never-applied record has) whose power throttle did get cleared is
+        // finished work. Keeping it because a sibling row of the same pid is owed is how
+        // `throttle --off` reported a release and then re-refused the same row on every later run.
+        let blind = inst(20, 500, 0);
+        let stuck = inst(20, 900, 0x20);
+        let one_failed = [stuck];
+        let cleared = [blind];
+        assert!(
+            !throttle_row_owed(&blind, &cleared, &one_failed),
+            "a row whose own release succeeded must not be kept by its sibling's failure"
+        );
+        assert!(throttle_row_owed(&stuck, &cleared, &one_failed));
     }
 
     /// One number, two instances: the ledger keeps a row per throttled process, so a pid that was

@@ -256,19 +256,6 @@ fn recheck(file: &Path, text: &[u8]) -> anyhow::Result<()> {
     )))
 }
 
-/// Put `bytes` at `path` without ever opening the live file for writing.
-///
-/// This is the difference between a refused edit and a destroyed one. `File::create` truncates the
-/// document first, so a full disk, a process killed mid-write, or a reader that holds the file open
-/// leaves the machine's name file empty or half-written — and every name on the box resolves through
-/// it from then on. [`crate::win::replace_atomic`] writes the whole new document into a staging slot
-/// beside the target, fsyncs it, and only then swaps it in, carrying the target's DACL and attributes
-/// onto the copy that lands (hosts is read by the resolver's service account through an ACL the
-/// directory does not hand out). Anything that can fail, fails before the live path is reachable.
-fn write_once(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    crate::win::replace_atomic(path, bytes)
-}
-
 fn set_readonly_bit(path: &Path, on: bool) -> std::io::Result<()> {
     let mut p = std::fs::metadata(path)?.permissions();
     p.set_readonly(on);
@@ -288,32 +275,68 @@ fn restore_bit(path: &Path) -> Written {
 }
 
 /// Commit `bytes` only while the file still holds the `text` they were computed from.
+///
+/// The new document is staged *before* that look, not after it. Everything the write costs — create,
+/// write, flush, fsync — used to sit inside the window an editor outside the sidecar could save into, so
+/// the check was guarding a race of four syscalls with a read taken before all of them, and a slow disk
+/// decided how long that race was. Revalidating as the last thing before the swap leaves only the swap.
+/// Windows offers no compare-and-swap for a plain file, so this is a shorter race rather than no race —
+/// which is why the refusal tells the operator to re-run instead of promising the merge is safe.
 fn commit(file: &Path, text: &[u8], bytes: &[u8]) -> anyhow::Result<Written> {
-    recheck(file, text)?;
-    write_back(file, bytes)
+    write_back_with(file, bytes, || recheck(file, text))
 }
 
-/// Read-only is the stock ACL state of hosts: clear it, write, put it back.
+/// Put the whole `bytes` document at `path`, running `last_look` immediately before the swap.
 ///
-/// Every exit path restores the bit, and none of them can leave the bytes half-written: the write is
-/// a staged swap, so a refusal means the document is still the one that was there. A run that strands
-/// hosts writable — or empty — is a worse outcome on a machine every name on it resolves through than
-/// the block that failed to land.
+/// Read-only is the stock ACL state of hosts: clear it, swap, put it back. Every exit path restores the
+/// bit, and none of them can leave the bytes half-written: the write is a staged swap, so a refusal
+/// means the document is still the one that was there. A run that strands hosts writable — or empty — is
+/// a worse outcome on a machine every name on it resolves through than the block that failed to land.
+///
+/// Nothing here opens the live file for writing. `File::create` truncates first, so a full disk, a
+/// process killed mid-write, or a reader that holds the file open would leave the machine's name file
+/// empty or half-written; [`crate::win::stage_bytes`] parks the complete document beside the target and
+/// fsyncs it, [`crate::win::publish_staged`] only then moves it in, carrying the target's DACL and
+/// attributes onto the copy that lands (hosts is read by the resolver's service account through an ACL
+/// the directory does not hand out). Anything that can fail, fails before the live path is reachable.
 ///
 /// A bit that will not come back *after* a successful write is reported as `Written::BitPending`
 /// instead of an error: the edit landed, and a caller that unwinds it as a failure forgets work the
 /// machine is now living with.
-fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
+fn write_back_with(
+    path: &Path,
+    bytes: &[u8],
+    last_look: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<Written> {
     let before = std::fs::read(path).ok();
+    let stage = match crate::win::stage_bytes(path, bytes) {
+        Ok(s) => s,
+        Err(e) => anyhow::bail!("{}: could not stage the new file: {e}", path.display()),
+    };
     let readonly = std::fs::metadata(path)
         .map(|m| m.permissions().readonly())
         .unwrap_or(false);
     if readonly {
-        set_readonly_bit(path, false).map_err(|e| {
-            anyhow::anyhow!("{}: could not clear the read-only bit: {e}", path.display())
-        })?;
+        if let Err(e) = set_readonly_bit(path, false) {
+            let _ = std::fs::remove_file(&stage);
+            return Err(anyhow::anyhow!(
+                "{}: could not clear the read-only bit: {e}",
+                path.display()
+            ));
+        }
     }
-    if let Err(e) = write_once(path, bytes) {
+    if let Err(e) = last_look() {
+        // Nothing has touched the live file, so the staged copy is the duplicate of an edit that simply
+        // did not happen.
+        let _ = std::fs::remove_file(&stage);
+        return Err(e);
+    }
+    if let Err(fail) = crate::win::publish_staged(path, &stage) {
+        let keep = fail.keep;
+        let e = fail.err;
+        if !keep {
+            let _ = std::fs::remove_file(&stage);
+        }
         // Nothing is re-written here: the staged swap either lands a complete document or leaves the
         // live file alone, so this only *confirms* that promise and says so honestly in the rare case
         // it does not hold. Reporting "left as it was" without checking would be the same lie the
@@ -573,10 +596,16 @@ pub fn is_ours_bytes(text: &[u8]) -> bool {
 mod tests {
     use super::{
         apply, canonical, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at,
-        remove, restore_bit, splice, strip, valid, write_back, Conflict, Written, BEGIN, END,
+        remove, restore_bit, splice, strip, valid, write_back_with, Conflict, Written, BEGIN, END,
         SINK4,
     };
     use std::path::Path;
+
+    /// The swap with nobody to answer to: a test of the staging, the bit, or the reporting has no
+    /// snapshot to revalidate against, and `commit` is the only production caller that does.
+    fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
+        write_back_with(path, bytes, || Ok(()))
+    }
 
     /// One directory per test: they run in parallel and each one cleans up after itself, so a
     /// shared folder is a race that looks like a broken module.

@@ -9,14 +9,14 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmTransactionCommit0, FWPM_ACTION0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_PROTOCOL,
     FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0,
     FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAGS, FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
-    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-    FWPM_LAYER_DATAGRAM_DATA_V4, FWPM_LAYER_DATAGRAM_DATA_V6, FWPM_PROVIDER0,
-    FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK,
-    FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB,
-    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL,
-    FWP_MATCH_RANGE, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
-    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_FILTER_FLAG_DISABLED, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_LAYER_DATAGRAM_DATA_V4, FWPM_LAYER_DATAGRAM_DATA_V6,
+    FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE,
+    FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+    FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64, FWP_UINT8,
+    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 
@@ -150,6 +150,9 @@ impl Contested {
             .iter()
             .filter(|h| h.flow == flow)
             .map(|h| h.name.clone())
+            // A rule with no display name gives the operator nothing to type into `wf.msc`, and a
+            // blank entry in the list reads like a formatting bug rather than an anonymous deny.
+            .filter(|name| !name.trim().is_empty())
             .collect();
         out.sort();
         out.dedup();
@@ -166,9 +169,14 @@ fn warn_exemptions(c: &Contested) {
         return;
     }
     let why = match &c.failed {
-        Some(_) => t!(
-            "系统现有的过滤规则无法枚举，本工具不会安装未经核对的硬例外",
-            "the machine's existing filter rules could not be enumerated, and an unchecked hard exception is not written"
+        // The engine's own words beside the reason: an access-denied enumeration calls for an
+        // elevated run, no other failure does, and the operator is the one who can tell them apart.
+        Some(e) => format!(
+            "{}: {e}",
+            t!(
+                "系统现有的过滤规则无法枚举，本工具不会安装未经核对的硬例外",
+                "the machine's existing filter rules could not be enumerated, and an unchecked hard exception is not written"
+            )
         ),
         None => t!(
             "其它提供者的阻断规则覆盖了同一流量",
@@ -280,13 +288,111 @@ impl Flow {
 /// would deny the exemption to every machine that runs any firewall block for anything else.
 fn contests(conds: &[Cond], flow: Flow, blob: &[u8]) -> bool {
     conds.iter().all(|c| match c {
-        Cond::App(v) => v.as_slice() == blob,
+        Cond::App(v) => same_app(v, blob),
         Cond::Proto(p) => *p == IPPROTO_UDP,
         Cond::Port(lo, hi) => flow.port_inside(*lo, *hi),
         Cond::V4(am) => flow.v4_inside(am),
         Cond::V6(a) => flow.v6_inside(a),
         Cond::Opaque => true,
     })
+}
+
+/// Whether an app-id clause names the image this cut is about.
+///
+/// Byte equality is not enough. An app-id blob is a UTF-16 device path and Windows compares such
+/// paths case-insensitively, so a deny written for `\device\harddiskvolume3\apps\node.exe` reaches
+/// the very process this build resolved as `\device\harddiskvolume3\APPS\NODE.EXE`. Read the other
+/// way, the scan gives its hard permit straight to an administrator's rule — the one outcome this
+/// check exists to prevent, and the cost of guessing wrong is paid by whoever owns the machine.
+fn same_app(cond: &[u8], blob: &[u8]) -> bool {
+    fold_path(cond) == fold_path(blob)
+}
+
+/// A UTF-16LE path folded the way the path layer folds it. Text that does not decode is folded to
+/// its raw units instead, so an unreadable clause may only ever widen a collision, never narrow one
+/// — the same bias [`Cond::Opaque`] applies to a clause this analysis cannot read at all.
+fn fold_path(blob: &[u8]) -> Vec<u16> {
+    let units: Vec<u16> = blob
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .collect();
+    match String::from_utf16(&units) {
+        Ok(s) => s.to_lowercase().encode_utf16().collect(),
+        Err(_) => units,
+    }
+}
+
+/// Which slot of the exemption table one enumerated ALE layer belongs to: address family and
+/// authorization plane. `None` for every other layer, where this tool writes nothing and a foreign
+/// deny therefore cannot collide with one of its permits.
+fn layer_slot(layer: GUID) -> Option<(bool, Plane)> {
+    [
+        (FWPM_LAYER_ALE_AUTH_CONNECT_V4, false, Plane::Connect),
+        (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, false, Plane::Accept),
+        (FWPM_LAYER_ALE_AUTH_CONNECT_V6, true, Plane::Connect),
+        (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, true, Plane::Accept),
+    ]
+    .into_iter()
+    .find(|(l, _, _)| *l == layer)
+    .map(|(_, v6, plane)| (v6, plane))
+}
+
+/// One foreign block, turned into the exemption slots it actually stops.
+///
+/// Split out of [`Guard::contested`] because every part of it is pure: which layer a deny was read
+/// from and which flows its conditions can reach need no engine handle, no elevated token and no live
+/// filter store to pin down — and the layer term is exactly what the attribution used to discard,
+/// charging an inbound-only rule against the outbound exemption.
+fn hits_of(layer: GUID, name: String, conds: &[Cond], blob: &[u8]) -> Vec<Hit> {
+    let Some((v6, plane)) = layer_slot(layer) else {
+        return Vec::new();
+    };
+    [Flow::Dns, Flow::Loop]
+        .into_iter()
+        .filter(|f| contests(conds, *f, blob))
+        .map(|flow| Hit {
+            v6,
+            plane,
+            flow,
+            name: name.clone(),
+        })
+        .collect()
+}
+
+/// Whether an enumerated row is somebody else's *live* block: not one of ours, an action that stops
+/// the flow, and not a rule the operator merely parked in the store.
+///
+/// The disabled bit matters. `wf.msc` leaves a disabled rule in its list, with its name, and such a
+/// filter matches nothing — so no permit of ours could reverse it. Reading those rows as collisions
+/// would withhold DNS and loopback for every treated process on any machine whose owner has ever
+/// experimented with the firewall, which is a cost paid for no safety at all.
+fn foreign_deny(f: &FWPM_FILTER0) -> bool {
+    !Guard::owned(f)
+        && f.action.r#type == FWP_ACTION_BLOCK
+        && f.flags.0 & FWPM_FILTER_FLAG_DISABLED.0 == 0
+}
+
+/// The filter keys one exemption slot holds, hashed from the label a build wrote it under. The
+/// installer, [`Guard::retract`] and the release sweep all name their filters through here: a slot
+/// the retraction cannot reach is a permit that survives the refusal, and a slot it reaches too wide
+/// is an exemption the operator was told was installed.
+fn slot_keys(label: &str, v6: bool, plane: Plane) -> Vec<GUID> {
+    plane_layers(label, v6, plane)
+        .iter()
+        .map(|(seed, _)| key_of(seed))
+        .collect()
+}
+
+/// The same slot in the name the first build hashed it from: `pcdn-guard: cut-udp <basename>` plus
+/// the keep tag, in both casings that build wrote, for one address family and one plane.
+fn legacy_keep_keys(image: &str, keep: &str, v6: bool, plane: Plane) -> Vec<GUID> {
+    legacy_names(image)
+        .iter()
+        .flat_map(|base| slot_keys(&format!("{UDP_PREFIX}{base}{keep}"), v6, plane))
+        .collect()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -681,14 +787,20 @@ fn udp_seeds(path: &str) -> Vec<(String, GUID)> {
 /// hashes of the labels, so anything not swept here keeps shaping traffic after the operator
 /// believes the rule is gone — and the escalation path in `block_app` deletes by these keys alone,
 /// with no name enumeration to catch what they miss.
-fn legacy_seeds(image: &str, prefix: &str) -> Vec<(String, GUID)> {
+/// The two basename spellings the first build hashed its per-app names from. It wrote both the
+/// caller's casing and the lowered one, so anything that has to reach those rows has to name both.
+fn legacy_names(image: &str) -> [String; 2] {
     let base = image.rsplit(['\\', '/']).next().unwrap_or(image);
-    let mut names = vec![base.to_string(), base.to_lowercase()];
+    [base.to_string(), base.to_lowercase()]
+}
+
+fn legacy_seeds(image: &str, prefix: &str) -> Vec<(String, GUID)> {
+    let mut names: Vec<String> = legacy_names(image).into_iter().collect();
     if prefix == "cut-udp" {
         // The first build's DNS/loopback permits were named off the basename and landed in the
         // top sublayer at KEEP_WEIGHT — above what a full app block writes there. A copy that
         // survives the escalation keeps punching holes in the block `status` reports as total.
-        for name in [base.to_string(), base.to_lowercase()] {
+        for name in legacy_names(image) {
             for tag in KEEP_TAGS {
                 names.push(format!("{name}{tag}"));
             }
@@ -1110,6 +1222,7 @@ impl Guard {
                         )?;
                     } else {
                         self.retract(&dns, v6, plane)?;
+                        self.retract_legacy(image, " keep-dns", v6, plane)?;
                     }
                     if contested.allows(v6, plane, Flow::Loop) {
                         added += self.add_as(
@@ -1122,6 +1235,7 @@ impl Guard {
                         )?;
                     } else {
                         self.retract(&kept, v6, plane)?;
+                        self.retract_legacy(image, " keep-loop", v6, plane)?;
                     }
                 }
             }
@@ -1602,11 +1716,26 @@ impl Guard {
     /// also deletes the copy an earlier run left there — otherwise the refusal would apply to fresh
     /// installs while the stale permit went on silencing the very deny the scan found.
     fn retract(&self, label: &str, v6: bool, plane: Plane) -> anyhow::Result<()> {
-        let keys: Vec<GUID> = plane_layers(label, v6, plane)
-            .iter()
-            .map(|(seed, _)| key_of(seed))
-            .collect();
-        self.delete_keys(&keys).map(|_| ())
+        self.delete_keys(&slot_keys(label, v6, plane)).map(|_| ())
+    }
+
+    /// The same slot in the name the first build used, for the same reason [`Self::retract`] exists.
+    ///
+    /// Those permits were hashed off the basename and written into the *top* sublayer at
+    /// `KEEP_WEIGHT`, above where a full app block puts its own copies. Taking back only this
+    /// build's middle-sublayer filter would leave the harder permit standing — and the warning would
+    /// tell the operator an exemption was withheld while the old one keeps silencing every deny below
+    /// it. Only the authorization layers are named: the first build never wrote a keep permit to a
+    /// datagram layer, because that layer has no app-id field to scope one with.
+    fn retract_legacy(
+        &self,
+        image: &str,
+        keep: &str,
+        v6: bool,
+        plane: Plane,
+    ) -> anyhow::Result<()> {
+        self.delete_keys(&legacy_keep_keys(image, keep, v6, plane))
+            .map(|_| ())
     }
 
     /// The exemptions this machine's own rules make unsafe, before a single one of them is written.
@@ -1629,26 +1758,15 @@ impl Guard {
     /// the override with it. Nothing here watches the store between writes: a periodic re-scan would
     /// enumerate every filter on the machine on a timer, which is a cost this tool refuses to pay.
     fn contested(&self, blob: &[u8]) -> Contested {
-        let layers: [([GUID; 2], bool); 2] = [
-            (
-                [
-                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
-                ],
-                false,
-            ),
-            (
-                [
-                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
-                ],
-                true,
-            ),
-        ];
         let mut out = Contested::default();
         let rows = match self.enum_rows(
-            |f| !Self::owned(f) && f.action.r#type == FWP_ACTION_BLOCK,
-            |f| Some((f.layerKey, f.displayData.name, conds_of(f))),
+            foreign_deny,
+            // Everything handed back has to be owned by then: `enum_rows` returns its page to the
+            // engine before it reads the next one, so a `PWSTR` kept out of a row points into freed
+            // memory by the time the caller looks at it. The conditions are copied for that reason;
+            // the name is no different, and a normal named block used to make this read recycled
+            // heap inside an elevated write path.
+            |f| Some((f.layerKey, from_pwstr(f.displayData.name), conds_of(f))),
         ) {
             Ok(rows) => rows,
             Err(e) => {
@@ -1656,24 +1774,8 @@ impl Guard {
                 return out;
             }
         };
-        for (layer, pw, conds) in rows {
-            let Some((_, v6)) = layers.iter().find(|(l, _)| l.contains(&layer)) else {
-                continue;
-            };
-            let v6 = *v6;
-            let name = from_pwstr(pw);
-            for plane in [Plane::Connect, Plane::Accept] {
-                for flow in [Flow::Dns, Flow::Loop] {
-                    if contests(&conds, flow, blob) {
-                        out.hits.push(Hit {
-                            v6,
-                            plane,
-                            flow,
-                            name: name.clone(),
-                        });
-                    }
-                }
-            }
+        for (layer, name, conds) in rows {
+            out.hits.extend(hits_of(layer, name, &conds, blob));
         }
         out
     }
@@ -1778,7 +1880,10 @@ fn cond_of(c: &FWPM_FILTER_CONDITION0) -> Cond {
     if app {
         return match (equal, v.r#type) {
             (true, FWP_BYTE_BLOB_TYPE) => match unsafe { v.Anonymous.byteBlob.as_ref() } {
-                Some(b) if !b.data.is_null() && b.size > 0 => Cond::App(
+                // A UTF-16 path is a whole number of two-byte units. A blob that is not cannot be
+                // read as a path at all — folding it would drop its last byte in silence and let a
+                // clause this tool cannot see argue that a permit is safe.
+                Some(b) if !b.data.is_null() && b.size > 0 && b.size % 2 == 0 => Cond::App(
                     unsafe { std::slice::from_raw_parts(b.data, b.size as usize) }.to_vec(),
                 ),
                 _ => Cond::Opaque,
@@ -1855,7 +1960,39 @@ fn tracing(code: u32, what: &str, ctx: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
+        FWP_DATA_TYPE, FWP_MATCH_NOT_EQUAL, FWP_MATCH_TYPE, FWP_RANGE0,
+    };
+
+    /// A condition in the shape the engine hands one back, for the clause reader's tests.
+    fn cond(
+        field: GUID,
+        m: FWP_MATCH_TYPE,
+        r#type: FWP_DATA_TYPE,
+        v: FWP_CONDITION_VALUE0_0,
+    ) -> FWPM_FILTER_CONDITION0 {
+        FWPM_FILTER_CONDITION0 {
+            fieldKey: field,
+            matchType: m,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type,
+                Anonymous: v,
+            },
+        }
+    }
+
+    /// An enumerated row with only the fields the exemption scan reads.
+    fn row(action: FWP_ACTION_TYPE, flags: FWPM_FILTER_FLAGS, layer: GUID) -> FWPM_FILTER0 {
+        FWPM_FILTER0 {
+            action: FWPM_ACTION0 {
+                r#type: action,
+                Anonymous: Default::default(),
+            },
+            flags,
+            layerKey: layer,
+            ..Default::default()
+        }
+    }
 
     /// Whether a release with these inputs would delete a filter carrying this stored identity.
     fn hits(stored: &str, tail: &str, base: &str, path: Option<&str>) -> bool {
@@ -2187,6 +2324,22 @@ mod tests {
                 "{action:?}"
             );
         }
+        // The flag values themselves, pinned to the ABI. `contains` on a bitflags value cannot tell
+        // `CLEAR_ACTION_RIGHT` from any other bit, and `flags_of` ORs two of them, so a constant that
+        // bound to the wrong bit would pass every assertion above while silently changing what the
+        // filter means to the engine.
+        assert_eq!(FWPM_FILTER_FLAG_PERSISTENT.0, 1);
+        assert_eq!(FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT.0, 8);
+        assert_eq!(
+            flags_of(FWP_ACTION_PERMIT).0,
+            FWPM_FILTER_FLAG_PERSISTENT.0 | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT.0,
+            "an exemption is persistent plus hard, and nothing else"
+        );
+        assert_eq!(
+            flags_of(FWP_ACTION_BLOCK).0,
+            FWPM_FILTER_FLAG_PERSISTENT.0,
+            "a cut must not be handed the right to clear a deny written under it"
+        );
         // Clearing the right reaches only what is evaluated *after* the permit, so the exemption
         // tier still sits under the blocks tier and above the cut. Checked in a const block: these
         // weights are consts, so an inversion should stop the build, not wait for a test run.
@@ -2194,6 +2347,21 @@ mod tests {
             assert!(BLOCK_SUB_WEIGHT > EXEMPT_SUB_WEIGHT);
             assert!(EXEMPT_SUB_WEIGHT > CUT_SUB_WEIGHT);
         };
+    }
+
+    /// The three flags the filter code touches are three different bits. Read the wrong one as
+    /// "disabled" and inert rules stay in the exemption scan (or live ones leave it), and no
+    /// assertion about which flags a filter carries can notice that.
+    #[test]
+    fn the_three_filter_flags_are_three_different_bits() {
+        assert_ne!(FWPM_FILTER_FLAG_DISABLED.0, 0);
+        assert_eq!(FWPM_FILTER_FLAG_DISABLED.0, 32);
+        for other in [
+            FWPM_FILTER_FLAG_PERSISTENT,
+            FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT,
+        ] {
+            assert_eq!(FWPM_FILTER_FLAG_DISABLED.0 & other.0, 0, "{other:?}");
+        }
     }
 
     /// A hard permit silences every lower-precedence deny on its flow, not only the cut's own, so an
@@ -2280,6 +2448,432 @@ mod tests {
         assert!(contests(&opaque, Flow::Loop, &ours));
     }
 
+    /// The scan's reason for existing is not reversing a rule about *this* process, and one deny
+    /// reaches it whatever case its author typed: an app-id blob is a UTF-16 device path, and Windows
+    /// compares such paths case-insensitively. Byte equality let `\DEVICE\...\NODE.EXE` slip past a cut
+    /// resolved to the same file, so the hard permit went straight over the administrator's block.
+    #[test]
+    fn an_app_clause_names_the_file_not_the_spelling_of_it() {
+        let ours = blob_of(r"\device\harddiskvolume3\apps\node.exe");
+        let shouted = blob_of(r"\DEVICE\HARDDISKVOLUME3\APPS\NODE.EXE");
+        let udp = Cond::Proto(IPPROTO_UDP);
+        let same = [Cond::App(shouted.clone()), udp.clone()];
+        assert!(
+            contests(&same, Flow::Dns, &ours),
+            "a deny for this very image collides whatever case it was written in"
+        );
+        assert!(contests(&same, Flow::Loop, &ours));
+        assert!(same_app(&ours, &shouted));
+        // Folding must not turn into prefix matching: another file in the same directory is another
+        // process, and its rule was never about this flow.
+        let sibling = blob_of(r"\device\harddiskvolume3\apps\nodex.exe");
+        let other = [Cond::App(sibling.clone()), udp];
+        assert!(!contests(&other, Flow::Dns, &ours));
+        assert!(!contests(&other, Flow::Loop, &ours));
+        assert!(!same_app(&ours, &sibling));
+    }
+
+    /// Which of the four permit slots a foreign block costs is decided by the layer it was read from,
+    /// and an enumerated row is nothing but a layer plus conditions. Exercised through the real
+    /// conversion rather than a hand-built `Hit`: the layer term is exactly what the attribution used
+    /// to throw away, which made an inbound-only rule withhold the outbound DNS exemption.
+    #[test]
+    fn an_enumerated_layer_costs_only_the_plane_it_guarded() {
+        let ours = blob_of(r"\device\harddiskvolume3\apps\node.exe");
+        let dns_only = [Cond::App(ours.clone()), Cond::Port(DNS_PORT, DNS_PORT)];
+        let named = "Block outbound UDP/53".to_string();
+        for (layer, v6, plane) in [
+            (FWPM_LAYER_ALE_AUTH_CONNECT_V4, false, Plane::Connect),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, false, Plane::Accept),
+            (FWPM_LAYER_ALE_AUTH_CONNECT_V6, true, Plane::Connect),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, true, Plane::Accept),
+        ] {
+            let hits = hits_of(layer, named.clone(), &dns_only, &ours);
+            // A port clause narrows the resolver flow only: the loopback permit spans every port,
+            // so the same deny reaches it whatever port it names. Two flows of this one plane, and of
+            // no other plane, is the narrowest true answer.
+            let mut flows: Vec<Flow> = hits.iter().map(|h| h.flow).collect();
+            flows.sort_by_key(|f| format!("{f:?}"));
+            assert_eq!(flows, vec![Flow::Dns, Flow::Loop]);
+            assert!(
+                hits.iter().all(|h| h.v6 == v6 && h.plane == plane),
+                "{layer:?}"
+            );
+            assert!(
+                hits.iter().all(|h| h.name == named),
+                "the operator needs the rule's own name"
+            );
+            let c = Contested {
+                hits,
+                ..Default::default()
+            };
+            assert!(!c.allows(v6, plane, Flow::Dns));
+            assert!(!c.allows(v6, plane, Flow::Loop));
+            let other = if plane == Plane::Connect {
+                Plane::Accept
+            } else {
+                Plane::Connect
+            };
+            assert!(
+                c.allows(v6, other, Flow::Dns),
+                "a rule on one authorization layer says nothing about the other"
+            );
+            assert!(
+                c.allows(!v6, plane, Flow::Dns),
+                "a rule that is not in this address family cannot stop it"
+            );
+            // A clause that cannot describe a loopback address narrows the collision to one of the
+            // two flows, so the refusal is about the traffic a rule really reaches.
+            let off_loop = [
+                Cond::App(ours.clone()),
+                Cond::V4(FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from_be_bytes([10, 0, 0, 0]),
+                    mask: u32::from_be_bytes([255, 0, 0, 0]),
+                }),
+            ];
+            let one = hits_of(layer, named.clone(), &off_loop, &ours);
+            assert_eq!(
+                one.iter().map(|h| h.flow).collect::<Vec<_>>(),
+                vec![Flow::Dns],
+                "10/8 holds no loopback address, so only the resolver flow collides"
+            );
+        }
+        // Layers this tool never writes a permit to have no slot to collide with, whatever they block.
+        for layer in [FWPM_LAYER_DATAGRAM_DATA_V4, FWPM_LAYER_DATAGRAM_DATA_V6] {
+            assert!(
+                hits_of(layer, named.clone(), &dns_only, &ours).is_empty(),
+                "{layer:?}"
+            );
+        }
+    }
+
+    /// The row filter of the scan: somebody else's, blocking, and live. The first two terms decide
+    /// whether a collision is possible; the third decides whether it is real.
+    #[test]
+    fn a_parked_rule_costs_nothing() {
+        let layer = FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+        assert!(foreign_deny(&row(
+            FWP_ACTION_BLOCK,
+            FWPM_FILTER_FLAG_PERSISTENT,
+            layer
+        )));
+        assert!(
+            !foreign_deny(&row(
+                FWP_ACTION_BLOCK,
+                FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_DISABLED,
+                layer
+            )),
+            "a disabled rule matches nothing, so no permit of ours can reverse it"
+        );
+        assert!(!foreign_deny(&row(
+            FWP_ACTION_PERMIT,
+            FWPM_FILTER_FLAG_PERSISTENT,
+            layer
+        )));
+        // Our own deny is the one the exemption exists to sit above.
+        let mut mine = row(FWP_ACTION_BLOCK, FWPM_FILTER_FLAG_PERSISTENT, layer);
+        mine.providerKey = &PROVIDER as *const GUID as *mut GUID;
+        assert!(!foreign_deny(&mine));
+    }
+
+    /// The clauses of somebody else's rule are the only evidence the scan has about where a hard
+    /// permit may land, and each one arrives as an untyped union the engine hands back. Every modelled
+    /// field is read in its positive equality form only; a negation, a wrong value type, a blob that
+    /// is not a path, a field this analysis does not know — all of them have to read as
+    /// [`Cond::Opaque`], because an unreadable clause used as an argument for "safe" is how a permit
+    /// ends up reversing a deny it was never meant to touch.
+    #[test]
+    fn a_condition_reads_as_far_as_the_analysis_can_see() {
+        let ours = blob_of(r"\device\harddiskvolume3\apps\node.exe");
+        let mut bb = blob_ref(&ours);
+        let app = FWP_CONDITION_VALUE0_0 {
+            byteBlob: &mut bb as *mut FWP_BYTE_BLOB,
+        };
+        // Read straight: the clause this scan most depends on.
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_MATCH_EQUAL,
+                FWP_BYTE_BLOB_TYPE,
+                app
+            )),
+            Cond::App(ours.clone())
+        );
+        // "Not this app" describes a flow the tool cannot place, so it may not vouch for a permit.
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_MATCH_NOT_EQUAL,
+                FWP_BYTE_BLOB_TYPE,
+                app
+            )),
+            Cond::Opaque
+        );
+        // A blob with an odd byte count is not UTF-16 text: folding it would drop its last unit and
+        // reason from a path that does not exist.
+        let ragged = [b'\\', 0u8, b'n', 0, b'e'];
+        let odd = FWP_BYTE_BLOB {
+            size: ragged.len() as u32,
+            data: ragged.as_ptr() as *mut u8,
+        };
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_MATCH_EQUAL,
+                FWP_BYTE_BLOB_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    byteBlob: &odd as *const FWP_BYTE_BLOB as *mut FWP_BYTE_BLOB
+                }
+            )),
+            Cond::Opaque
+        );
+        // Protocol: only a byte that says UDP can exclude the datagram cut.
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: IPPROTO_UDP }
+            )),
+            Cond::Proto(IPPROTO_UDP)
+        );
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_UINT16,
+                FWP_CONDITION_VALUE0_0 {
+                    uint16: IPPROTO_UDP as u16
+                }
+            )),
+            Cond::Opaque,
+            "a value of the wrong type for its field matches nothing at all"
+        );
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_NOT_EQUAL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: IPPROTO_UDP }
+            )),
+            Cond::Opaque
+        );
+        // Remote port: an equality is a range of one, and a range is stored inclusive.
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_MATCH_EQUAL,
+                FWP_UINT16,
+                FWP_CONDITION_VALUE0_0 { uint16: DNS_PORT }
+            )),
+            Cond::Port(DNS_PORT, DNS_PORT)
+        );
+        let span = FWP_RANGE0 {
+            valueLow: FWP_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_VALUE0_0 { uint16: 80 },
+            },
+            valueHigh: FWP_VALUE0 {
+                r#type: FWP_UINT16,
+                Anonymous: FWP_VALUE0_0 { uint16: 53 },
+            },
+        };
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_MATCH_RANGE,
+                FWP_RANGE_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    rangeValue: &span as *const FWP_RANGE0 as *mut FWP_RANGE0
+                }
+            )),
+            Cond::Port(53, 80),
+            "the bounds are ordered here so no range test downstream has to remember to"
+        );
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_REMOTE_PORT,
+                FWP_MATCH_NOT_EQUAL,
+                FWP_UINT16,
+                FWP_CONDITION_VALUE0_0 { uint16: DNS_PORT }
+            )),
+            Cond::Opaque
+        );
+        // Remote address: the two forms the layer can carry, and the endpoint form it cannot.
+        let am = FWP_V4_ADDR_AND_MASK {
+            addr: 0x7f00_0001,
+            mask: u32::MAX,
+        };
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_MATCH_EQUAL,
+                FWP_V4_ADDR_MASK,
+                FWP_CONDITION_VALUE0_0 {
+                    v4AddrMask: &am as *const FWP_V4_ADDR_AND_MASK as *mut FWP_V4_ADDR_AND_MASK
+                }
+            )),
+            Cond::V4(am)
+        );
+        let a6 = std::net::Ipv6Addr::LOCALHOST.octets();
+        let mut a6m = a6;
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_MATCH_EQUAL,
+                FWP_BYTE_ARRAY16_TYPE,
+                FWP_CONDITION_VALUE0_0 {
+                    byteArray16: &mut a6m as *mut [u8; 16] as *mut FWP_BYTE_ARRAY16
+                }
+            )),
+            Cond::V6(a6)
+        );
+        // A value whose type the field cannot carry at all. The binding exports no data-type constant
+        // for the v6 subnet form, which is the honest reason this case is read as "unknown clause"
+        // rather than as a subnet the tool could have narrowed: `cond_of` models the two types it can
+        // actually compare, and everything else — a subnet mask included — argues nothing.
+        let q = 0u64;
+        assert_eq!(
+            cond_of(&cond(
+                FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                FWP_MATCH_EQUAL,
+                FWP_UINT64,
+                FWP_CONDITION_VALUE0_0 {
+                    uint64: &q as *const u64 as *mut u64
+                }
+            )),
+            Cond::Opaque
+        );
+        // A field the analysis has never heard of constrains something the exemption does not name.
+        assert_eq!(
+            cond_of(&cond(
+                GUID::default(),
+                FWP_MATCH_EQUAL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: 1 }
+            )),
+            Cond::Opaque
+        );
+        // The row-level reader: no conditions is the widest rule there is, and a count with no array
+        // behind it is a row this program must survive rather than walk off the end of.
+        assert!(conds_of(&FWPM_FILTER0::default()).is_empty());
+        let pair = [
+            cond(
+                FWPM_CONDITION_ALE_APP_ID,
+                FWP_MATCH_EQUAL,
+                FWP_BYTE_BLOB_TYPE,
+                app,
+            ),
+            cond(
+                FWPM_CONDITION_IP_PROTOCOL,
+                FWP_MATCH_EQUAL,
+                FWP_UINT8,
+                FWP_CONDITION_VALUE0_0 { uint8: IPPROTO_UDP },
+            ),
+        ];
+        let f = FWPM_FILTER0 {
+            numFilterConditions: pair.len() as u32,
+            filterCondition: pair.as_ptr() as *mut FWPM_FILTER_CONDITION0,
+            ..Default::default()
+        };
+        assert_eq!(
+            conds_of(&f),
+            vec![Cond::App(ours.clone()), Cond::Proto(IPPROTO_UDP)]
+        );
+        let dangling = FWPM_FILTER0 {
+            numFilterConditions: 3,
+            filterCondition: std::ptr::null_mut(),
+            ..Default::default()
+        };
+        assert!(conds_of(&dangling).is_empty());
+    }
+
+    /// A scan that could not run proves nothing safe: every permit slot is withheld, with or without
+    /// a name to show for it. An unnamed deny is the mirror case — it still stops its own slot, and
+    /// contributes nothing to the list the operator reads.
+    #[test]
+    fn a_store_that_cannot_be_read_withholds_every_permit() {
+        let c = Contested {
+            failed: Some("FwpmFilterEnum0: denied".into()),
+            ..Default::default()
+        };
+        assert!(c.any());
+        assert!(c.listed(Flow::Dns).is_empty());
+        for v6 in [false, true] {
+            for plane in [Plane::Connect, Plane::Accept] {
+                for flow in [Flow::Dns, Flow::Loop] {
+                    assert!(!c.allows(v6, plane, flow), "{v6} {plane:?} {flow:?}");
+                }
+            }
+        }
+        let mut quiet = Contested::default();
+        quiet.hits.push(Hit {
+            v6: false,
+            plane: Plane::Connect,
+            flow: Flow::Dns,
+            name: "   ".into(),
+        });
+        quiet.hits.push(Hit {
+            v6: false,
+            plane: Plane::Accept,
+            flow: Flow::Dns,
+            name: "Block".into(),
+        });
+        assert!(quiet.any());
+        assert!(!quiet.allows(false, Plane::Connect, Flow::Dns));
+        assert!(
+            quiet.allows(false, Plane::Connect, Flow::Loop),
+            "an unnamed hit is still a hit, and still only for its own slot"
+        );
+        assert_eq!(
+            quiet.listed(Flow::Dns),
+            vec!["Block".to_string()],
+            "a rule with no display name has nothing the operator can look up"
+        );
+    }
+
+    /// The installer, the retraction and the release sweep all hash their names through the same
+    /// functions. A key the retraction cannot reach is a permit that survives the refusal while the
+    /// warning says it was withheld; a key the sweep cannot reach is a filter nothing ever deletes.
+    #[test]
+    fn a_retraction_names_the_keys_both_builds_wrote() {
+        let path = r"\device\harddiskvolume3\apps\node.exe";
+        let image = r"C:\Apps\Node.exe";
+        let label = udp_label(path);
+        for v6 in [false, true] {
+            for keep in KEEP_TAGS {
+                let slot = format!("{label}{keep}");
+                for plane in [Plane::Connect, Plane::Accept] {
+                    let now = slot_keys(&slot, v6, plane);
+                    let old = legacy_keep_keys(image, keep, v6, plane);
+                    assert_eq!(now.len(), 1, "one filter per slot");
+                    assert_eq!(
+                        old.len(),
+                        2,
+                        "both basename spellings the first build wrote"
+                    );
+                    let other = if plane == Plane::Connect {
+                        Plane::Accept
+                    } else {
+                        Plane::Connect
+                    };
+                    let apart: Vec<GUID> = slot_keys(&slot, v6, other);
+                    assert!(
+                        now.iter().all(|k| !apart.contains(k)),
+                        "the two planes of one family are different filters"
+                    );
+                    let swept: Vec<GUID> = legacy_seeds(image, "cut-udp")
+                        .into_iter()
+                        .map(|(seed, _)| key_of(&seed))
+                        .collect();
+                    for k in &old {
+                        assert!(swept.contains(k), "retracted, but never releasable: {k:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The refusal is per address family and per authorization layer, and an unreadable store
     /// withholds every permit rather than assuming the ones nobody checked are fine.
     #[test]
@@ -2287,12 +2881,27 @@ mod tests {
         let mut c = Contested::default();
         assert!(!c.any());
         assert!(c.allows(false, Plane::Connect, Flow::Dns));
-        c.hits.push(Hit {
-            v6: false,
-            plane: Plane::Accept,
-            flow: Flow::Dns,
-            name: "Block inbound UDP from the Internet".into(),
-        });
+        // Built the way the scan builds it: from the layer the enumerated row carried, not by hand.
+        // This clause pair contests the resolver flow and not the loopback one, so the assertions
+        // below are about how wide a refusal is, not about whether one happened.
+        let ours = blob_of(r"\device\harddiskvolume3\apps\node.exe");
+        c.hits.extend(hits_of(
+            FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            "Block inbound UDP from the Internet".into(),
+            &[
+                Cond::App(ours.clone()),
+                Cond::V4(FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from_be_bytes([10, 0, 0, 0]),
+                    mask: u32::from_be_bytes([255, 0, 0, 0]),
+                }),
+            ],
+            &ours,
+        ));
+        assert_eq!(
+            c.hits.len(),
+            1,
+            "one row, one plane, one flow — the attribution has to be that narrow"
+        );
         assert!(c.any());
         assert!(!c.allows(false, Plane::Accept, Flow::Dns));
         assert!(

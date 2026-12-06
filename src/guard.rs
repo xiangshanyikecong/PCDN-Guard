@@ -218,7 +218,7 @@ pub struct Engine {
     own_pids: HashSet<throttle::Target>,
     own_images: HashSet<String>,
     own_hosts: HashSet<String>,
-    /// Endpoint pins a sweep of this run confirmed deleted, as [`pin_key`] strings. `unblock-all`
+    /// Endpoint pins a sweep of this run confirmed deleted, as [`pin_token`] strings. `unblock-all`
     /// removes every filter this program owns whoever installed it, so those rows describe nothing
     /// after the sweep; a pin recorded afterwards is not in here and stays.
     own_pins: HashSet<String>,
@@ -527,15 +527,19 @@ impl Engine {
                 matches!(self.tracks.get(&key), Some(t) if t.applied == Action::CutUdp);
             let tcp_still_loud = p.tcp_up >= (self.cfg.min_up_bps * 2.0).max(1_000_000.0);
             let mut act = v.action;
-            let mut escalated = false;
-            if cut_already
-                && act == Action::CutUdp
-                && tcp_still_loud
-                && v.rule.is_some()
-                && v.tier == Tier::HardBlock
-            {
+            // The cut is the evidence-gathering step: with the datagram path closed, whatever keeps
+            // moving can only be TCP. That makes a loud window worth reading — and it is still one
+            // window, so it is read against the same persistence the judge requires of a block.
+            let escalated = earns_block(
+                cut_already,
+                act,
+                tcp_still_loud,
+                v.rule.is_some(),
+                v.tier,
+                v.tcp_streak,
+            );
+            if escalated {
                 act = Action::Block;
-                escalated = true;
             }
             let w = wants.entry(key).or_insert(Want {
                 action: Action::None,
@@ -858,8 +862,8 @@ impl Engine {
                     t.applied = Action::None;
                 }
             }
-            if let Some((pid, e)) = rel.failed.first() {
-                let pid = *pid;
+            if let Some((t, e)) = rel.failed.first() {
+                let pid = t.pid;
                 let m = rel.failed.len();
                 self.say(
                     Kind::Fail,
@@ -1087,10 +1091,13 @@ impl Engine {
             throttle_ok = rel.clean();
             let done = rel.done.len();
             match rel.failed.first() {
-                Some((pid, why)) => out.push(t!(
-                    "恢复 {name}：pid {pid} {why}",
-                    "release {name}: pid {pid} {why}"
-                )),
+                Some((row, why)) => {
+                    let pid = row.pid;
+                    out.push(t!(
+                        "恢复 {name}：pid {pid} {why}",
+                        "release {name}: pid {pid} {why}"
+                    ))
+                }
                 None => out.push(t!(
                     "已解除 {name} 的软限速（{done} 个进程号）",
                     "release throttle {name} ({done} pid(s))"
@@ -1214,10 +1221,13 @@ impl Engine {
                 out.push(t!("记录未更新：{e}", "the ledger was not updated: {e}"));
             }
             match rel.failed.first() {
-                Some((pid, why)) => out.push(t!(
-                    "软限速未能全部恢复（{done} 个已还原）：pid {pid} {why}",
-                    "throttle release incomplete ({done} restored): pid {pid} {why}"
-                )),
+                Some((row, why)) => {
+                    let pid = row.pid;
+                    out.push(t!(
+                        "软限速未能全部恢复（{done} 个已还原）：pid {pid} {why}",
+                        "throttle release incomplete ({done} restored): pid {pid} {why}"
+                    ))
+                }
                 None => out.push(t!(
                     "已恢复 {done} 个被软限速的进程",
                     "released {done} throttled process(es)"
@@ -1582,6 +1592,30 @@ impl Engine {
     }
 }
 
+/// Whether a live datagram cut earns the step up to a full block.
+///
+/// The cut already closed the UDP path, so anything still moving on that endpoint has to be TCP, and
+/// one loud window is genuine evidence. It is still only one window: a block is the irreversible
+/// action, so the escalation answers to the same persistence the judge requires before it will block
+/// on its own. Without that, a process with no history could be blocked by the single window the cut
+/// happened to produce — a different, stricter policy depending on which branch of the ladder it
+/// climbed.
+fn earns_block(
+    cut_already: bool,
+    act: Action,
+    tcp_still_loud: bool,
+    named: bool,
+    tier: Tier,
+    tcp_streak: u32,
+) -> bool {
+    cut_already
+        && act == Action::CutUdp
+        && tcp_still_loud
+        && named
+        && tier == Tier::HardBlock
+        && tcp_streak >= crate::score::BLOCK_TCP_WINDOWS
+}
+
 /// The endpoints that go with the family a verdict blames. Gated on the same evidence bar as
 /// an action, because a sinkhole is the harsher lever: it affects every process on the machine
 /// and survives the run. A free function on purpose — it is called from inside the verdict loop,
@@ -1938,11 +1972,9 @@ fn lift_soft_limit(
     if rel.clean() {
         return (true, String::new(), Vec::new());
     }
-    let left: Vec<throttle::Target> = rel
-        .failed
-        .iter()
-        .filter_map(|(pid, _)| throttled.iter().find(|t| t.pid == *pid).copied())
-        .collect();
+    // The rows themselves: `Release` reports the record it refused, and looking one up by pid
+    // would hand back the first row standing on that number, whichever instance it described.
+    let left: Vec<throttle::Target> = rel.failed.iter().map(|(t, _)| *t).collect();
     let m = rel.failed.len();
     let first = rel.failed[0].1.clone();
     (
@@ -2156,7 +2188,7 @@ fn pin_key(p: &Pin) -> String {
 
 /// The identity a retirement is checked against: the endpoint *and* the installation, so a row a
 /// reinstall rewrote after this run read it is not the row this run deleted.
-fn pin_token(p: &Pin) -> String {
+pub fn pin_token(p: &Pin) -> String {
     format!("{}\u{1}{:x}", pin_key(p), p.claim)
 }
 
@@ -2258,6 +2290,15 @@ pub fn forget_throttled(done: &[throttle::Target]) -> anyhow::Result<()> {
     if done.is_empty() {
         return Ok(());
     }
+    // The live readings happen before the sidecar is claimed, never inside the transaction: a
+    // stamped row needs neither, and an older unstamped file can name dozens of pids, each of which
+    // would hold the ledger lock for as long as the process table takes to walk — long enough to
+    // cost a concurrent writer its five-second deadline and turn its release into a retryable
+    // failure. An answer that goes stale here is the same answer the release already acted on.
+    let probe: Vec<(throttle::Target, throttle::Instance, Option<u32>)> = done
+        .iter()
+        .map(|d| (*d, throttle::instance(*d), throttle::priority(d.pid)))
+        .collect();
     with_state(|st| {
         // The claim, not the contents. Between the release and this write another command may have
         // throttled the same instance again and saved the very class we just restored, and a row
@@ -2265,7 +2306,11 @@ pub fn forget_throttled(done: &[throttle::Target]) -> anyhow::Result<()> {
         // release only spends a row carrying its own claim. A row nobody stamped (`0`, from an older
         // file) is the one case left to the live reading of the process, which a pid that will not
         // answer, or a class that is not back where the row says, both refuse to confirm.
-        st.throttled.retain(|t| !done.iter().any(|d| d.retires(t)))
+        st.throttled.retain(|t| {
+            !probe
+                .iter()
+                .any(|(d, now, cur)| d.retires_with(t, *now, *cur))
+        })
     })
 }
 
@@ -2303,9 +2348,12 @@ pub fn record_block(domain: &str, pins: &[Pin]) -> anyhow::Result<()> {
 /// A domain's pins, and which of them a domain that is *still blocked* also claims.
 ///
 /// Two vendor names can resolve to one CDN address; lifting the first must not silently open the
-/// second, so those endpoints come back in `shared` and the caller leaves their filters alone. The
-/// other owner has to be a live claim for that to mean anything: a name this tool already released
-/// keeps an old row for retry bookkeeping, and it must not hold this domain's filter shut forever.
+/// second, so those endpoints come back in `shared` and the caller leaves their filters alone.
+///
+/// A surviving row is the claim, whatever the name's hosts entry says — see [`shared_live`]. The
+/// debt that shifts to is an orphan row under a name nobody released properly, which is why
+/// `unblock --ip` retires the rows whose filters it deleted instead of leaving them to park another
+/// domain's endpoint forever.
 ///
 /// Reading leaves the record untouched, which is the point. A release that dies halfway still has
 /// every row to name the filters it left behind, so nothing here has to be handed back before the
@@ -2365,11 +2413,16 @@ fn shared_live(st: &StateFile, p: &Pin) -> bool {
 ///
 /// Answers with the rows this domain still has on the ledger, which is what the caller reports.
 pub fn retire_pins(domain: &str, deleted: &[Pin], handed_off: &[Pin]) -> anyhow::Result<usize> {
-    if deleted.is_empty() && handed_off.is_empty() {
-        let listed = read().pins.iter().filter(|p| p.domain == domain).count();
-        return Ok(listed);
-    }
+    // Folded before anything compares against it, and folded the same way every other entry point
+    // does: the rows are written lowercase, so an early return that matched the caller's spelling
+    // would answer a question the rest of this function never asks.
     let domain = domain.to_lowercase();
+    if deleted.is_empty() && handed_off.is_empty() {
+        // Counted through the reader's transaction, not the lenient `read`: the caller is about to
+        // decide whether the name still owes anything, and a corrupt ledger that `read` folds into
+        // "no rows" is the same lie this file refused at every other read.
+        return peek_state(|st| st.pins.iter().filter(|p| p.domain == domain).count());
+    }
     let deleted = deleted.to_vec();
     let handed_off = handed_off.to_vec();
     with_state(|st| {
@@ -2400,6 +2453,23 @@ fn retire_rows(st: &mut StateFile, domain: &str, done: &[Pin]) {
         .retain(|p| !(p.domain == domain && done.iter().any(|q| retires_pin(q, p))))
 }
 
+/// Drop the endpoint rows whose filters an address-wide release just deleted.
+///
+/// An orphan row is not a harmless leftover here. [`shared_live`] reads a surviving row as the claim
+/// that keeps another domain's release from deleting a shared filter, so a row whose filter is gone
+/// parks that endpoint under every name that resolves to it — forever, with nothing left to lift.
+/// `unblock --ip` deletes filters by name sweep, whoever recorded them, so the rows it outranks go
+/// with them; a port-scoped release leaves the whole-address rows alone because it left their
+/// filters installed.
+pub fn retire_endpoint(ip: std::net::IpAddr, port: Option<u16>) -> anyhow::Result<usize> {
+    let addr = ip.to_string();
+    with_state(|st| {
+        st.pins
+            .retain(|p| !(p.ip == addr && port.is_none_or(|w| p.port == Some(w))));
+        st.pins.iter().filter(|p| p.ip == addr).count()
+    })
+}
+
 /// Drop a domain from the record once its hosts entry is gone.
 pub fn forget_host(domain: &str) -> anyhow::Result<()> {
     let domain = domain.to_lowercase();
@@ -2409,8 +2479,8 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_rows, endpoints_to_cut, handover_owned, merge_record, owes_catch_up, released_hosts,
-        retires_pin, wanted, Seen,
+        adopt_rows, earns_block, endpoints_to_cut, handover_owned, merge_record, owes_catch_up,
+        released_hosts, retires_pin, wanted, Seen,
     };
     use crate::enforce::throttle;
     use crate::score::Action;
@@ -2654,6 +2724,68 @@ mod tests {
             endpoints_to_cut(&rule, &sunk, &pending, &held, &preview, false),
             vec!["seen.example.com".to_string()]
         );
+    }
+
+    /// The cut is the evidence-gathering step, so the window after it is worth reading — but it is one
+    /// window. An escalation that ignores the judge's persistence requirement blocks a process the judge
+    /// would only have throttled, which makes the ladder's shape depend on which rung it climbed.
+    #[test]
+    fn a_cut_earns_a_block_at_the_same_persistence_as_the_judge() {
+        use crate::rules::Tier;
+        let need = crate::score::BLOCK_TCP_WINDOWS;
+        assert!(
+            !earns_block(true, Action::CutUdp, true, true, Tier::HardBlock, need - 1),
+            "one loud window after a cut bought a block"
+        );
+        assert!(earns_block(
+            true,
+            Action::CutUdp,
+            true,
+            true,
+            Tier::HardBlock,
+            need
+        ));
+        // The rest of the gate still holds at a full streak.
+        assert!(!earns_block(
+            true,
+            Action::Throttle,
+            true,
+            true,
+            Tier::HardBlock,
+            need
+        ));
+        assert!(!earns_block(
+            false,
+            Action::CutUdp,
+            true,
+            true,
+            Tier::HardBlock,
+            need
+        ));
+        assert!(!earns_block(
+            true,
+            Action::CutUdp,
+            false,
+            true,
+            Tier::HardBlock,
+            need
+        ));
+        assert!(!earns_block(
+            true,
+            Action::CutUdp,
+            true,
+            false,
+            Tier::HardBlock,
+            need
+        ));
+        assert!(!earns_block(
+            true,
+            Action::CutUdp,
+            true,
+            true,
+            Tier::SoftLimit,
+            need
+        ));
     }
 
     /// The half-release contract: a press that lifted the filters but could not restore the throttle

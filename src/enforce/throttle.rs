@@ -230,7 +230,7 @@ fn classify(t: Target, now: procs::Stamp) -> Instance {
     }
 }
 
-fn instance(t: Target) -> Instance {
+pub(crate) fn instance(t: Target) -> Instance {
     classify(t, procs::stamp(t.pid))
 }
 
@@ -496,9 +496,13 @@ fn set_as(t: Target, on: bool, now: Instance) -> anyhow::Result<Target> {
 /// nobody recorded, and a stranger's power policy is not this command's to rewrite.
 pub fn clear_power_only(t: Target) -> anyhow::Result<()> {
     let now = instance(t);
-    if !pending(now) {
+    // `Same`, not merely `pending`: with no instance stamp the record cannot tie this pid to the
+    // process the request was made against, and a live pid that changed hands is `Unknown` — pending
+    // for the priority sweep, which stops before writing, but exactly the stranger this call must
+    // not touch. `set_as` refuses the same shape; an un-claim has no business being looser.
+    if now != Instance::Same {
         anyhow::bail!(
-            "pid {} is not the process this request was made against; nothing was written",
+            "pid {} is not provably the process this request was made against ({now:?}); nothing was written",
             t.pid
         );
     }
@@ -535,7 +539,18 @@ pub fn clear_power_only(t: Target) -> anyhow::Result<()> {
         ControlMask: 0,
         StateMask: 0,
     };
-    let pw = write_power(h, &st);
+    let mut pw = write_power(h, &st);
+    if pw.is_err() {
+        // The same narrower fallback [`set_as`] keeps for its release: some builds refuse the
+        // un-claim and accept clearing only the state bit. Without it the leftover this function
+        // exists for is the one thing it cannot lift.
+        let st2 = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: CONTROL,
+            StateMask: 0,
+        };
+        pw = write_power(h, &st2);
+    }
     let _ = unsafe { CloseHandle(h) };
     pw.map_err(|e| anyhow::anyhow!("SetProcessInformation({}, power throttle off): {e}", t.pid))
 }
@@ -549,7 +564,11 @@ pub struct Release {
     pub done: Vec<Target>,
     /// Still live and still ours to fix, with the reason. Their records have to survive, or the
     /// original class is lost and the process stays throttled for good.
-    pub failed: Vec<(u32, String)>,
+    ///
+    /// The row, not the number: a reused pid carries one record per throttled instance, and a caller
+    /// that pruned its failures by pid would drop the failure of a sibling instance whose restore
+    /// really is still owed.
+    pub failed: Vec<(Target, String)>,
 }
 
 impl Release {
@@ -577,7 +596,7 @@ fn release_reading(targets: &[Target], read: &dyn Fn(u32) -> procs::Stamp) -> Re
         }
         match set_as(*t, false, now) {
             Ok(_) => out.done.push(*t),
-            Err(e) => out.failed.push((t.pid, e.to_string())),
+            Err(e) => out.failed.push((*t, e.to_string())),
         }
     }
     out
@@ -705,7 +724,7 @@ mod tests {
             (0, 1),
             "an unrestorable live pid must stay on the ledger"
         );
-        assert_eq!(r.failed[0].0, t.pid);
+        assert_eq!(r.failed[0].0, t);
     }
 
     /// Our own process is the one instance a real round trip can be run against without

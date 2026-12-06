@@ -150,6 +150,10 @@ pub struct Verdict {
     pub family: Option<String>,
     pub tier: Tier,
     pub evidence: Vec<String>,
+    /// The TCP-measured persistence behind this verdict, in windows. `guard` needs it because the
+    /// step from a datagram cut to a block is the one place a block is decided outside the judge —
+    /// and that step has to answer to the same history the judge's own gate demands.
+    pub tcp_streak: u32,
 }
 
 #[derive(Default)]
@@ -160,7 +164,26 @@ struct Trend {
     /// attributed window, and a window whose upload is entirely an apportioned UDP estimate says
     /// nothing about how steady TCP has been — which is the one thing a full block is decided on.
     tcp_active: u32,
-    seen: u32,
+    /// Consecutive windows that said nothing on this process's TCP: a measured window under the floor,
+    /// or a window with no trace behind it. Once it reaches `BLOCK_TCP_WINDOWS` it erases `tcp_active`
+    /// instead of trimming it, so a balance cannot be parked through an interruption and spent on the
+    /// first loud sample after it.
+    tcp_gap: u32,
+}
+
+impl Trend {
+    /// Charge one window of silence to the TCP balance: trim it for a short gap, erase it once the gap
+    /// is as long as the persistence a full block is authorized from. A brief idle second is a node's
+    /// own schedule and costs one window; an interruption the length of the whole requirement is a
+    /// different run of traffic and has to be measured as one.
+    fn tcp_quiet(&mut self) {
+        self.tcp_gap = self.tcp_gap.saturating_add(1).min(BLOCK_TCP_WINDOWS);
+        self.tcp_active = if self.tcp_gap >= BLOCK_TCP_WINDOWS {
+            0
+        } else {
+            self.tcp_active.saturating_sub(1)
+        };
+    }
 }
 
 const BROWSERS: &[&str] = &[
@@ -202,12 +225,13 @@ impl Judge {
         snap: &'s Snapshot,
         mode: Mode,
     ) -> Vec<(&'s ProcStat, Verdict)> {
-        self.hist.retain(|(pid, created), t| {
-            t.seen += 1;
-            t.ewma_up *= 0.6;
-            if t.seen > 40 {
-                return false;
-            }
+        // A process that moved nothing in this window is not in the sample at all — the collector only
+        // reports pids with traffic — so its row is dropped rather than held. That is the strictest
+        // form of the freshness bound on `BLOCK_TCP_WINDOWS`: a node that exits, sleeps, or goes quiet
+        // for a single sample starts its persistence over, and a restart starts it over through the key,
+        // which carries the creation time. Nothing has to decay here: every row that survives is scored
+        // again in this same call, which is where the ewma and the streaks are rewritten.
+        self.hist.retain(|(pid, created), _| {
             snap.procs
                 .iter()
                 .any(|p| p.pid == *pid && p.created == *created)
@@ -225,15 +249,18 @@ impl Judge {
         let rule = self.reg.match_proc(&p.name, &p.image);
         let up = p.up();
         let t = self.hist.entry((p.pid, p.created)).or_default();
-        t.seen = 0;
         t.ewma_up = t.ewma_up * 0.5 + up * 0.5;
         // The streak is what the enforcement ladder is gated on, so only a window that measured this
         // process may lengthen it. In a blind window `up` is an apportionment of one NIC counter, and
         // seven of them would otherwise carry a single measured 300 KB/s window past `Block`.
-        // Such a window breaks the streak either: an ETW hiccup lasting one sample would otherwise
-        // throw away the history the measured windows built and make the node climb from zero again,
-        // which is a punishment the reader's failure would be paying for.
-        if !snap.tcp_blind() {
+        // Such a window earns nothing, but it does not reset either: an ETW hiccup lasting one sample
+        // would otherwise throw away the history the measured windows built and make the node climb
+        // from zero again, which is a punishment the reader's failure would be paying for. The gap does
+        // the same work the row deletion at `evaluate` does for a silent process — a blind stretch as
+        // long as the persistence requirement erases the balance rather than freezing it.
+        if snap.tcp_blind() {
+            t.tcp_quiet();
+        } else {
             if up > 128.0 * KB {
                 t.active += 1;
             } else {
@@ -245,8 +272,9 @@ impl Judge {
             // nothing either. Eight of these is eight windows the kernel counted on this pid.
             if p.tcp_up > 128.0 * KB {
                 t.tcp_active += 1;
+                t.tcp_gap = 0;
             } else {
-                t.tcp_active = t.tcp_active.saturating_sub(1);
+                t.tcp_quiet();
             }
         }
 
@@ -263,6 +291,7 @@ impl Judge {
                 score: 0,
                 level: Level::Clean,
                 action: Action::None,
+                tcp_streak: t.tcp_active,
                 rule: rule.map(|r| r.id.clone()),
                 family: rule.map(|r| r.family.clone()),
                 tier: rule.map(|r| r.tier).unwrap_or(Tier::Observe),
@@ -581,6 +610,11 @@ impl Judge {
             tcp_streak,
         );
         if action == Action::Throttle
+            // Only in a hard-block run is the missing persistence what held the action back. Under
+            // `--mode soft-limit` the clamp in `decide` is what produced the throttle, whatever the
+            // streak said, and this line would have the operator waiting out a requirement that was
+            // never the reason.
+            && mode == Mode::HardBlock
             && rule.map(|r| r.tier) == Some(Tier::HardBlock)
             && level >= Level::Likely
             && measured_up
@@ -629,6 +663,7 @@ impl Judge {
             score,
             level,
             action,
+            tcp_streak,
             rule: rule.map(|r| r.id.clone()),
             family: rule.map(|r| r.family.clone()),
             tier,
@@ -669,7 +704,15 @@ impl Judge {
 /// `rules.json`, where it is visible in `rules --list` instead of arriving from a flag.
 /// How many TCP-measured windows a process has to hold before a full block is on the table — the
 /// same persistence the score ladder pays its top streak bonus for, counted on TCP.
-const BLOCK_TCP_WINDOWS: u32 = 8;
+///
+/// That count is also the freshness bound, and it cuts both ways: the same number of windows without a
+/// TCP reading erases a balance however large it was, whether the process was measured and silent or the
+/// trace was dead (`Trend::tcp_quiet`), and a process missing from a window's sample loses its history
+/// outright (`Judge::evaluate`). An interruption of eight windows — forty seconds at the default cadence
+/// — therefore costs the whole balance, so the persistence a block is authorized from can never be older
+/// than the requirement itself. `guard` reads the same figure through `Verdict::tcp_streak` before it
+/// escalates a cut, which is why that field carries the bounded balance and not the raw counter.
+pub(crate) const BLOCK_TCP_WINDOWS: u32 = 8;
 
 fn decide(
     level: Level,
@@ -855,6 +898,118 @@ mod tests {
             "resumed at {back} after an idle window, still at {loud}"
         );
         assert_eq!(idle, 0);
+    }
+
+    /// A balance earned over a long run used to sit parked through whatever the process was doing:
+    /// ninety quiet windows on a hundred measured ones left ten, and ten is over the gate, so the next
+    /// loud sample was authorized to block by history nobody had re-checked. A short gap still costs one
+    /// window each — an idle second is a node's own schedule — but a gap as long as the requirement is a
+    /// different run of traffic and has to be measured as one.
+    #[test]
+    fn an_interruption_erases_the_balance_a_block_is_authorized_from() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        for _ in 0..20 {
+            let sn = snap(4_200_000.0, uploader());
+            j.evaluate(&sn, Mode::HardBlock);
+        }
+        let sn = snap(4_200_000.0, uploader());
+        let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+        assert_eq!(v.tcp_streak, 21, "the balance stopped growing: {v:?}");
+        assert_eq!(v.action, Action::Block, "the block gate moved: {v:?}");
+        let quiet = || {
+            let mut p = uploader();
+            p.tcp_up = 1_000.0;
+            p
+        };
+        for spent in 1..=3u32 {
+            let sn = snap(4_200_000.0, quiet());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert_eq!(
+                v.tcp_streak,
+                21 - spent,
+                "a {spent}-window gap cost more than one window each"
+            );
+        }
+        for _ in 3..BLOCK_TCP_WINDOWS {
+            let sn = snap(4_200_000.0, quiet());
+            j.evaluate(&sn, Mode::HardBlock);
+        }
+        let sn = snap(4_200_000.0, uploader());
+        let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+        assert_eq!(
+            v.tcp_streak, 1,
+            "a twenty-window balance survived an eight-window interruption: {v:?}"
+        );
+        assert_ne!(v.action, Action::Block, "{v:?}");
+    }
+
+    /// A blind stretch is the reader's failure, not the process's, so it earns nothing — but it cannot
+    /// freeze the balance either, or an operator could come back after an hour of a dead trace to a run
+    /// that resumes blocking on the first sample the trace names again.
+    #[test]
+    fn a_blind_stretch_ages_the_balance_too() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        for _ in 0..12 {
+            let sn = snap(4_200_000.0, uploader());
+            j.evaluate(&sn, Mode::HardBlock);
+        }
+        for _ in 0..BLOCK_TCP_WINDOWS {
+            let sn = blind_snap(4_200_000.0, uploader());
+            j.evaluate(&sn, Mode::HardBlock);
+        }
+        let sn = snap(4_200_000.0, uploader());
+        let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+        assert_eq!(
+            v.tcp_streak, 1,
+            "the balance sat frozen through a blind stretch: {v:?}"
+        );
+    }
+
+    /// `--mode soft-limit` clamps the ladder inside `decide`; a short TCP history did not. Telling an
+    /// operator in a run that could never block that they are two windows short of one sends them waiting
+    /// on a requirement that was never the constraint.
+    #[test]
+    fn a_clamped_run_does_not_blame_the_streak() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let run = |mode: Mode| {
+            let mut j = Judge::new(reg.clone());
+            for _ in 0..7 {
+                let sn = snap(4_200_000.0, uploader());
+                let v = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                    j.evaluate(&sn, mode).pop().unwrap().1
+                });
+                if v.action == Action::Throttle
+                    && v.level >= Level::Likely
+                    && v.tcp_streak < BLOCK_TCP_WINDOWS
+                {
+                    return v;
+                }
+            }
+            panic!("no throttled Likely window below the streak gate in {mode:?}");
+        };
+        let hard = run(Mode::HardBlock);
+        let held_back = |v: &Verdict| {
+            v.evidence
+                .iter()
+                .any(|e| e.contains("TCP-measured persistence"))
+        };
+        assert!(
+            held_back(&hard),
+            "the withheld block went unexplained: {:?}",
+            hard.evidence
+        );
+        let soft = run(Mode::SoftLimit);
+        assert_eq!(
+            soft.tcp_streak, hard.tcp_streak,
+            "the two runs did not reach the same window, so the comparison means nothing"
+        );
+        assert!(
+            !held_back(&soft),
+            "a run that cannot block blamed the streak: {:?}",
+            soft.evidence
+        );
     }
 
     /// A tunnel around the sampled adapter, or a same-host pair, makes the flow out-run the
