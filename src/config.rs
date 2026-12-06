@@ -90,6 +90,30 @@ pub const MEETING_PATHS: &[&str] = &[
     "\\sunlogin\\",
 ];
 
+/// The shortest window worth measuring. A PCDN client idles in bursts, so a sub-second window reads
+/// a busy peer as an idle one — and every window costs a full MIB and ETW table walk.
+pub const INTERVAL_MIN: f64 = 1.0;
+/// The longest one. Past an hour the number is no longer a sampling window, it is a sleep, and the
+/// guard has stopped watching the link it was started for.
+pub const INTERVAL_MAX: f64 = 3_600.0;
+
+/// One window length, or the reason it cannot be used. A negative or NaN value reaches
+/// `Duration::from_secs_f64`, which panics on both, and an infinite one parks the thread forever.
+pub fn checked_interval(secs: f64) -> anyhow::Result<f64> {
+    if !secs.is_finite() {
+        anyhow::bail!("interval_secs must be a finite number of seconds, got {secs}");
+    }
+    if secs < INTERVAL_MIN {
+        anyhow::bail!(
+            "interval_secs must be >= {INTERVAL_MIN:.0}s: PCDN clients burst, short windows misread them"
+        );
+    }
+    if secs > INTERVAL_MAX {
+        anyhow::bail!("interval_secs must be <= {INTERVAL_MAX:.0}s: past that the guard sleeps instead of watching");
+    }
+    Ok(secs)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -139,11 +163,20 @@ impl Config {
     pub fn load(path: &PathBuf) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        let mut cfg: Config = serde_json::from_str(&text)
-            .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+        let mut cfg: Config =
+            serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         cfg.expand_paths(&base);
+        cfg.check()?;
         Ok(cfg)
+    }
+
+    /// Reject the numbers a run cannot be measured with, before anything starts sleeping on them.
+    /// Called on every front end's *final* config, because a file, a `--interval` and the GUI slider
+    /// are three ways to reach the same broken window.
+    pub fn check(&mut self) -> anyhow::Result<()> {
+        self.interval_secs = checked_interval(self.interval_secs)?;
+        Ok(())
     }
 
     /// Make this config the process's language and hand it back. Every front end calls it
@@ -178,7 +211,9 @@ impl Config {
         }
     }
 
-    /// Whether the guard may act on this process at all, before any scoring.
+    /// Whether the guard may act on this process at all, before any scoring. The manual
+    /// `block --image` path asks the same question: an operator typing a system path should be
+    /// stopped by the same rule that stops the automatic one.
     pub fn may_act(&self, name: &str, image: &str) -> bool {
         self.leave_alone_reason(name, image).is_none()
     }
@@ -200,11 +235,27 @@ impl Config {
         // Nothing under %WINDIR% is a node client in practice, and a mistake there is
         // unrecoverable from the machine itself. Explicit `block --image` still works.
         if let Some(w) = windows_dir() {
-            if image.starts_with(&w) {
+            if under(&image, &w) {
                 return Some("under %WINDIR%");
             }
         }
         None
+    }
+}
+
+/// Whether `image` sits inside `dir`, compared case-insensitively and by path component.
+///
+/// Both inputs are already lowercased by the caller. A plain prefix test exempts
+/// `C:\WindowsTools\pcdn.exe` along with `C:\Windows\System32\curl.exe`, which hands the
+/// unrecoverable-class protection to any directory whose name merely begins with the same
+/// letters — and a node client installed as `C:\WindowsHold\agent.exe` would be spared for free.
+/// The separator (or the end of the string) is what makes it a directory.
+fn under(image: &str, dir: &str) -> bool {
+    let img = image.replace('/', "\\");
+    let d = dir.replace('/', "\\").trim_end_matches('\\').to_string();
+    match img.strip_prefix(&d) {
+        Some(rest) => rest.is_empty() || rest.starts_with('\\'),
+        None => false,
     }
 }
 
@@ -214,6 +265,9 @@ fn windows_dir() -> Option<String> {
         .map(|w| w.to_string_lossy().to_lowercase())
 }
 
+/// What `config --init` writes. Every value here must work on a fresh install: naming a sidecar
+/// file that `init` does not create makes the first `guard` run — and the first GUI start — fail on
+/// the config the tool just generated for itself.
 pub const SAMPLE: &str = r#"{
   "mode": "observe",
   "interval_secs": 5.0,
@@ -222,7 +276,7 @@ pub const SAMPLE: &str = r#"{
   "min_up_bps": 262144.0,
   "allow": ["myapp.exe", "*steam*"],
   "sinkhole_domains": true,
-  "rules": "rules.json",
+  "rules": null,
   "log": "decisions.log",
   "language": "zh"
 }
@@ -230,7 +284,10 @@ pub const SAMPLE: &str = r#"{
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Lang, CRITICAL, MEETING, MEETING_PATHS};
+    use super::{
+        checked_interval, under, windows_dir, Config, Lang, CRITICAL, INTERVAL_MAX, INTERVAL_MIN,
+        MEETING, MEETING_PATHS,
+    };
 
     #[test]
     fn critical_never_actionable() {
@@ -256,19 +313,50 @@ mod tests {
         // Versioned helpers nobody can name in advance are covered by the install directory.
         assert!(!cfg.may_act("helper.exe", "c:\\program files\\feishu\\app\\helper.exe"));
         for video in [
-            ("QQLive.exe", "c:\\program files\\tencent\\qqlive\\qqlive.exe"),
+            (
+                "QQLive.exe",
+                "c:\\program files\\tencent\\qqlive\\qqlive.exe",
+            ),
             ("QYKernel.exe", "d:\\iqiyi\\baseclient\\qykernel.exe"),
             ("bilibili.exe", "c:\\program files\\bilibili\\bilibili.exe"),
         ] {
-            assert_eq!(cfg.leave_alone_reason(video.0, video.1), None, "{} spared", video.0);
+            assert_eq!(
+                cfg.leave_alone_reason(video.0, video.1),
+                None,
+                "{} spared",
+                video.0
+            );
         }
     }
 
     #[test]
     fn os_binaries_are_off_limits_to_auto_action() {
         let cfg = Config::default();
-        assert!(!cfg.may_act("curl.exe", "C:\\Windows\\System32\\curl.exe"));
+        // The exemption follows the configured Windows directory, so the test asks for it instead of
+        // assuming the default drive letter, and the sibling path below is what the boundary is for.
+        let win = windows_dir().expect("this crate only runs on Windows");
+        let inside = format!("{win}\\System32\\curl.exe");
+        assert!(!cfg.may_act("curl.exe", &inside));
+        assert_eq!(
+            cfg.leave_alone_reason("curl.exe", &inside),
+            Some("under %WINDIR%")
+        );
+        let sibling = format!("{win}Tools\\pcdn-agent.exe");
+        assert_eq!(
+            cfg.leave_alone_reason("pcdn-agent.exe", &sibling),
+            None,
+            "{sibling} spared by a letter-for-letter prefix that is not a directory"
+        );
         assert!(cfg.may_act("qykernel.exe", "D:\\Program Files\\app\\qykernel.exe"));
+    }
+
+    #[test]
+    fn a_directory_needs_a_component_boundary() {
+        assert!(under("c:\\windows\\system32\\curl.exe", "c:\\windows"));
+        assert!(under("c:/windows/notepad.exe", "c:\\windows"));
+        assert!(under("c:\\windows", "c:\\windows\\"));
+        assert!(!under("c:\\windowstools\\pcdn.exe", "c:\\windows"));
+        assert!(!under("d:\\windows\\a.exe", "c:\\windows"));
     }
 
     #[test]
@@ -280,6 +368,22 @@ mod tests {
             cfg.leave_alone_reason("mydownloader.exe", "D:\\x\\mydownloader.exe"),
             Some("allow list")
         );
+    }
+
+    /// A window is a sleep length and a rate denominator at once, so the values that break it are
+    /// worth refusing before a sampler starts rather than inside `Duration::from_secs_f64`.
+    #[test]
+    fn interval_bounds_are_checked() {
+        assert_eq!(checked_interval(5.0).unwrap(), 5.0);
+        assert_eq!(checked_interval(INTERVAL_MIN).unwrap(), INTERVAL_MIN);
+        assert_eq!(checked_interval(INTERVAL_MAX).unwrap(), INTERVAL_MAX);
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY, 0.5] {
+            assert!(checked_interval(bad).is_err(), "{bad} accepted as a window");
+        }
+        assert!(checked_interval(INTERVAL_MAX + 1.0).is_err());
+        // The default config is a config a run accepts.
+        let mut cfg = Config::default();
+        cfg.check().unwrap();
     }
 
     #[test]
@@ -299,6 +403,9 @@ mod tests {
         let cfg: Config = serde_json::from_str(super::SAMPLE).unwrap();
         assert_eq!(cfg.release_windows, 3);
         assert!(cfg.sinkhole_domains);
+        // `null`, not `"rules.json"`: the sample has to start a working engine on its own, and a
+        // registry path is the one key whose value is a file the operator has to create first.
+        assert_eq!(cfg.rules, None);
     }
 
     /// A config written before `language` existed still speaks Chinese — the field is defaulted,
@@ -307,9 +414,24 @@ mod tests {
     /// tests in this binary read.
     #[test]
     fn language_defaults_to_chinese_and_round_trips() {
-        assert_eq!(serde_json::from_str::<Config>(r#"{"mode":"observe"}"#).unwrap().language, Lang::Zh);
-        assert_eq!(serde_json::from_str::<Config>(r#"{"language":"en"}"#).unwrap().language, Lang::En);
-        assert_eq!(serde_json::from_str::<Config>(super::SAMPLE).unwrap().language, Lang::Zh);
+        assert_eq!(
+            serde_json::from_str::<Config>(r#"{"mode":"observe"}"#)
+                .unwrap()
+                .language,
+            Lang::Zh
+        );
+        assert_eq!(
+            serde_json::from_str::<Config>(r#"{"language":"en"}"#)
+                .unwrap()
+                .language,
+            Lang::En
+        );
+        assert_eq!(
+            serde_json::from_str::<Config>(super::SAMPLE)
+                .unwrap()
+                .language,
+            Lang::Zh
+        );
         let text = serde_json::to_string(&Config::default()).unwrap();
         assert!(text.contains(r#""language":"zh""#), "{text}");
         // A hand-typed language nobody implemented is a config error, not a silent fallback:
@@ -326,7 +448,10 @@ mod tests {
         let cfg = Config::load(&p).unwrap();
         assert_eq!(cfg.mode, crate::score::Mode::SoftLimit);
         assert_eq!(cfg.max_actions, Config::default().max_actions);
-        assert!(cfg.rules.unwrap().starts_with(&dir.to_string_lossy().to_string()));
+        assert!(cfg
+            .rules
+            .unwrap()
+            .starts_with(&dir.to_string_lossy().to_string()));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

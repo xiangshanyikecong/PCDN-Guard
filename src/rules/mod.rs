@@ -245,12 +245,12 @@ pub struct Registry {
 
 impl Registry {
     pub fn builtin() -> Self {
-        Self {
-            rules: builtin(),
-        }
+        Self { rules: builtin() }
     }
 
-    /// Merge a JSON registry (an array of rules, or `{"rules": [...]}`) over the builtins.
+    /// Merge a JSON registry (an array of rules, or `{"rules": [...]}`) over the builtins. A rule
+    /// whose `id` is already present replaces it where it stands; a new one joins at the end, so it
+    /// is reached only by processes no builtin matches.
     pub fn with_file(&self, path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)?;
         let extra: Vec<Rule> = if text.trim_start().starts_with('[') {
@@ -264,8 +264,14 @@ impl Registry {
         };
         let mut rules = self.rules.clone();
         for r in extra {
-            rules.retain(|x| x.id != r.id);
-            rules.push(r);
+            // Replaced in place, not removed and appended: `match_proc` takes the *first* rule that
+            // matches, so moving an override to the end of the list silently changes which policy
+            // wins. An operator turning `qykernel` into report-only would still get hard-blocked by
+            // `node-by-name`, which sits ahead of it in the builtins.
+            match rules.iter().position(|x| x.id == r.id) {
+                Some(at) => rules[at] = r,
+                None => rules.push(r),
+            }
         }
         Ok(Self { rules })
     }
@@ -339,23 +345,42 @@ mod tests {
             .match_proc("QYKernel.exe", "d:\\iqiyi\\baseclient\\qykernel.exe")
             .unwrap();
         assert_eq!(kernel.tier, Tier::HardBlock);
-        assert!(reg.match_proc("QyFragment.exe", "d:\\iqiyi\\qyfragment.exe").is_some());
-        let player = reg.match_proc("QQLive.exe", "c:\\program files\\tencent\\qqlive\\qqlive.exe");
+        assert!(reg
+            .match_proc("QyFragment.exe", "d:\\iqiyi\\qyfragment.exe")
+            .is_some());
+        let player = reg.match_proc(
+            "QQLive.exe",
+            "c:\\program files\\tencent\\qqlive\\qqlive.exe",
+        );
         assert_eq!(player.map(|r| r.tier), Some(Tier::Observe));
         assert_eq!(
-            reg.match_proc("bilibili.exe", "d:\\bilibili\\app\\bilibili.exe").map(|r| r.tier),
+            reg.match_proc("bilibili.exe", "d:\\bilibili\\app\\bilibili.exe")
+                .map(|r| r.tier),
             Some(Tier::Observe)
         );
         // A web player is a browser tab: no vendor rule may claim it.
-        assert!(reg.match_proc("chrome.exe", "c:\\program files\\google\\chrome\\chrome.exe").is_none());
+        assert!(reg
+            .match_proc(
+                "chrome.exe",
+                "c:\\program files\\google\\chrome\\chrome.exe"
+            )
+            .is_none());
         let domains: Vec<&str> = reg
             .rules
             .iter()
             .filter(|r| r.kind == Kind::VendorNet)
             .flat_map(|r| r.domains.iter().map(|d| d.as_str()))
             .collect();
-        for d in ["tpa-hcdn.iqiyi.com", "71edge.com", "hcdn.video.qq.com", "mcdn.bilivideo.cn"] {
-            assert!(domains.contains(&d), "{d} missing from the vendor endpoints");
+        for d in [
+            "tpa-hcdn.iqiyi.com",
+            "71edge.com",
+            "hcdn.video.qq.com",
+            "mcdn.bilivideo.cn",
+        ] {
+            assert!(
+                domains.contains(&d),
+                "{d} missing from the vendor endpoints"
+            );
         }
     }
 
@@ -377,5 +402,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A report-only override has to take effect where the rule it replaces stood, not at the end
+    /// of the list: `D:\pcdn\qykernel.exe` is matched by both `qykernel` and `node-by-name`, and the
+    /// judge uses the first match. Appending the override let the builtin hard-block rule win, so
+    /// the operator's downgrade did nothing except reorder the registry.
+    #[test]
+    fn an_override_replaces_in_place_and_keeps_precedence() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-rules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("rules.json");
+        std::fs::write(
+            &f,
+            r#"[{"id":"qykernel","family":"iQiyi kernel","kind":"node-client",
+                "exe":["qykernel.exe"],"tier":"observe","weight":0,"note":"report only"}]"#,
+        )
+        .unwrap();
+        let before = Registry::builtin();
+        let reg = before.with_file(&f).unwrap();
+        let at = |r: &Registry| r.rules.iter().position(|x| x.id == "qykernel");
+        assert_eq!(at(&before), at(&reg), "the override moved the rule");
+        assert_eq!(
+            reg.rules.len(),
+            before.rules.len(),
+            "the override duplicated a rule"
+        );
+        let m = reg
+            .match_proc("QYKernel.exe", "d:\\pcdn\\qykernel.exe")
+            .expect("qykernel still matches");
+        assert_eq!(m.id, "qykernel");
+        assert_eq!(m.tier, Tier::Observe);
+        // A rule with an id nobody shipped is still appended, and still reachable for a process the
+        // builtins leave alone.
+        std::fs::write(
+            &f,
+            r#"[{"id":"my-node","family":"lab","kind":"node-client","exe":["*myagent*"],
+                "tier":"hard-block","weight":10,"note":"mine"}]"#,
+        )
+        .unwrap();
+        let reg = before.with_file(&f).unwrap();
+        assert_eq!(reg.rules.last().map(|r| r.id.as_str()), Some("my-node"));
+        assert_eq!(
+            reg.match_proc("myagent.exe", "d:\\tools\\myagent.exe")
+                .map(|r| r.id.as_str()),
+            Some("my-node")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -11,7 +11,7 @@ mod rules;
 mod score;
 mod win;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::PathBuf;
 
@@ -28,7 +28,11 @@ use score::{Action, Judge, Mode};
 use win::{human_mbps, human_rate, pad};
 
 #[derive(Parser)]
-#[command(name = "pcdn-guard", version, about = "Detect and stop PCDN clients from eating your upload")]
+#[command(
+    name = "pcdn-guard",
+    version,
+    about = "Detect and stop PCDN clients from eating your upload"
+)]
 struct Cli {
     /// Panel and log language, overriding "language" in the config file
     #[arg(long, global = true, value_enum)]
@@ -225,12 +229,18 @@ fn main() -> anyhow::Result<()> {
             proto,
             udp,
             rules,
-        } => block_cmd(pid, name, image, ip, domain, no_hosts, port, proto, udp, rules),
+        } => block_cmd(
+            pid, name, image, ip, domain, no_hosts, port, proto, udp, rules,
+        ),
         Cmd::Throttle { pid, name, off } => throttle_cmd(pid, name, off),
         Cmd::UnblockAll => unblock_all_cmd(),
-        Cmd::Unblock { image, name, domain, ip, port } => {
-            unblock_cmd(image, name, domain, ip, port)
-        }
+        Cmd::Unblock {
+            image,
+            name,
+            domain,
+            ip,
+            port,
+        } => unblock_cmd(image, name, domain, ip, port),
         Cmd::Guard {
             config,
             mode,
@@ -238,9 +248,12 @@ fn main() -> anyhow::Result<()> {
             windows,
             dry_run,
         } => guard_cmd(config, mode, interval, windows, dry_run, lang),
-        Cmd::Gui { config, mode, interval, dry_run } => {
-            gui::run(load_config(config, mode, interval, lang)?, dry_run)
-        }
+        Cmd::Gui {
+            config,
+            mode,
+            interval,
+            dry_run,
+        } => gui::run(load_config(config, mode, interval, lang)?, dry_run),
         Cmd::Config { init, path } => config_cmd(init, path),
         Cmd::Status { rules, json } => status_cmd(rules, json),
         Cmd::Probe { seconds, dump } => probe_cmd(seconds, dump),
@@ -248,14 +261,17 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn nic_cmd(seconds: f64) -> anyhow::Result<()> {
+    // The window is both the sleep length and the rate denominator: a negative or NaN value panics
+    // in the first and turns the second into a meaningless number.
+    let seconds = config::checked_interval(seconds)?;
     let a = nic::snapshot()?;
     std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
     let b = nic::snapshot()?;
     let primary = nic::primary_uplink(&b);
 
     println!(
-        "{:<34} {:>5} {:>11} {:>11} {:>9} {}",
-        "interface", "type", "down", "up", "rate", "mark"
+        "{:<34} {:>5} {:>11} {:>11} {:>9} {:>5} mark",
+        "interface", "type", "down", "up", "rate", "flags"
     );
     for x in b.iter() {
         let prev = a.iter().find(|y| y.index == x.index);
@@ -269,17 +285,54 @@ fn nic_cmd(seconds: f64) -> anyhow::Result<()> {
         if di == 0 && doi == 0 && x.is_loopback() {
             continue;
         }
-        let mark = if primary == Some(x.index as usize) { "*UPLINK" } else { "" };
+        let mark = if primary == Some(x.index) {
+            "*UPLINK"
+        } else {
+            ""
+        };
+        // hw = a real adapter, fl = a filter driver's binding that mirrors its parent's
+        // counters, tn = tunnel, lo = loopback.
+        let flags = format!(
+            "{}{}{}{}",
+            if x.is_hardware() { "hw" } else { "--" },
+            if x.is_filter_binding() { "fl" } else { ".." },
+            if x.is_tunnel() { "tn" } else { ".." },
+            if x.is_loopback() { "lo" } else { ".." },
+        );
         println!(
-            "{:<34} {:>5} {:>11} {:>11} {:>9} {}",
+            "{:<34} {:>5} {:>11} {:>11} {:>9} {:>5} {}",
             pad(&format!("{} {}", x.index, win::trunc(&x.alias, 32)), 40),
             x.if_type,
             human_rate(di as f64 / seconds),
             human_rate(doi as f64 / seconds),
             human_mbps(doi as f64 / seconds),
+            flags,
             mark
         );
     }
+    if let Some(i) = primary {
+        if let Some(x) = b.iter().find(|x| x.index == i) {
+            println!("uplink: {} \"{}\" — {}", x.index, x.alias, x.description);
+        }
+    }
+    let routes = nic::default_route_indexes();
+    println!(
+        "default route interfaces: {}",
+        if routes.is_empty() {
+            "none".to_string()
+        } else {
+            routes
+                .iter()
+                .map(|i| {
+                    b.iter()
+                        .find(|x| x.index == *i)
+                        .map(|x| format!("{i} {}", x.alias))
+                        .unwrap_or_else(|| i.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
     Ok(())
 }
 
@@ -295,8 +348,8 @@ fn conns_cmd(only_pid: Option<u32>) -> anyhow::Result<()> {
     pids.sort_by_key(|p| std::cmp::Reverse(by_pid[p].len()));
 
     println!(
-        "{:>7}  {:<24} {:>5} {:>5} {:>6}  {}",
-        "pid", "process", "tcp", "est", "udp", "peers"
+        "{:>7}  {:<24} {:>5} {:>5} {:>6}  peers",
+        "pid", "process", "tcp", "est", "udp"
     );
     for pid in pids {
         if only_pid.is_some_and(|w| pid != w) {
@@ -366,7 +419,16 @@ fn registry(path: Option<PathBuf>) -> std::sync::Arc<Registry> {
     std::sync::Arc::new(reg)
 }
 
-fn top_cmd(interval: f64, windows: u32, min_kbps: f64, mode: Mode, rules: Option<PathBuf>) -> anyhow::Result<()> {
+fn top_cmd(
+    interval: f64,
+    windows: u32,
+    min_kbps: f64,
+    mode: Mode,
+    rules: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    // Before `Sampler::start`, which opens a kernel session: the interval goes straight to
+    // `Duration::from_secs_f64`, and a negative or NaN one panics with a live session behind it.
+    let interval = config::checked_interval(interval)?;
     let reg = registry(rules);
     let mut sampler = Sampler::start()?;
     let mut judge = Judge::new(reg.clone());
@@ -390,19 +452,18 @@ fn top_cmd(interval: f64, windows: u32, min_kbps: f64, mode: Mode, rules: Option
             human_rate(snap.unattributed_up),
         );
         println!(
-            "{} {:<22} {:>10} {:>10} {:>7} {:>6} {:>6} {:>6} {:>6} {:<8} {:<8} {}",
+            "{} {:<22} {:>10} {:>10} {:>7} {:>6} {:>6} {:>6} {:>6} {:<8} {:<8} rule",
             pad("pid", 7),
             "process",
             "up",
             "down",
             "tcp-up",
             "udp~",
-            "peers",
+            "udp-ep",
             "churn",
             "score",
             "level",
-            "action",
-            "rule"
+            "action"
         );
         let mut shown = 0usize;
         for (p, v) in &verdicts {
@@ -419,7 +480,7 @@ fn top_cmd(interval: f64, windows: u32, min_kbps: f64, mode: Mode, rules: Option
                 human_rate(p.tcp_down),
                 human_rate(p.tcp_up),
                 human_rate(p.udp_est_up),
-                p.udp_peers,
+                p.udp_fanout,
                 (p.opens + p.closes) as f64 / snap.secs.max(0.5),
                 v.score,
                 v.level.as_str(),
@@ -448,7 +509,27 @@ fn top_cmd(interval: f64, windows: u32, min_kbps: f64, mode: Mode, rules: Option
     Ok(())
 }
 
-fn explain_cmd(target: &str, interval: f64, windows: u32, rules: Option<PathBuf>) -> anyhow::Result<()> {
+/// How well a sampled process answers `explain`'s target: 3 for its pid, 2 for its exact image
+/// name, 1 for a substring, 0 for no match.
+fn rank_target(p: &collect::sampler::ProcStat, target: &str) -> u8 {
+    if p.pid.to_string() == target {
+        3
+    } else if p.name.eq_ignore_ascii_case(target) {
+        2
+    } else if p.name.to_lowercase().contains(&target.to_lowercase()) {
+        1
+    } else {
+        0
+    }
+}
+
+fn explain_cmd(
+    target: &str,
+    interval: f64,
+    windows: u32,
+    rules: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let interval = config::checked_interval(interval)?;
     let reg = registry(rules);
     let mut sampler = Sampler::start()?;
     let mut judge = Judge::new(reg.clone());
@@ -456,10 +537,12 @@ fn explain_cmd(target: &str, interval: f64, windows: u32, rules: Option<PathBuf>
     for _ in 0..windows.max(1) {
         let snap = sampler.sample(interval);
         let verdicts = judge.evaluate(&snap, Mode::Observe);
-        let hit = verdicts.into_iter().find(|(p, _)| {
-            p.pid.to_string() == target || p.name.eq_ignore_ascii_case(target)
-                || p.name.to_lowercase().contains(&target.to_lowercase())
-        });
+        // Ranked, not first-found: `find` walks the sampler's order, so `explain 3` could answer for
+        // `python3` while the process actually numbered 3 sat further down the list.
+        let hit = verdicts
+            .into_iter()
+            .filter(|(p, _)| rank_target(p, target) > 0)
+            .min_by_key(|(p, _)| std::cmp::Reverse(rank_target(p, target)));
         match hit {
             Some((p, v)) => last = Some((p.pid, snap.secs, v)),
             None => continue,
@@ -471,7 +554,12 @@ fn explain_cmd(target: &str, interval: f64, windows: u32, rules: Option<PathBuf>
     };
     let image = procs::image_path(pid).unwrap_or_default();
     println!("pid {pid}  {image}");
-    println!("assessment: {} (score {}) → {}", v.level.as_str(), v.score, v.action.as_str());
+    println!(
+        "assessment: {} (score {}) → {}",
+        v.level.as_str(),
+        v.score,
+        v.action.as_str()
+    );
     println!("recommended tier: {}", v.tier);
     println!("evidence:");
     for e in &v.evidence {
@@ -508,7 +596,12 @@ fn block_cmd(
     // exemptions that keep a blocked app from failing its own `getaddrinfo`.
     if let Some(img) = image {
         let img = img.to_string_lossy().to_string();
-        let n = if udp { guard.block_udp(&img)? } else { guard.block_app(&img)? };
+        check_blockable(&img)?;
+        let n = if udp {
+            guard.block_udp(&img)?
+        } else {
+            guard.block_app(&img)?
+        };
         println!(
             "{} {img} — {n} filter(s); undo with `pcdn-guard unblock --image \"{img}\"`",
             if udp { "cut udp for" } else { "blocked" }
@@ -540,6 +633,10 @@ fn block_cmd(
             eprintln!("[block] pid {p}: image path unavailable (run as admin)");
             continue;
         };
+        if let Err(e) = check_blockable(&image) {
+            eprintln!("[block] {e}");
+            continue;
+        }
         let cut = if udp {
             guard.block_udp(&image)
         } else {
@@ -556,11 +653,33 @@ fn block_cmd(
             }
             Err(e) => eprintln!("[block] {image}: {e}"),
         }
-    }    if total == 0 {
+    }
+    if total == 0 {
         anyhow::bail!("nothing blocked");
     }
     println!("filters are persistent: they survive reboot. Undo with `pcdn-guard unblock-all`.");
     Ok(())
+}
+
+/// `block` points a gun at one process, and the automatic path refuses some targets. The manual
+/// path asks the same policy: without it, `block --image C:\Windows\System32\csrss.exe`
+/// would take the machine down along with whatever node client the operator meant.
+fn check_blockable(image: &str) -> anyhow::Result<()> {
+    let cfg = Config::default_path()
+        .filter(|p| p.exists())
+        .and_then(|p| Config::load(&p).ok())
+        .unwrap_or_default();
+    let name = std::path::Path::new(image)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if cfg.may_act(&name, image) {
+        return Ok(());
+    }
+    let why = cfg.leave_alone_reason(&name, image).unwrap_or("protected");
+    anyhow::bail!(
+        "{image} is off limits ({why}); block is for node clients, not system or conferencing          processes — use netsh or wf.msc if you really mean it"
+    )
 }
 
 fn resolve(d: &str) -> anyhow::Result<Vec<IpAddr>> {
@@ -577,17 +696,51 @@ fn resolve(d: &str) -> anyhow::Result<Vec<IpAddr>> {
 /// in fake-IP mode answers every lookup from 198.18.0.0/15 or 100.64.0.0/10, so the answer is
 /// this hostname only until the pool recycles it — pinning it blocks the next tenant instead.
 fn pinnable(a: IpAddr) -> bool {
-    let IpAddr::V4(v) = a else { return !a.is_loopback() && !a.is_unspecified() };
+    let IpAddr::V4(v) = a else {
+        return !a.is_loopback() && !a.is_unspecified();
+    };
     let o = v.octets();
     let local = a.is_loopback() || a.is_unspecified();
-    let pool = (o[0] == 198 && o[1] == 18) || (o[0] == 198 && o[1] == 19) || (o[0] == 100 && (o[1] & 0xc0) == 64);
+    let pool = (o[0] == 198 && o[1] == 18)
+        || (o[0] == 198 && o[1] == 19)
+        || (o[0] == 100 && (o[1] & 0xc0) == 64);
     !local && !pool
+}
+
+/// Whether an endpoint filter's label names exactly this address. The current spelling brackets it
+/// (`block remote [1.2.3.4]:5678 tcp`) and the legacy one ends with it, so a bare substring test
+/// would report `1.2.3.44` under a query for `1.2.3.4` and miss every bracketed rule.
+fn names_addr(name: &str, a: IpAddr) -> bool {
+    let brack = format!("block remote [{a}]");
+    if name.contains(&brack) {
+        return true;
+    }
+    let bare = format!("block remote {a}");
+    match name.find(&bare) {
+        Some(i) => matches!(
+            name[i + bare.len()..].chars().next(),
+            None | Some(':') | Some(' ')
+        ),
+        None => false,
+    }
 }
 
 /// One endpoint: hosts gets the durable cut, WFP gets the addresses already in use. The peers
 /// of a live session hold established sockets, and ALE filters only speak at connect time, so
 /// without the sinkhole the upload continues until the client redials.
-fn block_domain(d: &str, no_hosts: bool, port: Option<u16>, proto: Option<u8>) -> anyhow::Result<()> {
+/// The hosts file a `block`/`unblock` command has to touch. The guard can skip the sinkhole when it
+/// cannot find the file; a CLI edit has nowhere else to go, and writing to an empty path would
+/// report success against a file that does not exist.
+fn hosts_path() -> anyhow::Result<PathBuf> {
+    hosts::path().ok_or_else(|| anyhow::anyhow!("cannot locate the hosts file (no SystemRoot)"))
+}
+
+fn block_domain(
+    d: &str,
+    no_hosts: bool,
+    port: Option<u16>,
+    proto: Option<u8>,
+) -> anyhow::Result<()> {
     let d = d.trim().to_lowercase();
     let mut out: Vec<String> = Vec::new();
     // A suffix cannot go in hosts; the apex can, and for these vendors the apex *is* the peer
@@ -599,19 +752,38 @@ fn block_domain(d: &str, no_hosts: bool, port: Option<u16>, proto: Option<u8>) -
     if !no_hosts && !hosts::valid(&write) {
         anyhow::bail!("{d} is not a hostname; nothing was changed");
     }
-    if no_hosts {
-        out.push("hosts: skipped (--no-hosts), so this expires with the DNS answer".into());
-    } else {
-        let file = hosts::path().unwrap_or_default();
-        let r = hosts::apply(&file, &[write.clone()])?;
+    // Resolved first, on purpose: once hosts answers this name with 127.0.0.1 the real addresses
+    // are gone from every later lookup, so the pin has to be taken from the answer that still
+    // means the CDN. A failure here is not fatal — the sinkhole is the durable half.
+    let addrs = match resolve(&write) {
+        Ok(a) => a,
+        Err(e) if no_hosts => return Err(anyhow::anyhow!("{write}: {e}")),
+        Err(e) => {
+            out.push(format!(
+                "dns: {e} — hosts carries the block, no live address pinned"
+            ));
+            Vec::new()
+        }
+    };
+    let real: Vec<IpAddr> = addrs.iter().copied().filter(|a| pinnable(*a)).collect();
+    let file = hosts_path()?;
+    if !no_hosts {
+        let r = hosts::apply(&file, std::slice::from_ref(&write))?;
         if let Some(w) = &suffix {
             out.push(format!(
                 "hosts: {w} is a suffix, which hosts cannot express — sinkholed the apex {write} instead"
             ));
         }
         match r.added.first() {
-            Some(_) => out.push(format!("hosts: {write} -> {} in {}", hosts::SINK4, file.display())),
-            None => out.push(format!("hosts: {write} already sinkholed in {}", file.display())),
+            Some(_) => out.push(format!(
+                "hosts: {write} -> {} in {}",
+                hosts::SINK4,
+                file.display()
+            )),
+            None => out.push(format!(
+                "hosts: {write} already sinkholed in {}",
+                file.display()
+            )),
         }
         if let Some(b) = &r.backup {
             out.push(format!("hosts: original kept at {}", b.display()));
@@ -619,13 +791,14 @@ fn block_domain(d: &str, no_hosts: bool, port: Option<u16>, proto: Option<u8>) -
         for x in &r.refused {
             out.push(format!("hosts: refused {x}"));
         }
+    } else {
+        out.push("hosts: skipped (--no-hosts), so this expires with the DNS answer".into());
     }
     let d = write;
+    let mut pinned: Vec<guard::Pin> = Vec::new();
     match enforce::wfp::Guard::open() {
         Err(e) => out.push(format!("wfp: no live-address pin ({e})")),
         Ok(g) => {
-            let addrs = resolve(&d).unwrap_or_default();
-            let real: Vec<IpAddr> = addrs.iter().copied().filter(|a| pinnable(*a)).collect();
             if real.is_empty() {
                 out.push(format!(
                     "wfp: nothing pinned — {}",
@@ -639,10 +812,27 @@ fn block_domain(d: &str, no_hosts: bool, port: Option<u16>, proto: Option<u8>) -
                 let mut n = 0usize;
                 for a in &real {
                     n += guard_filter(&g, *a, port, proto);
+                    pinned.push(guard::Pin {
+                        domain: d.clone(),
+                        ip: a.to_string(),
+                        port,
+                        proto,
+                    });
                 }
-                out.push(format!("wfp: pinned {} live address(es), {n} filter(s)", real.len()));
+                out.push(format!(
+                    "wfp: pinned {} live address(es), {n} filter(s)",
+                    real.len()
+                ));
             }
         }
+    }
+    if pinned.is_empty() && no_hosts {
+        // With hosts skipped, the pin *is* the block. Reporting success having installed nothing
+        // would leave the operator defending a peer that was never touched.
+        anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
+    }
+    if let Err(e) = guard::record_block(&d, &pinned) {
+        out.push(format!("state: {e}"));
     }
     println!("{}", out.join("\n"));
     println!("undo with `pcdn-guard unblock --domain {d}` or `unblock-all`");
@@ -665,7 +855,10 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
         pids.push(p);
     }
     if let Some(n) = name {
-        for info in procs::snapshot().values().filter(|i| i.name.eq_ignore_ascii_case(&n)) {
+        for info in procs::snapshot()
+            .values()
+            .filter(|i| i.name.eq_ignore_ascii_case(&n))
+        {
             pids.push(info.pid);
         }
     }
@@ -674,22 +867,35 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
     }
     pids.sort_unstable();
     pids.dedup();
-    let (recorded, _) = guard::load_state().unwrap_or_default();
-    let mut done: Vec<(u32, u32)> = Vec::new();
+    let (recorded, _) = guard::load_state();
+    let mut done: Vec<enforce::throttle::Target> = Vec::new();
+    let mut released: Vec<u32> = Vec::new();
     let mut ok = 0usize;
     for p in &pids {
-        // Releasing must know what the class was before we changed it; the record from the
-        // guard (or from this command) is the only place that says so.
-        let orig = if off {
-            recorded.iter().find(|(x, _)| x == p).map(|(_, o)| *o).unwrap_or(0)
-        } else {
-            enforce::throttle::priority(*p).unwrap_or(0)
+        // Releasing has to know both what the class was before we changed it and which process
+        // instance we changed. The record left by the guard (or by this command) is the only
+        // place that says so; without it the class stays as found rather than being guessed.
+        let t = match (off, recorded.iter().find(|x| x.pid == *p).copied()) {
+            (true, Some(r)) => r,
+            (true, None) => enforce::throttle::Target {
+                pid: *p,
+                created: enforce::throttle::target(*p).created,
+                priority: 0,
+                power: false,
+            },
+            _ => enforce::throttle::target(*p),
         };
-        match enforce::throttle::set(*p, !off, orig) {
-            Ok(()) => {
+        match enforce::throttle::set(t, !off) {
+            // The returned record is what was actually applied — it knows whether the power
+            // throttle landed, which is the second lever a release has to lift.
+            Ok(applied) => {
                 ok += 1;
-                if !off {
-                    done.push((*p, orig));
+                if off {
+                    // Only a confirmed restore leaves the ledger: a pid whose class we could not
+                    // put back has to keep its record for the next attempt.
+                    released.push(*p);
+                } else {
+                    done.push(applied);
                 }
             }
             Err(e) => eprintln!("[throttle] pid {p}: {e}"),
@@ -699,7 +905,10 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
         "{} {ok}/{} pid(s): {}",
         if off { "released" } else { "throttled" },
         pids.len(),
-        pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",")
+        pids.iter()
+            .map(|p| p.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
     );
     for p in &pids {
         match enforce::throttle::priority(*p) {
@@ -708,12 +917,14 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
         }
     }
     if !off {
-        if !done.is_empty() {
-            guard::record_throttled(&done);
+        if let Err(e) = guard::record_throttled(&done) {
+            // The processes are already at IDLE. Saying nothing here means the next
+            // `unblock-all` has no record to restore them from.
+            eprintln!("[state] {e}");
         }
         println!("priority drops to IDLE and the process stops claiming the machine; a bandwidth cap needs the tunnel shaper");
-    } else if ok > 0 {
-        guard::forget_throttled(&pids);
+    } else if let Err(e) = guard::forget_throttled(&released) {
+        eprintln!("[state] {e}");
     }
     Ok(())
 }
@@ -734,29 +945,88 @@ fn pri_name(v: u32) -> &'static str {
 
 fn unblock_all_cmd() -> anyhow::Result<()> {
     let mut out = Vec::new();
+    let mut wfp_clean = true;
     match enforce::wfp::Guard::open() {
-        Ok(g) => out.push(format!("removed {} filter(s)", g.unblock_all()?)),
-        Err(e) => out.push(format!("wfp: not touched ({e})")),
+        Ok(g) => {
+            // A filter the engine refused to delete is still dropping traffic, so it is reported
+            // here rather than counted as removed. A failed enumeration is not a reason to stop:
+            // the hosts sinkhole and the throttled pids are independent halves, and an operator
+            // running `unblock-all` because the machine is unusable needs all three attempted.
+            match g.unblock_all() {
+                Ok((n, failed)) => {
+                    out.push(format!("removed {n} filter(s)"));
+                    if !failed.is_empty() {
+                        wfp_clean = false;
+                        out.push(format!("  {} could not be deleted:", failed.len()));
+                        for f in failed.iter().take(5) {
+                            out.push(format!("  {f}"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    wfp_clean = false;
+                    out.push(format!("wfp: not touched ({e})"));
+                }
+            }
+        }
+        Err(e) => {
+            wfp_clean = false;
+            out.push(format!("wfp: not touched ({e})"));
+        }
     }
     if let Some(f) = hosts::path() {
         match hosts::clear(&f) {
-            Ok(0) if !hosts::is_ours(&f) => out.push(format!("hosts: {} is untouched", f.display())),
-            Ok(0) => out.push("hosts: our region was already empty".into()),
-            Ok(n) => out.push(format!("hosts: removed {n} sinkholed endpoint(s) from {}", f.display())),
+            Ok(0) => match hosts::is_ours(&f) {
+                Ok(true) => out.push("hosts: our region was already empty".into()),
+                Ok(false) => out.push(format!("hosts: {} is untouched", f.display())),
+                Err(e) => out.push(format!(
+                    "hosts: cannot tell whether {} was ever edited: {e}",
+                    f.display()
+                )),
+            },
+            Ok(n) => out.push(format!(
+                "hosts: removed {n} sinkholed endpoint(s) from {}",
+                f.display()
+            )),
             Err(e) => out.push(format!("hosts: {e}")),
         }
     }
-    let (pids, blocked) = guard::load_state().unwrap_or_default();
-    let (done, errs) = enforce::throttle::release_all(&pids);
-    out.push(format!("released {done} throttled process(es)"));
-    for e in errs.iter().take(3) {
-        out.push(format!("  {e}"));
+    let (pids, blocked) = guard::load_state();
+    let rel = enforce::throttle::release_all(&pids);
+    out.push(format!("released {} throttled process(es)", rel.done.len()));
+    for (pid, e) in rel.failed.iter().take(3) {
+        out.push(format!("  pid {pid}: {e}"));
     }
     if !blocked.is_empty() {
         out.push(format!("had blocked: {}", blocked.join(", ")));
     }
     if let Some(p) = Config::state_path() {
-        let _ = std::fs::remove_file(p);
+        // The file goes only when there is nothing left to undo. Deleting it after a partial
+        // release destroys the last copy of those processes' original priority class.
+        let keep = !rel.failed.is_empty() || !wfp_clean;
+        let r = if keep {
+            guard::with_state(|st| {
+                st.throttled
+                    .retain(|t| rel.failed.iter().any(|(p, _)| *p == t.pid));
+                if wfp_clean {
+                    st.blocked.clear();
+                    st.hosts.clear();
+                    st.pins.clear();
+                }
+            })
+            .map(|_| ())
+        } else {
+            std::fs::remove_file(&p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+        };
+        if let Err(e) = r {
+            out.push(format!("state: {e}"));
+        } else if keep {
+            out.push(format!(
+                "state: kept {} (still undoable work: {} throttle(s))",
+                p.display(),
+                rel.failed.len()
+            ));
+        }
     }
     println!("{}", out.join("\n"));
     Ok(())
@@ -771,29 +1041,126 @@ fn unblock_cmd(
 ) -> anyhow::Result<()> {
     if let Some(d) = domain {
         let d = d.trim().trim_start_matches("*.").to_lowercase();
-        let file = hosts::path().unwrap_or_default();
-        let n = hosts::remove(&file, &[d.clone()])?;
+        let file = hosts_path()?;
+        let n = hosts::remove(&file, std::slice::from_ref(&d))?;
         println!(
             "hosts: {} {d} from {}",
             if n == 0 { "no entry for" } else { "removed" },
             file.display()
         );
+        // The live-address half comes out of the undo record, never from a fresh lookup: hosts now
+        // answers this name with the sinkhole, so re-resolving would lift the wrong address, and a
+        // name that has left DNS could not be lifted at all.
+        let (pins, shared) = match guard::take_pins(&d) {
+            Ok(v) => v,
+            Err(e) => {
+                println!("state: {e}");
+                (Vec::new(), Vec::new())
+            }
+        };
+        let (lift, held): (Vec<guard::Pin>, Vec<guard::Pin>) = pins
+            .into_iter()
+            .partition(|p| port.is_none() || p.port == port);
+        let mut retry: Vec<guard::Pin> = held;
+        let mut removed = 0usize;
+        let mut skip = 0usize;
+        if !lift.is_empty() {
+            match enforce::wfp::Guard::open() {
+                Err(e) => {
+                    println!("wfp: {} pinned address(es) left in place ({e})", lift.len());
+                    retry.extend(lift.iter().cloned());
+                }
+                Ok(g) => {
+                    for p in &lift {
+                        let a = match p.ip.parse::<IpAddr>() {
+                            Ok(a) => a,
+                            // A record this command cannot name cannot be lifted either, so it is
+                            // kept rather than dropped on the floor.
+                            Err(e) => {
+                                println!("wfp: {} is not an address ({e}), record kept", p.ip);
+                                retry.push(p.clone());
+                                continue;
+                            }
+                        };
+                        match g.unblock_remote(a, p.port, p.proto) {
+                            Ok(x) => removed += x,
+                            Err(e) => {
+                                println!(
+                                    "wfp: {a}{}: {e}",
+                                    p.port.map(|x| format!(":{x}")).unwrap_or_default()
+                                );
+                                retry.push(p.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !shared.is_empty() {
+            skip = shared.len();
+            println!(
+                "wfp: left {} endpoint(s) alone — another blocked domain names the same address",
+                skip
+            );
+        }
+        if retry.is_empty() {
+            if let Err(e) = guard::forget_host(&d) {
+                println!("state: {e}");
+            }
+            if lift.is_empty() && skip == 0 {
+                println!(
+                    "wfp: no address record for {d} — if a port rule was installed by hand, lift it with `unblock --ip <addr>` or `unblock-all`"
+                );
+            } else {
+                println!("wfp: {removed} filter(s) removed for {d}");
+            }
+        } else {
+            let left = retry.len();
+            match guard::restore_pins(&d, &retry) {
+                Err(e) => println!("state: {e} — {left} pin(s) may not be recorded any more"),
+                Ok(()) => println!(
+                    "state: kept {left} pin(s) for {d}; re-run once the engine is reachable"
+                ),
+            }
+            if let Err(e) = guard::forget_host(&d) {
+                println!("state: {e}");
+            }
+            println!("wfp: {removed} filter(s) removed, {left} still owed");
+        }
         return Ok(());
     }
     let guard = enforce::wfp::Guard::open()?;
     if let Some(a) = ip {
-        // An endpoint rule is named by address and, when installed with `--port`, by port too. The
-        // operator lifting it rarely remembers the port, so both spellings are tried: a rule is
-        // identified by its name rather than a handle, which is what lets one process undo the work
-        // of another.
-        let mut n = guard.unblock_remote(a, None)?;
-        if let Some(p) = port {
-            n += guard.unblock_remote(a, Some(p))?;
-        }
+        // A rule is identified by its name rather than a handle, which is what lets one process undo
+        // the work of another. `--port` narrows the undo to that port: an operator who installed a
+        // whole-address cut and a single-port cut does not want the first deleted by a command that
+        // named the second, so the port-less spelling is only swept when no port was given.
+        let n = guard.unblock_remote(a, port, None)?;
         println!(
-            "{} {a} — {n} filter(s) removed",
-            if n > 0 { "unblocked" } else { "nothing installed for" }
+            "{} {a}{} — {n} filter(s) removed",
+            if n > 0 {
+                "unblocked"
+            } else {
+                "nothing installed for"
+            },
+            port.map(|p| format!(":{p}")).unwrap_or_default()
         );
+        match guard.list() {
+            Err(e) => println!("  cannot list what is left: {e}"),
+            Ok(fs) => {
+                let rest: Vec<&enforce::wfp::FilterInfo> =
+                    fs.iter().filter(|f| names_addr(&f.name, a)).collect();
+                if !rest.is_empty() {
+                    println!("  {} filter(s) still name {a}:", rest.len());
+                    for f in rest.iter().take(5) {
+                        println!("  {}", f.name);
+                    }
+                    if rest.len() > 5 {
+                        println!("  … and {}", rest.len() - 5);
+                    }
+                }
+            }
+        }
         return Ok(());
     }
     let mut images: Vec<String> = Vec::new();
@@ -801,7 +1168,10 @@ fn unblock_cmd(
         images.push(i.to_string_lossy().to_string());
     }
     if let Some(n) = name {
-        for info in procs::snapshot().values().filter(|i| i.name.eq_ignore_ascii_case(&n)) {
+        for info in procs::snapshot()
+            .values()
+            .filter(|i| i.name.eq_ignore_ascii_case(&n))
+        {
             if !info.image.is_empty() && !images.contains(&info.image) {
                 images.push(info.image.clone());
             }
@@ -842,7 +1212,6 @@ fn load_config(
         cfg.mode = m;
     }
     if let Some(i) = interval {
-        anyhow::ensure!(i >= 1.0, "window must be >= 1s: PCDN clients burst, short windows misread them");
         cfg.interval_secs = i;
     }
     // `--lang` wins over the file, and the file is what the panel writes back, so a saved
@@ -850,6 +1219,9 @@ fn load_config(
     if let Some(l) = lang {
         cfg.language = l;
     }
+    // Checked after the override: the number that runs is the merged one, and `guard` has already
+    // handed this config to a sampler by the time it is used.
+    cfg.check()?;
     cfg.apply_language();
     Ok(cfg)
 }
@@ -880,14 +1252,21 @@ fn config_cmd(init: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
         std::fs::write(&p, config::SAMPLE)?;
         println!("wrote {}", p.display());
         println!("set \"mode\": \"soft-limit\" or \"hard-block\" when you are ready; hard-block needs admin");
+        println!("\"rules\": null means the built-in registry; name a JSON file there to merge your own rules over it");
         return Ok(());
     }
     match Config::load(&p) {
         Ok(c) => println!("{}", serde_json::to_string_pretty(&c)?),
         Err(e) => {
+            // The file is there and does not parse. `guard` refuses to start on such a file instead
+            // of guessing, so announcing "running with defaults" here described a fallback no
+            // command performs, and a script that trusted the exit code saw success.
             println!("{}: {e}", p.display());
-            println!("running with defaults:");
+            println!(
+                "this is what a run with NO config file would use, not what this file resolves to:"
+            );
             println!("{}", serde_json::to_string_pretty(&Config::default())?);
+            anyhow::bail!("{} is not usable as a config file", p.display());
         }
     }
     Ok(())
@@ -897,7 +1276,10 @@ fn config_cmd(init: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
 /// report. A tray or service front end reads this instead of parsing console text.
 #[derive(serde::Serialize)]
 struct StatusReport {
-    elevated: bool,
+    /// The token answer: `true`/`false` when the OS would say, `null` when it would not. Not a
+    /// stand-in for the capability fields below — each of those was probed on its own.
+    elevated: Option<bool>,
+    iface_counters: &'static str,
     etw: &'static str,
     etw_error: Option<String>,
     procs_moving_bytes: usize,
@@ -938,7 +1320,10 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let reg = registry(rules);
     let hosts_file = hosts::path();
     let hosts_text = hosts_file.as_ref().and_then(|f| std::fs::read(f).ok());
-    let sinkholed: Vec<String> = hosts_text.as_deref().map(hosts::domains).unwrap_or_default();
+    let sinkholed: Vec<String> = hosts_text
+        .as_deref()
+        .map(hosts::domains)
+        .unwrap_or_default();
     let hosts_backup = hosts_file
         .as_ref()
         .map(|f| f.with_file_name("hosts.pcdn-guard.bak"))
@@ -950,7 +1335,15 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         .flat_map(|r| r.domains.clone())
         .collect();
 
-    let elevated = nic::snapshot().is_ok();
+    // Three privileges, three questions. Reading the interface MIB, starting the ETW kernel session
+    // and opening the filter engine each need their own right, so the counter probe is reported as
+    // what it is. Naming it `elevated` told an operator who *was* elevated on a host with blocked
+    // counters that they were not, and hid the fact behind a lever they had already tried.
+    let iface_counters = match nic::snapshot() {
+        Ok(_) => "ok",
+        Err(_) => "unavailable",
+    };
+    let elevated = win::elevated();
     let mut etw = "unavailable";
     let mut etw_error: Option<String> = None;
     let mut moving = 0usize;
@@ -985,24 +1378,41 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
             Vec::new()
         }
     };
-    let wfp = if wfp_error.is_none() { "ok" } else { "unavailable" };
-    let (pids, blocked) = guard::load_state().unwrap_or_default();
+    let wfp = if wfp_error.is_none() {
+        "ok"
+    } else {
+        "unavailable"
+    };
+    let (pids, blocked) = guard::load_state();
     let alive = procs::snapshot();
     let throttled: Vec<ThrottleReport> = pids
         .iter()
-        .map(|(p, orig)| ThrottleReport {
-            pid: *p,
-            name: win::trunc(&procs::name_of(&alive, *p), 24),
-            was: pri_name(*orig),
-            running: alive.contains_key(p),
+        .map(|t| {
+            // A name only belongs to the record while the pid still is that instance. After a
+            // recycle, printing whoever holds the number would accuse an innocent process of
+            // being one we softened, so the row says what it actually is.
+            let now = alive.get(&t.pid);
+            let same = now.is_some_and(|i| t.created == 0 || i.created == t.created);
+            let name = match (now, same) {
+                (Some(i), true) => win::trunc(&i.name, 24),
+                (_, false) => format!("<pid {} recycled>", t.pid),
+                (None, _) => format!("<pid {} gone>", t.pid),
+            };
+            ThrottleReport {
+                pid: t.pid,
+                name,
+                was: pri_name(t.priority),
+                running: same,
+            }
         })
         .collect();
 
     if json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&StatusReport{
+            serde_json::to_string_pretty(&StatusReport {
                 elevated,
+                iface_counters,
                 etw,
                 etw_error,
                 procs_moving_bytes: moving,
@@ -1010,14 +1420,20 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 attributed_mbps: tcp_up * 8.0 / 1e6,
                 unattributed_mbps: unattr * 8.0 / 1e6,
                 rules: reg.rules.len(),
-                vendor_rules: reg.rules.iter().filter(|r| r.kind == Kind::VendorNet).count(),
+                vendor_rules: reg
+                    .rules
+                    .iter()
+                    .filter(|r| r.kind == Kind::VendorNet)
+                    .count(),
                 vendor_domains: vendor_domains.len(),
                 meeting_floor: config::MEETING.len() + config::MEETING_PATHS.len(),
                 wfp,
                 wfp_error,
                 filters,
-                hosts_path: hosts_file.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                hosts_region: hosts_text.as_deref().is_some_and(|t| hosts::is_ours_bytes(t)),
+                hosts_path: hosts_file
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                hosts_region: hosts_text.as_deref().is_some_and(hosts::is_ours_bytes),
                 hosts_entries: sinkholed,
                 hosts_backup: hosts_backup.map(|b| b.to_string_lossy().into_owned()),
                 throttled,
@@ -1030,8 +1446,14 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     println!(
         "rules: {} ({} vendor-net, {} helper), {} vendor endpoint(s) known",
         reg.rules.len(),
-        reg.rules.iter().filter(|r| r.kind == Kind::VendorNet).count(),
-        reg.rules.iter().filter(|r| r.kind != Kind::VendorNet).count(),
+        reg.rules
+            .iter()
+            .filter(|r| r.kind == Kind::VendorNet)
+            .count(),
+        reg.rules
+            .iter()
+            .filter(|r| r.kind != Kind::VendorNet)
+            .count(),
         vendor_domains.len()
     );
     println!(
@@ -1040,13 +1462,33 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         config::MEETING.len(),
         config::MEETING_PATHS.len()
     );
-    println!("interface counters: {}", if elevated { "ok" } else { "unavailable (needs admin)" });
+    println!(
+        "token: {}",
+        match elevated {
+            Some(true) => "elevated",
+            Some(false) => "not elevated",
+            None => "unknown (the token could not be read)",
+        }
+    );
+    println!(
+        "interface counters: {iface_counters}{}",
+        // Elevation is the usual reason, not the only one: a filter driver bound to the adapter can
+        // hide the row itself, and `Run as administrator` will not fix that.
+        if iface_counters == "ok" {
+            ""
+        } else {
+            " — elevation is the usual cause, not the only one"
+        }
+    );
     match etw {
         "ok" => println!(
             "etw tcp attribution: ok ({moving} processes moved bytes in 2.0s, uplink {})",
             human_mbps(nic_up)
         ),
-        _ => println!("etw tcp attribution: unavailable — {}", etw_error.unwrap_or_default()),
+        _ => println!(
+            "etw tcp attribution: unavailable — {}",
+            etw_error.unwrap_or_default()
+        ),
     }
     println!(
         "  attributed {} · unattributed {} — UDP/QUIC is not covered by the TCP/IP provider",
@@ -1055,15 +1497,23 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     );
     println!(
         "wfp: {}{}",
-        if wfp == "ok" { "engine ok" } else { "unavailable" },
-        if wfp == "ok" { format!(", {} active filter(s)", filters.len()) } else { format!(" — {}", wfp_error.unwrap_or_default()) }
+        if wfp == "ok" {
+            "engine ok"
+        } else {
+            "unavailable"
+        },
+        if wfp == "ok" {
+            format!(", {} active filter(s)", filters.len())
+        } else {
+            format!(" — {}", wfp_error.unwrap_or_default())
+        }
     );
     for x in filters.iter().take(20) {
         println!("  {}  {} [{}]", x.name, x.key, x.layer);
     }
     match &hosts_file {
         Some(f) => {
-            let ours = hosts_text.as_deref().is_some_and(|t| hosts::is_ours_bytes(t));
+            let ours = hosts_text.as_deref().is_some_and(hosts::is_ours_bytes);
             println!(
                 "hosts: {} — {} endpoint(s){}",
                 f.display(),
@@ -1088,7 +1538,13 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         if live.is_empty() {
             String::new()
         } else {
-            format!(" ({})", live.iter().map(|t| format!("{}:{}(was {})", t.pid, t.name, t.was)).collect::<Vec<_>>().join(", "))
+            format!(
+                " ({})",
+                live.iter()
+                    .map(|t| format!("{}:{}(was {})", t.pid, t.name, t.was))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
         }
     );
     if !blocked.is_empty() {
@@ -1122,41 +1578,78 @@ fn hexkey(g: &windows::core::GUID) -> String {
 }
 
 fn probe_cmd(seconds: f64, dump: usize) -> anyhow::Result<()> {
+    // Before the session opens: a negative or NaN window panics inside the sleep, and starting a
+    // kernel capture and its reader thread to measure nothing is the part worth avoiding.
+    let seconds = config::checked_interval(seconds)?;
     let mut s = collect::etw::start("probe", true)?;
     s.pump();
     println!("capturing {seconds}s from the TCP/IP provider …");
     std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
     let raw = collect::etw::take_raw();
-    let mut by_op: HashMap<u8, (u64, usize)> = HashMap::new();
-    let mut byte_op: HashMap<u8, u64> = HashMap::new();
+    // One row per opcode, with every payload length seen: an unexpected length means the
+    // layout assumed in `collect::etw` does not hold on this build, and that has to be
+    // visible here rather than silently absorbed by the decoder.
+    let mut by_op: HashMap<u8, (u64, BTreeSet<usize>, u64)> = HashMap::new();
     for e in &raw {
-        let x = by_op.entry(e.opcode).or_insert((0, e.data.len()));
+        let x = by_op.entry(e.opcode).or_default();
         x.0 += 1;
+        x.1.insert(e.data.len());
         // u32 byte count at offset 4 of every data event; the only way to learn on a given
         // build which opcode is the send and which is the receive.
         if e.data.len() >= 8 {
-            *byte_op.entry(e.opcode).or_insert(0) +=
-                u32::from_le_bytes(e.data[4..8].try_into().unwrap()) as u64;
+            x.2 += u32::from_le_bytes(e.data[4..8].try_into().unwrap()) as u64;
         }
     }
     println!("{} event(s)", raw.len());
     let mut ops: Vec<u8> = by_op.keys().copied().collect();
     ops.sort();
-    println!("{:>6} {:>8} {:>6} {:>12}  {}", "op", "count", "len", "bytes", "sample");
+    println!(
+        "{:>6} {:>8} {:>6} {:>12}  what",
+        "op", "count", "lens", "bytes"
+    );
     for op in ops {
-        let (c, l) = by_op[&op];
-        let sample = raw.iter().find(|e| e.opcode == op).map(|e| hex(&e.data)).unwrap_or_default();
+        let (c, lens, bytes) = &by_op[&op];
+        let what = collect::etw::known_opcodes()
+            .iter()
+            .find(|(o, _)| *o == op)
+            .map(|(_, w)| w.to_string())
+            .unwrap_or_else(|| "UNKNOWN OPCODE — not decoded".to_string());
         println!(
             "{:>6} {:>8} {:>6} {:>12}  {}",
             op,
             c,
-            l,
-            human(*byte_op.get(&op).unwrap_or(&0)),
-            sample
+            lens.iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("/"),
+            human(*bytes),
+            what,
         );
     }
+    let skipped = collect::etw::undecoded();
+    if skipped > 0 {
+        println!("{skipped} event(s) too short to decode");
+    }
     for e in raw.iter().take(dump) {
-        println!("  op={:<3} {}", e.opcode, hex(&e.data));
+        // The decoded line is the point of the dump: it shows whether the peer really is the
+        // peer, which is the one thing a wrong field order gets silently backwards.
+        let line = match collect::etw::explain(e.opcode, &e.data) {
+            Some(f) => match (f.remote, f.local) {
+                (Some(r), Some(l)) => format!(
+                    "pid {} {:>8}  {}:{} -> {}:{}",
+                    f.pid,
+                    human(f.bytes),
+                    l,
+                    f.local_port,
+                    r,
+                    f.remote_port
+                ),
+                _ => format!("pid {} {}", f.pid, human(f.bytes)),
+            },
+            None => format!("not decoded (header pid {})", e.pid),
+        };
+        println!("  op={:<3} {}", e.opcode, line);
+        println!("           {}", hex(&e.data));
     }
     Ok(())
 }
@@ -1176,4 +1669,58 @@ fn hex(b: &[u8]) -> String {
         .map(|x| format!("{x:02x}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{names_addr, pinnable};
+    use std::net::IpAddr;
+
+    fn a(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// `unblock --ip` lists what is still installed on an address. A label test that answers for
+    /// `1.2.3.44` when asked about `1.2.3.4` reports a rule as still dropping traffic after it was
+    /// deleted, and missing the bracketed spelling would do the same in reverse.
+    #[test]
+    fn filter_labels_name_one_address() {
+        let v = a("1.2.3.4");
+        assert!(names_addr(
+            "pcdn-guard: block remote [1.2.3.4] any-proto",
+            v
+        ));
+        assert!(names_addr("pcdn-guard: block remote [1.2.3.4]:5678 tcp", v));
+        assert!(names_addr("pcdn-guard: block remote 1.2.3.4", v));
+        assert!(!names_addr(
+            "pcdn-guard: block remote [1.2.3.44] any-proto",
+            v
+        ));
+        assert!(!names_addr("pcdn-guard: block remote 1.2.3.44:5678", v));
+        assert!(!names_addr("pcdn-guard: block app node.exe", v));
+        // An IPv6 label carries colons of its own; the closing bracket is still the boundary.
+        let v6 = a("2001:db8::1");
+        assert!(names_addr(
+            "pcdn-guard: block remote [2001:db8::1] any-proto",
+            v6
+        ));
+        assert!(!names_addr(
+            "pcdn-guard: block remote [2001:db8::11] any-proto",
+            v6
+        ));
+    }
+
+    /// A TUN proxy in fake-IP mode answers every name from 198.18.0.0/15, and that address belongs
+    /// to the next hostname the pool recycles onto: pinning it blocks a tenant we never named.
+    #[test]
+    fn fake_ip_answers_are_not_pinned() {
+        assert!(!pinnable(a("198.18.0.7")));
+        assert!(!pinnable(a("198.19.255.1")));
+        assert!(!pinnable(a("100.64.0.9")));
+        assert!(!pinnable(a("127.0.0.1")));
+        assert!(pinnable(a("100.128.0.1")));
+        assert!(pinnable(a("203.0.113.7")));
+        assert!(pinnable(a("2001:db8::1")));
+        assert!(!pinnable(a("::1")));
+    }
 }

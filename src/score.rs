@@ -40,8 +40,13 @@ impl Level {
     }
 
     /// Quiet to loud, the order the panel lists them in.
-    pub const ALL: &'static [Level] =
-        &[Level::Clean, Level::Watch, Level::Suspect, Level::Likely, Level::Act];
+    pub const ALL: &'static [Level] = &[
+        Level::Clean,
+        Level::Watch,
+        Level::Suspect,
+        Level::Likely,
+        Level::Act,
+    ];
 
     /// Read a protocol token back. `Panel` and `ProcRow` carry `as_str`, not the enum, so the
     /// front ends go through here to get a label without inventing a second table.
@@ -167,13 +172,18 @@ const BROWSERS: &[&str] = &[
     "ucbrowser.exe",
 ];
 
-const PROXY_HINTS: &[&str] = &["clash", "mihomo", "sing-box", "v2ray", "xray", "surge", "trojan"];
+const PROXY_HINTS: &[&str] = &[
+    "clash", "mihomo", "sing-box", "v2ray", "xray", "surge", "trojan",
+];
 
 /// Owned rather than borrowed so an engine can keep the rule set and its per-pid streak
 /// history in the same struct.
 pub struct Judge {
     reg: std::sync::Arc<Registry>,
-    hist: HashMap<u32, Trend>,
+    /// Streaks are held per process *instance*. A bare pid survives a restart, so a fresh
+    /// copy of the same executable would inherit the punishment its predecessor earned —
+    /// and `created` is the only field that says whether this pid is still the same process.
+    hist: HashMap<(u32, u64), Trend>,
 }
 
 impl Judge {
@@ -183,14 +193,20 @@ impl Judge {
             hist: HashMap::new(),
         }
     }
-    pub fn evaluate<'s>(&'s mut self, snap: &'s Snapshot, mode: Mode) -> Vec<(&'s ProcStat, Verdict)> {
-        self.hist.retain(|pid, t| {
+    pub fn evaluate<'s>(
+        &'s mut self,
+        snap: &'s Snapshot,
+        mode: Mode,
+    ) -> Vec<(&'s ProcStat, Verdict)> {
+        self.hist.retain(|(pid, created), t| {
             t.seen += 1;
             t.ewma_up *= 0.6;
             if t.seen > 40 {
                 return false;
             }
-            snap.procs.iter().any(|p| p.pid == *pid)
+            snap.procs
+                .iter()
+                .any(|p| p.pid == *pid && p.created == *created)
         });
         snap.procs
             .iter()
@@ -204,7 +220,7 @@ impl Judge {
     fn one(&mut self, p: &ProcStat, snap: &Snapshot, mode: Mode) -> Verdict {
         let rule = self.reg.match_proc(&p.name, &p.image);
         let up = p.up();
-        let t = self.hist.entry(p.pid).or_default();
+        let t = self.hist.entry((p.pid, p.created)).or_default();
         t.seen = 0;
         t.ewma_up = t.ewma_up * 0.5 + up * 0.5;
         if up > 128.0 * KB {
@@ -229,7 +245,10 @@ impl Judge {
                 rule: rule.map(|r| r.id.clone()),
                 family: rule.map(|r| r.family.clone()),
                 tier: rule.map(|r| r.tier).unwrap_or(Tier::Observe),
-                evidence: vec![t!("上行 {kbps:.0} KB/s — 低于阈值", "up {kbps:.0} KB/s — below the floor")],
+                evidence: vec![t!(
+                    "上行 {kbps:.0} KB/s — 低于阈值",
+                    "up {kbps:.0} KB/s — below the floor"
+                )],
             };
         }
 
@@ -280,7 +299,10 @@ impl Judge {
                 pts,
                 // "%" in both arms: the tests look for this line by that token, so they keep
                 // passing whichever language the process happens to speak.
-                t!("占实测上行带宽的 {pct:.0}%", "{pct:.0}% of the measured uplink"),
+                t!(
+                    "占实测上行带宽的 {pct:.0}%",
+                    "{pct:.0}% of the measured uplink"
+                ),
                 &mut score,
                 &mut evidence,
             );
@@ -298,28 +320,34 @@ impl Judge {
             let streak = t.active;
             push(
                 pts,
-                t!("连续 {streak} 个窗口保持", "held for {streak} consecutive windows"),
+                t!(
+                    "连续 {streak} 个窗口保持",
+                    "held for {streak} consecutive windows"
+                ),
                 &mut score,
                 &mut evidence,
             );
         }
-        let pts = if p.udp_peers >= 64 {
+        let pts = if p.udp_fanout >= 64 {
             22
-        } else if p.udp_peers >= 24 {
+        } else if p.udp_fanout >= 24 {
             16
-        } else if p.udp_peers >= 8 {
+        } else if p.udp_fanout >= 8 {
             10
-        } else if p.udp_peers >= 3 {
+        } else if p.udp_fanout >= 3 {
             4
         } else {
             0
         };
         if pts > 0 {
-            let peers = p.udp_peers;
+            let peers = p.udp_fanout;
             push(
                 pts,
                 // "P2P" stays in both arms, for the same reason as "%" above.
-                t!("{peers} 个不同 UDP 对端（P2P 发散）", "{peers} distinct UDP peers (P2P fan-out)"),
+                t!(
+                    "{peers} 个对外 UDP 端点（P2P 发散）",
+                    "{peers} outward UDP endpoints (P2P fan-out)"
+                ),
                 &mut score,
                 &mut evidence,
             );
@@ -335,7 +363,10 @@ impl Judge {
         if pts > 0 {
             push(
                 pts,
-                t!("每秒 {churn:.0} 次 TCP 连接与关闭（对端抖动）", "{churn:.0} TCP opens+closes/s (peer churn)"),
+                t!(
+                    "每秒 {churn:.0} 次 TCP 连接与关闭（对端抖动）",
+                    "{churn:.0} TCP opens+closes/s (peer churn)"
+                ),
                 &mut score,
                 &mut evidence,
             );
@@ -344,7 +375,10 @@ impl Judge {
             let listen = p.tcp_listen;
             push(
                 6,
-                t!("监听 {listen} 个公网 socket", "listens on {listen} public socket(s)"),
+                t!(
+                    "监听 {listen} 个公网 socket",
+                    "listens on {listen} public socket(s)"
+                ),
                 &mut score,
                 &mut evidence,
             );
@@ -354,7 +388,10 @@ impl Judge {
             if (0.2..5.0).contains(&r) {
                 push(
                     8,
-                    t!("上行为下行的 {r:.1} 倍 — 在中转，不是在消费", "symmetric {r:.1}:1 down/up — relaying, not consuming"),
+                    t!(
+                        "上行为下行的 {r:.1} 倍 — 在中转，不是在消费",
+                        "symmetric {r:.1}:1 down/up — relaying, not consuming"
+                    ),
                     &mut score,
                     &mut evidence,
                 );
@@ -373,17 +410,20 @@ impl Judge {
         }
 
         // Where the upload actually lives. A node client pushes datagrams, and the TCP provider
-        // never reports those, so fan-out and the apportioned residual have to be read together:
-        // dozens of distinct public peers, or a handful carrying megabytes, is what makes the
-        // datagram path the thing worth cutting. A game holding three sockets is not.
-        let udp_heavy = p.udp_peers >= 24 || (p.udp_peers >= 8 && p.udp_est_up >= 1_000_000.0);
+        // never reports those, so the endpoint count and the apportioned residual have to be
+        // read together. Two shapes earn the flag: many outward endpoints (a node talking to
+        // dozens of peers, one socket each) or few endpoints moving megabytes (a node that
+        // multiplexes peers over one bound port). A game holding two quiet sockets is neither.
+        let udp_heavy = p.udp_fanout >= 24
+            || (p.udp_fanout >= 8 && p.udp_est_up >= 1_000_000.0)
+            || (p.udp_fanout >= 1 && p.udp_est_up >= 6_000_000.0);
         if udp_heavy && p.udp_est_up >= 2_000_000.0 {
-            let (est, peers) = (p.udp_est_up * 8.0 / 1e6, p.udp_peers);
+            let (est, peers) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
             push(
                 12,
                 t!(
-                    "约 {est:.1} Mbps 落在 TCP 之外，分摊到它的 {peers} 个 UDP 对端上 — 这正是限速碰不到的部分",
-                    "{est:.1} Mbps sits outside TCP, apportioned over its {peers} UDP peers — the part a priority cap cannot touch"
+                    "约 {est:.1} Mbps 落在 TCP 之外，分摊到它的 {peers} 个 UDP 端点上 — 这正是限速碰不到的部分",
+                    "{est:.1} Mbps sits outside TCP, apportioned over its {peers} UDP endpoints — the part a priority cap cannot touch"
                 ),
                 &mut score,
                 &mut evidence,
@@ -422,7 +462,7 @@ impl Judge {
         let measured = p.tcp_up >= 64.0 * KB;
         let named = rule.map(|r| r.weight > 0).unwrap_or(false);
         if !measured && !named && p.udp_est_up >= 128.0 * KB {
-            let (est, peers) = (p.udp_est_up * 8.0 / 1e6, p.udp_peers);
+            let (est, peers) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
             if udp_heavy && p.udp_est_up >= 2_000_000.0 {
                 evidence.push(t!(
                     "?   TCP 侧几乎看不到它（约 {est:.1} Mbps 在未归因里），但 {peers} 个 UDP 对端的发散本身就成立",
@@ -464,7 +504,10 @@ impl Judge {
         };
         let tier = rule.map(|r| r.tier).unwrap_or(Tier::Observe);
         let action = decide(level, rule.map(|r| r.tier), mode, is_proxy, udp_heavy);
-        if action == Action::None && rule.map(|r| r.tier) == Some(Tier::Observe) && level >= Level::Suspect {
+        if action == Action::None
+            && rule.map(|r| r.tier) == Some(Tier::Observe)
+            && level >= Level::Suspect
+        {
             let fam = rule.map(|r| r.family.clone()).unwrap_or_default();
             evidence.push(t!(
                 "-  {fam} 是仅报告家族：P2P 跑在播放器进程内，改为切断它的节点域名",
@@ -473,7 +516,7 @@ impl Judge {
         }
         if evidence.is_empty() {
             let kbps = up / KB;
-            let (udp, est) = (p.udp_peers, p.tcp_est);
+            let (udp, est) = (p.udp_fanout, p.tcp_est);
             evidence.push(t!(
                 "上行 {kbps:.0} KB/s · UDP 对端 {udp} · 已建立 TCP {est}",
                 "up {kbps:.0} KB/s, {udp} UDP peers, {est} TCP est"
@@ -500,7 +543,19 @@ impl Judge {
 /// traffic: a throttle only moves scheduling, so on a datagram upload it changes nothing the
 /// operator can see. Once the fan-out says the bytes are off TCP, the ladder jumps to the cut
 /// and leaves TCP — and therefore DNS, the control plane and any CDN fallback — intact.
-fn decide(level: Level, rule_tier: Option<Tier>, mode: Mode, is_proxy: bool, udp_heavy: bool) -> Action {
+///
+/// The tier is what decides whether a cut is available at all. `Tier::SoftLimit` means "cap this
+/// app, do not cut it", and `--mode hard-block` is a ceiling on the *run*, not a licence to rewrite
+/// what the rule said about the app: a mode change must not silently escalate Xunlei's components
+/// from a throttle to a broken peer path. An operator who wants that cut raises the tier in
+/// `rules.json`, where it is visible in `rules --list` instead of arriving from a flag.
+fn decide(
+    level: Level,
+    rule_tier: Option<Tier>,
+    mode: Mode,
+    is_proxy: bool,
+    udp_heavy: bool,
+) -> Action {
     if is_proxy || level < Level::Suspect {
         return Action::None;
     }
@@ -512,7 +567,6 @@ fn decide(level: Level, rule_tier: Option<Tier>, mode: Mode, is_proxy: bool, udp
         None if level >= Level::Likely && udp_heavy => Action::CutUdp,
         None if level == Level::Act => Action::Throttle,
         None => Action::None,
-        Some(Tier::SoftLimit) if level >= Level::Likely && udp_heavy => Action::CutUdp,
         Some(Tier::SoftLimit) => Action::Throttle,
         // The datagram case comes first. For a node client whose upload runs on UDP/QUIC, cutting
         // datagrams *is* the strong limit: it takes the payload and leaves name resolution, the
@@ -546,7 +600,6 @@ mod tests {
             tcp_up_total: nic_up,
             unattributed_up: 0.0,
             procs: vec![p],
-            flows: Vec::new(),
             etw_ok: true,
         }
     }
@@ -568,14 +621,25 @@ mod tests {
     /// `decisions.log`, `state.json` and `theme::level_color` all read it.
     #[test]
     fn labels_switch_but_protocol_values_do_not() {
-        for level in [Level::Clean, Level::Watch, Level::Suspect, Level::Likely, Level::Act] {
+        for level in [
+            Level::Clean,
+            Level::Watch,
+            Level::Suspect,
+            Level::Likely,
+            Level::Act,
+        ] {
             let key = level.as_str();
             let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || level.as_label());
             let en = crate::i18n::with_lang(crate::i18n::Lang::En, || level.as_label());
             assert_ne!(zh, en, "{key} has the same label in both languages");
             assert_eq!(level.as_str(), key, "{key} is not a stable protocol value");
         }
-        for action in [Action::None, Action::Throttle, Action::CutUdp, Action::Block] {
+        for action in [
+            Action::None,
+            Action::Throttle,
+            Action::CutUdp,
+            Action::Block,
+        ] {
             assert_eq!(
                 crate::i18n::with_lang(crate::i18n::Lang::En, || action.as_str()),
                 action.as_str()
@@ -610,7 +674,10 @@ mod tests {
             last > first,
             "score stayed at {last} over 8 windows: the streak is not accumulating"
         );
-        assert!(last >= 70, "sustained 32 Mbps node client scored {last}, below Likely");
+        assert!(
+            last >= 70,
+            "sustained 32 Mbps node client scored {last}, below Likely"
+        );
         assert_eq!(action, Action::Block);
     }
 
@@ -631,7 +698,10 @@ mod tests {
         };
         let sn = snap(4_200_000.0, uploader());
         let back = j.evaluate(&sn, Mode::HardBlock)[0].1.score;
-        assert!(back < loud, "resumed at {back} after an idle window, still at {loud}");
+        assert!(
+            back < loud,
+            "resumed at {back} after an idle window, still at {loud}"
+        );
         assert_eq!(idle, 0);
     }
 
@@ -651,7 +721,6 @@ mod tests {
             tcp_up_total: 42_000_000.0,
             unattributed_up: 0.0,
             procs: vec![p],
-            flows: Vec::new(),
             etw_ok: true,
         };
         let v = j.evaluate(&sn, Mode::Observe).pop().unwrap();
@@ -697,7 +766,7 @@ mod tests {
             name: "QQLive.exe".into(),
             image: "c:\\program files\\tencent\\qqlive\\qqlive.exe".into(),
             tcp_up: 4_000_000.0,
-            udp_peers: 40,
+            udp_fanout: 40,
             tcp_listen: 1,
             ..Default::default()
         };
@@ -709,8 +778,15 @@ mod tests {
         }
         let (up, score, action, evidence) = last;
         assert!(up > 1_000_000.0, "fixture stopped uploading");
-        assert!(score >= 70, "player scored {score}/expected Likely: {evidence:?}");
-        assert_eq!(action, Action::None, "a report-only player was actioned: {evidence:?}");
+        assert!(
+            score >= 70,
+            "player scored {score}/expected Likely: {evidence:?}"
+        );
+        assert_eq!(
+            action,
+            Action::None,
+            "a report-only player was actioned: {evidence:?}"
+        );
         assert!(
             // "P2P" is the one token both language arms keep, so this checks the line without
             // pinning the run to English.
@@ -760,7 +836,7 @@ mod tests {
             image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
             tcp_up: 40_000.0,
             udp_est_up: 3_000_000.0,
-            udp_peers: 40,
+            udp_fanout: 40,
             ..Default::default()
         };
         let mut last = (0u16, Action::None, Vec::new());
@@ -770,8 +846,15 @@ mod tests {
             last = (v.1.score, v.1.action, v.1.evidence.clone());
         }
         let (score, action, evidence) = last;
-        assert!(score >= 70, "a datagram node client scored {score}: {evidence:?}");
-        assert_eq!(action, Action::CutUdp, "datagram upload was not cut: {evidence:?}");
+        assert!(
+            score >= 70,
+            "a datagram node client scored {score}: {evidence:?}"
+        );
+        assert_eq!(
+            action,
+            Action::CutUdp,
+            "datagram upload was not cut: {evidence:?}"
+        );
     }
 
     /// The mode ceiling is what keeps soft-limit non-destructive: the same fan-out that earns a
@@ -786,7 +869,7 @@ mod tests {
             image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
             tcp_up: 40_000.0,
             udp_est_up: 3_000_000.0,
-            udp_peers: 40,
+            udp_fanout: 40,
             ..Default::default()
         };
         for m in [Mode::Observe, Mode::SoftLimit] {
@@ -806,6 +889,40 @@ mod tests {
         }
     }
 
+    /// The tier, not the mode, is what an app-specific ceiling means. `thunder-family` ships as
+    /// `soft-limit`, so even in hard-block mode its components get a throttle: switching the run to
+    /// the strongest mode must not rewrite a rule's judgement about that particular program. The
+    /// operator who wants the datagram path closed raises the tier in the registry.
+    #[test]
+    fn a_soft_limit_tier_stays_a_ceiling_in_hard_block_mode() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        assert_eq!(
+            reg.match_proc("xs_agent.exe", "d:\\thunder network\\xs_agent.exe")
+                .map(|r| r.tier),
+            Some(Tier::SoftLimit),
+            "the test rule is no longer the shipped tier"
+        );
+        let xs = || ProcStat {
+            pid: 6161,
+            name: "xs_agent.exe".into(),
+            image: "d:\\thunder network\\xs_agent.exe".into(),
+            tcp_up: 40_000.0,
+            udp_est_up: 3_400_000.0,
+            udp_fanout: 44,
+            ..Default::default()
+        };
+        for _ in 0..8 {
+            let sn = snap(3_600_000.0, xs());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert!(
+                v.action <= Action::Throttle,
+                "a soft-limit rule escalated past a throttle: {:?}",
+                v.action
+            );
+        }
+    }
+
     /// An unnamed process gets no more than a datagram cut, however loud it is: with no rule
     /// behind the name, the full block is the operator's call, not the judge's.
     #[test]
@@ -817,7 +934,7 @@ mod tests {
             name: "helper77.exe".into(),
             image: "d:\\weird\\helper77.exe".into(),
             tcp_up: 4_000_000.0,
-            udp_peers: 70,
+            udp_fanout: 70,
             tcp_listen: 1,
             opens: 90,
             closes: 90,
@@ -826,7 +943,11 @@ mod tests {
         for _ in 0..8 {
             let sn = snap(4_200_000.0, odd());
             let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
-            assert_ne!(v.action, Action::Block, "an unmatched process was blocked: {v:?}");
+            assert_ne!(
+                v.action,
+                Action::Block,
+                "an unmatched process was blocked: {v:?}"
+            );
             if v.level == Level::Act {
                 assert_eq!(v.action, Action::CutUdp, "act level did nothing: {v:?}");
                 return;
@@ -845,24 +966,37 @@ mod tests {
         for peers in [4usize, 40usize] {
             let mut last = (0u16, Action::None, Vec::new());
             for _ in 0..10 {
-                let sn = snap(4_200_000.0, ProcStat {
-                    pid: 9000 + peers as u32,
-                    name: "unnamed-thing.exe".into(),
-                    image: "d:\\games\\unnamed-thing.exe".into(),
-                    tcp_up: 2_000.0,
-                    udp_est_up: 3_000_000.0,
-                    udp_peers: peers,
-                    ..Default::default()
-                });
+                let sn = snap(
+                    4_200_000.0,
+                    ProcStat {
+                        pid: 9000 + peers as u32,
+                        name: "unnamed-thing.exe".into(),
+                        image: "d:\\games\\unnamed-thing.exe".into(),
+                        tcp_up: 2_000.0,
+                        udp_est_up: 3_000_000.0,
+                        udp_fanout: peers,
+                        ..Default::default()
+                    },
+                );
                 let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap();
                 last = (v.1.score, v.1.action, v.1.evidence.clone());
             }
             let (score, action, evidence) = last;
             if peers < 24 {
-                assert!(score <= 45, "{peers} peers on an estimate alone scored {score}: {evidence:?}");
-                assert_eq!(action, Action::None, "an estimate carried an action: {evidence:?}");
+                assert!(
+                    score <= 45,
+                    "{peers} peers on an estimate alone scored {score}: {evidence:?}"
+                );
+                assert_eq!(
+                    action,
+                    Action::None,
+                    "an estimate carried an action: {evidence:?}"
+                );
             } else {
-                assert!(action != Action::None, "{peers} peers went ignored: {evidence:?}");
+                assert!(
+                    action != Action::None,
+                    "{peers} peers went ignored: {evidence:?}"
+                );
             }
         }
     }
@@ -880,10 +1014,21 @@ mod tests {
             let mut p = uploader();
             p.name = "helper78.exe".into();
             p.image = "d:\\weird\\helper78.exe".into();
-            let v = j.evaluate(&snap(4_200_000.0, p), Mode::HardBlock).pop().unwrap().1;
-            best = (v.score.max(best.0), if v.action > best.1 { v.action } else { best.1 });
+            let v = j
+                .evaluate(&snap(4_200_000.0, p), Mode::HardBlock)
+                .pop()
+                .unwrap()
+                .1;
+            best = (
+                v.score.max(best.0),
+                if v.action > best.1 { v.action } else { best.1 },
+            );
         }
-        assert_eq!(best.1, Action::None, "an unmatched TCP case actioned: {best:?}");
+        assert_eq!(
+            best.1,
+            Action::None,
+            "an unmatched TCP case actioned: {best:?}"
+        );
         assert!(decide(Level::Act, None, Mode::HardBlock, false, false) == Action::Throttle);
         assert!(decide(Level::Act, None, Mode::HardBlock, false, true) == Action::CutUdp);
     }

@@ -183,10 +183,16 @@ mod tests {
     fn switch_moves_both_macros() {
         let n = 7;
         let zh = with_lang(Lang::Zh, || {
-            (crate::t!("已切断 {n} 个域名", "cut {n} endpoint(s)"), crate::ts!("可疑", "suspect"))
+            (
+                crate::t!("已切断 {n} 个域名", "cut {n} endpoint(s)"),
+                crate::ts!("可疑", "suspect"),
+            )
         });
         let en = with_lang(Lang::En, || {
-            (crate::t!("已切断 {n} 个域名", "cut {n} endpoint(s)"), crate::ts!("可疑", "suspect"))
+            (
+                crate::t!("已切断 {n} 个域名", "cut {n} endpoint(s)"),
+                crate::ts!("可疑", "suspect"),
+            )
         });
         assert_eq!(zh, ("已切断 7 个域名".to_owned(), "可疑"));
         assert_eq!(en, ("cut 7 endpoint(s)".to_owned(), "suspect"));
@@ -194,7 +200,12 @@ mod tests {
 
     #[test]
     fn every_policy_key_has_a_label() {
-        for key in ["system process", "conferencing", "allow list", "under %WINDIR%"] {
+        for key in [
+            "system process",
+            "conferencing",
+            "allow list",
+            "under %WINDIR%",
+        ] {
             let zh = with_lang(Lang::Zh, || super::spared(key));
             let en = with_lang(Lang::En, || super::spared(key));
             assert!(!zh.is_empty() && !en.is_empty(), "{key} has no label");
@@ -208,7 +219,13 @@ mod tests {
     /// does not exist and `to_uppercase()` would only cost an allocation.
     #[test]
     fn captions_only_shout_in_english() {
-        assert_eq!(with_lang(Lang::En, || super::caption("上行带宽")), "上行带宽");
-        assert_eq!(with_lang(Lang::En, || super::caption("uplink now")), "UPLINK NOW");
+        assert_eq!(
+            with_lang(Lang::En, || super::caption("上行带宽")),
+            "上行带宽"
+        );
+        assert_eq!(
+            with_lang(Lang::En, || super::caption("uplink now")),
+            "UPLINK NOW"
+        );
     }
 }

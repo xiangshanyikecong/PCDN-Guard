@@ -34,21 +34,43 @@ fn main() {
             num(4, 4) as usize,
             num(5, 0) as usize,
         ),
-        "flood" => flood(
-            &at(2, &gateway()),
-            num(3, 60),
-            num(4, 40) as usize,
-            num(5, 0) as usize,
-            num(6, 21000) as u16,
-        ),
+        "flood" => {
+            let peers = num(4, 40) as usize;
+            let base = num(6, 21_000);
+            // `flood` sends to base + pid jitter (mod 60) + peer index, all inside a u16. Checked
+            // here rather than at the socket, where an oversized base would wrap to some other
+            // port and the run would measure a path nobody asked about.
+            if base + 60 + peers as u64 > u16::MAX as u64 {
+                eprintln!("flood: base {base} + 60 + {peers} peers is past port 65535");
+                return;
+            }
+            flood(
+                &at(2, &gateway()),
+                num(3, 60),
+                peers,
+                num(5, 0) as usize,
+                base as u16,
+            )
+        }
         "probe" => probe(&at(2, &gateway())),
-        "usink" => usink(&at(2, "0.0.0.0:23456"), num(3, 30), num(4, 128) as u16),
+        // The default span is `flood`'s own: base 21000, plus the 0–59 pid jitter, plus 40 peers,
+        // ends at 21098. A sink on any other range counts silence and reports it as a cut.
+        "usink" => {
+            let span = num(4, 100);
+            let port = bind_port(&at(2, "0.0.0.0:21000"));
+            if port + span > u16::MAX as u64 {
+                eprintln!("usink: port {port} + {span} sockets is past port 65535");
+                return;
+            }
+            usink(&at(2, "0.0.0.0:21000"), num(3, 30), span as u16)
+        }
         "lan" => println!("{}", gateway()),
         other => {
             eprintln!(
                 "unknown role {other}\n  sink  <bind>\n  push  <dst> [secs] [conns] [kbps]\n  \
-                 flood <dst-ip> [secs] [peers] [kbps] [base-port]\n  probe <dst-ip>\n  \
-                 usink <bind> [secs] [ports]\n  lan"
+                 flood <dst-ip> [secs] [peers] [kbps] [base-port = 21000]\n  probe <dst-ip>\n  \
+                 usink <bind = 0.0.0.0:21000> [secs] [ports = 100]\n  lan\n  \
+                 (flood's peers land on base..base+60+peers, so usink's defaults cover them)"
             );
         }
     }
@@ -68,6 +90,17 @@ fn gateway() -> String {
     match s.local_addr() {
         Ok(x) if !x.ip().is_loopback() => x.ip().to_string(),
         _ => "127.0.0.1".into(),
+    }
+}
+
+/// The port half of a `host:port` bind string, kept wide enough to notice an oversized one.
+/// `usink` opens `span` consecutive ports starting here, so it is the *sum* that has to fit a u16;
+/// a parse that quietly fell back to the default would move the whole receiver range instead of
+/// failing.
+fn bind_port(bind: &str) -> u64 {
+    match bind.rsplit_once(':') {
+        Some((_, p)) => p.parse().unwrap_or(21_000),
+        None => 21_000,
     }
 }
 
@@ -136,8 +169,13 @@ fn push(dst: &str, secs: u64, conns: usize, kbps: usize) {
     eprintln!("pushing to {dst} on {conns} connection(s) for {secs}s");
 
     for _ in 0..conns {
-        let (dst, body, sent, done, fails) =
-            (dst.clone(), body.clone(), sent.clone(), done.clone(), fails.clone());
+        let (dst, body, sent, done, fails) = (
+            dst.clone(),
+            body.clone(),
+            sent.clone(),
+            done.clone(),
+            fails.clone(),
+        );
         thread::spawn(move || {
             while !done.load(Ordering::Relaxed) {
                 let mut s = match TcpStream::connect(&dst) {
@@ -163,9 +201,16 @@ fn push(dst: &str, secs: u64, conns: usize, kbps: usize) {
                         break;
                     }
                     if kbps > 0 {
-                        let want = Duration::from_micros(n as u64 * 1000 / kbps as u64);
-                        if want > at.elapsed() {
-                            thread::sleep(want - at.elapsed());
+                        // Kilobits, so the byte count is scaled by 8 before the microseconds — the
+                        // same conversion `flood` uses. At `n * 1000 / kbps` this half paced eight
+                        // times faster than the rate the operator asked for.
+                        let want = Duration::from_micros(n * 8_000 / kbps as u64);
+                        // One reading of the clock: `elapsed()` grows between the test and the
+                        // subtraction, and a window that closes in that gap makes `want - spent`
+                        // underflow, which panics a debug build over a 40-byte sleep.
+                        let spent = at.elapsed();
+                        if want > spent {
+                            thread::sleep(want - spent);
                         }
                     }
                 }
@@ -199,12 +244,23 @@ fn flood(dst: &str, secs: u64, peers: usize, kbps: usize, base: u16) {
     eprintln!("flooding {dst} on {peers} udp peer(s) for {secs}s");
 
     for i in 0..peers {
-        let (dst, sent, done, fails, errs) = (dst.clone(), sent.clone(), done.clone(), fails.clone(), errs.clone());
+        let (dst, sent, done, fails, errs) = (
+            dst.clone(),
+            sent.clone(),
+            done.clone(),
+            fails.clone(),
+            errs.clone(),
+        );
         thread::spawn(move || {
             let body = vec![0x5Au8; 1200];
             // Fresh ports per run: an already-authorized datagram path is not re-classified, so a
             // recycled port would show traffic flowing through a filter that is really blocking.
-            let port = base + (std::process::id() as u16 % 60) + i as u16;
+            // Summed in u32 for the same reason `usink` does it: three u16s added together wrap.
+            let wide = base as u32 + (std::process::id() % 60) + i as u32;
+            let Ok(port) = u16::try_from(wide) else {
+                eprintln!("  peer {i}: port {wide} is past 65535, this worker sends nothing");
+                return;
+            };
             while !done.load(Ordering::Relaxed) {
                 let at = Instant::now();
                 let s = match UdpSocket::bind("0.0.0.0:0").and_then(|s| {
@@ -239,9 +295,10 @@ fn flood(dst: &str, secs: u64, peers: usize, kbps: usize, base: u16) {
                         }
                     }
                     if kbps > 0 {
-                        let want = Duration::from_micros(n as u64 * 8_000 / kbps as u64);
-                        if want > at.elapsed() {
-                            thread::sleep(want - at.elapsed());
+                        let want = Duration::from_micros(n * 8_000 / kbps as u64);
+                        let spent = at.elapsed();
+                        if want > spent {
+                            thread::sleep(want - spent);
                         }
                     }
                     if n >= 4 << 20 {
@@ -298,8 +355,8 @@ fn is_blocked(e: &std::io::Error) -> bool {
 /// inbound accept path, so the sink must not be the blocked process or it measures its own block.
 fn usink(bind: &str, secs: u64, span: u16) {
     let (addr, port) = match bind.rsplit_once(':') {
-        Some((a, p)) => (a.to_string(), p.parse::<u16>().unwrap_or(23456)),
-        None => (bind.to_string(), 23456),
+        Some((a, p)) => (a.to_string(), p.parse::<u16>().unwrap_or(21_000)),
+        None => (bind.to_string(), 21_000),
     };
     let bytes = Arc::new(AtomicU64::new(0));
     let pkts = Arc::new(AtomicU64::new(0));
@@ -307,22 +364,24 @@ fn usink(bind: &str, secs: u64, span: u16) {
     let mut open = 0usize;
     for i in 0..span {
         let (bytes, pkts, live) = (bytes.clone(), pkts.clone(), live.clone());
-        let p = port + i;
-        match UdpSocket::bind((addr.as_str(), p)) {
-            Ok(s) => {
-                open += 1;
-                let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
-                thread::spawn(move || {
-                    let mut b = [0u8; 2048];
-                    while live.load(Ordering::Relaxed) {
-                        if let Ok(n) = s.recv(&mut b) {
-                            bytes.fetch_add(n as u64, Ordering::Relaxed);
-                            pkts.fetch_add(1, Ordering::Relaxed);
-                        }
+        // Widened before adding: `port + i` on two u16s wraps past 65535 (and panics in a debug
+        // build), which would bind the tail of the span back onto the low ports it opened already.
+        let Ok(p) = u16::try_from(port as u32 + i as u32) else {
+            eprintln!("  {addr}:{port}+{i} is past port 65535, stopping the span here");
+            break;
+        };
+        if let Ok(s) = UdpSocket::bind((addr.as_str(), p)) {
+            open += 1;
+            let _ = s.set_read_timeout(Some(Duration::from_millis(250)));
+            thread::spawn(move || {
+                let mut b = [0u8; 2048];
+                while live.load(Ordering::Relaxed) {
+                    if let Ok(n) = s.recv(&mut b) {
+                        bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        pkts.fetch_add(1, Ordering::Relaxed);
                     }
-                });
-            }
-            Err(_) => {}
+                }
+            });
         }
     }
     eprintln!("udp sink on {addr}:{port}+{span} ({open} sockets) for {secs}s");
@@ -358,7 +417,9 @@ fn probe(dst: &str) {
         Ok(n) => eprintln!("  {name:<22} OK      ({n} {want})"),
         Err(e) => eprintln!(
             "  {name:<22} BLOCKED ({}) {}",
-            e.raw_os_error().map(|c| c.to_string()).unwrap_or_else(|| "n/a".into()),
+            e.raw_os_error()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "n/a".into()),
             e
         ),
     };
@@ -402,7 +463,10 @@ fn probe(dst: &str) {
     line("udp peer path", r, "bytes accepted");
 
     // 4. Loopback datagram: exempt by address, because local control channels live here.
-    let r = UdpSocket::bind("127.0.0.1:0").and_then(|s| s.connect(("127.0.0.1", 20002)).and_then(|_| s.send(&[7u8; 32])));
+    let r = UdpSocket::bind("127.0.0.1:0").and_then(|s| {
+        s.connect(("127.0.0.1", 20002))
+            .and_then(|_| s.send(&[7u8; 32]))
+    });
     line("udp loopback", r, "bytes");
 
     // 5. TCP, the transport playback and the control plane use. A datagram cut leaves it alone.
@@ -415,7 +479,8 @@ fn probe(dst: &str) {
     if let Some(l) = &ls {
         let _ = l.set_nonblocking(true);
     }
-    let r = TcpStream::connect_timeout(&a, Duration::from_millis(900)).and_then(|mut s| s.write(&[0x10]));
+    let r = TcpStream::connect_timeout(&a, Duration::from_millis(900))
+        .and_then(|mut s| s.write(&[0x10]));
     line("tcp connect", r, "bytes");
     if let Some(l) = ls {
         let stop = Instant::now() + Duration::from_millis(400);

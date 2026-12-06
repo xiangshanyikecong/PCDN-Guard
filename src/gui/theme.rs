@@ -7,7 +7,7 @@
 use std::sync::Once;
 
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Shadow, Style, Stroke,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Shadow, Stroke, Style,
     TextStyle, Theme, Visuals,
 };
 
@@ -174,7 +174,9 @@ pub fn install_fonts(ctx: &egui::Context) {
             let bytes = std::fs::read(dir.join(file)).ok()?;
             let mut data = FontData::from_owned(bytes);
             data.index = index;
-            fonts.font_data.insert(name.to_owned(), std::sync::Arc::new(data));
+            fonts
+                .font_data
+                .insert(name.to_owned(), std::sync::Arc::new(data));
             Some(())
         };
 
@@ -214,7 +216,9 @@ pub fn install_fonts(ctx: &egui::Context) {
         let mut mono = present(&["consolas", "yahei"]);
         append_new(&mut mono, &native);
         append_new(&mut mono, &shipped(FontFamily::Monospace));
-        fonts.families.insert(FontFamily::Proportional, proportional);
+        fonts
+            .families
+            .insert(FontFamily::Proportional, proportional);
         fonts.families.insert(FontFamily::Monospace, mono);
 
         ctx.set_fonts(fonts);
@@ -226,7 +230,11 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     // stock style while everything painted by hand stays ours.
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
     let mut style = Style::default();
-    style.visuals = if dark { Visuals::dark() } else { Visuals::light() };
+    style.visuals = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     let p = palette(dark);
     let v = &mut style.visuals;
 
@@ -244,7 +252,12 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.menu_corner_radius = R_WINDOW;
     v.window_stroke = Stroke::new(1.0, p.stroke);
     // Fluent 2 separates layers with strokes, not shadows; keep the elevation barely there.
-    v.popup_shadow = Shadow { offset: [0, 4], blur: 10, spread: 0, color: Color32::from_black_alpha(40) };
+    v.popup_shadow = Shadow {
+        offset: [0, 4],
+        blur: 10,
+        spread: 0,
+        color: Color32::from_black_alpha(40),
+    };
     v.window_shadow = v.popup_shadow;
 
     set_widgets(v, &p);
@@ -254,9 +267,10 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     // Nine pixels separates Latin letterforms; it fuses CJK strokes into a grey box, and the plot
     // legend, menus and every `RichText::small()` read this entry. The family stays Proportional,
     // which `install_fonts` has already extended with YaHei.
-    style
-        .text_styles
-        .insert(TextStyle::Small, egui::FontId::new(11.5, FontFamily::Proportional));
+    style.text_styles.insert(
+        TextStyle::Small,
+        egui::FontId::new(11.5, FontFamily::Proportional),
+    );
     style.spacing.button_padding = [11.0, 6.0].into();
     style.spacing.item_spacing = [8.0, 8.0].into();
     style.spacing.window_margin = Margin::same(16);

@@ -51,7 +51,11 @@ fn port(raw: u32) -> u16 {
     u16::from_be((raw & 0xFFFF) as u16)
 }
 
-fn grow<T, R>(mut probe: impl FnMut(*mut core::ffi::c_void, *mut u32) -> u32, mut read: impl FnMut(*mut core::ffi::c_void, usize) -> Vec<R>, hint: usize) -> Vec<R> {
+fn grow<T, R>(
+    mut probe: impl FnMut(*mut core::ffi::c_void, *mut u32) -> u32,
+    mut read: impl FnMut(*mut core::ffi::c_void, usize) -> Vec<R>,
+    hint: usize,
+) -> Vec<R> {
     let mut size: u32 = (hint * std::mem::size_of::<T>()) as u32;
     for _ in 0..8 {
         let mut buf = vec![0u8; size as usize];
@@ -69,7 +73,16 @@ fn grow<T, R>(mut probe: impl FnMut(*mut core::ffi::c_void, *mut u32) -> u32, mu
 
 pub fn tcp_v4() -> Vec<Conn> {
     grow::<MIB_TCPTABLE_OWNER_PID, Conn>(
-        |p, n| unsafe { GetExtendedTcpTable(Some(p), n, false, AF_INET.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0) },
+        |p, n| unsafe {
+            GetExtendedTcpTable(
+                Some(p),
+                n,
+                false,
+                AF_INET.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        },
         |p, _| {
             let hdr = unsafe { &*(p as *const MIB_TCPTABLE_OWNER_PID) };
             let rows = unsafe {
@@ -93,7 +106,16 @@ pub fn tcp_v4() -> Vec<Conn> {
 
 pub fn tcp_v6() -> Vec<Conn> {
     grow::<MIB_TCP6TABLE_OWNER_PID, Conn>(
-        |p, n| unsafe { GetExtendedTcpTable(Some(p), n, false, AF_INET6.0 as u32, TCP_TABLE_OWNER_PID_ALL, 0) },
+        |p, n| unsafe {
+            GetExtendedTcpTable(
+                Some(p),
+                n,
+                false,
+                AF_INET6.0 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            )
+        },
         |p, _| {
             let hdr = unsafe { &*(p as *const MIB_TCP6TABLE_OWNER_PID) };
             let rows = unsafe {
@@ -117,7 +139,9 @@ pub fn tcp_v6() -> Vec<Conn> {
 
 pub fn udp_v4() -> Vec<Conn> {
     grow::<MIB_UDPTABLE_OWNER_PID, Conn>(
-        |p, n| unsafe { GetExtendedUdpTable(Some(p), n, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0) },
+        |p, n| unsafe {
+            GetExtendedUdpTable(Some(p), n, false, AF_INET.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        },
         |p, _| {
             let hdr = unsafe { &*(p as *const MIB_UDPTABLE_OWNER_PID) };
             let rows = unsafe {
@@ -141,7 +165,9 @@ pub fn udp_v4() -> Vec<Conn> {
 
 pub fn udp_v6() -> Vec<Conn> {
     grow::<MIB_UDP6TABLE_OWNER_PID, Conn>(
-        |p, n| unsafe { GetExtendedUdpTable(Some(p), n, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0) },
+        |p, n| unsafe {
+            GetExtendedUdpTable(Some(p), n, false, AF_INET6.0 as u32, UDP_TABLE_OWNER_PID, 0)
+        },
         |p, _| {
             let hdr = unsafe { &*(p as *const MIB_UDP6TABLE_OWNER_PID) };
             let rows = unsafe {

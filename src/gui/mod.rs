@@ -7,14 +7,14 @@
 mod theme;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use egui::{
     pos2, Align, Align2, Button, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect,
-    RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    RichText, ScrollArea, Sense, SliderClamping, Stroke, TextEdit, Ui, Vec2,
 };
 use egui_plot::{uniform_grid_spacer, Corner, Legend, Line, Plot, PlotPoints};
 
@@ -106,6 +106,15 @@ pub struct App {
     toast: Option<(String, Kind)>,
     drag: Drag,
     waiting: Option<std::time::Instant>,
+    /// The mode a press asked for that the engine has not published yet. `panel` only updates when
+    /// the engine answers, so without this a second click inside that gap compared against a stale
+    /// mode and was dropped: Observe right after HardBlock, the press that matters most, did nothing.
+    mode_req: Option<Mode>,
+    /// A save the operator has to confirm: `dry` is a run flag and has no place in the file, so an
+    /// enforcing mode written during a rehearsal really does enforce on the next launch. The path
+    /// plus the moment it was armed, so a confirmation left standing while the operator walked away
+    /// expires instead of waiting under the same button.
+    confirm_save: Option<(PathBuf, std::time::Instant)>,
 }
 
 impl App {
@@ -128,7 +137,15 @@ impl App {
             toast: None,
             drag: Drag::default(),
             waiting: None,
+            mode_req: None,
+            confirm_save: None,
         }
+    }
+
+    /// The mode to show as current: the engine's once it has answered, otherwise the one the
+    /// operator last pressed.
+    fn mode(&self) -> Mode {
+        self.mode_req.unwrap_or(self.panel.mode)
     }
 
     /// Copy the engine's output only when a window or a command has actually landed.
@@ -142,6 +159,11 @@ impl App {
         self.waiting = None;
         self.seen_ticks = g.ticks;
         self.panel = g.panel.clone();
+        // Only a panel that reached the pressed mode retires the request; a press the engine
+        // refused (fatal, or still queued behind a window) stays shown as pressed.
+        if self.mode_req == Some(self.panel.mode) {
+            self.mode_req = None;
+        }
         self.log = g.log.clone();
         self.hist = g.hist.clone();
     }
@@ -153,6 +175,9 @@ impl App {
     /// A command the panel is now waiting on: repaint fast until the engine's answer shows up,
     /// instead of letting a press sit invisible until the next 200 ms poll.
     fn ask(&mut self, cmd: Cmd) {
+        if let Cmd::Mode(m) = &cmd {
+            self.mode_req = Some(*m);
+        }
         self.send(cmd);
         self.waiting = Some(std::time::Instant::now());
     }
@@ -238,7 +263,7 @@ pub fn run(cfg: Config, dry: bool) -> anyhow::Result<()> {
         g.panel.release_windows = cfg.release_windows;
         g.panel.dry = dry;
     }
-    std::thread::spawn(move || engine_loop(cfg, dry, rx, worker));
+    let worker = std::thread::spawn(move || engine_loop(cfg, dry, rx, worker));
 
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -247,12 +272,18 @@ pub fn run(cfg: Config, dry: bool) -> anyhow::Result<()> {
             .with_title("PCDN-Guard"),
         ..Default::default()
     };
-    eframe::run_native(
+    let outcome = eframe::run_native(
         "PCDN-Guard",
         opts,
         Box::new(move |_cc| Ok(Box::new(App::new(shared.clone(), tx)) as Box<dyn eframe::App>)),
-    )
-    .map_err(|e| anyhow::anyhow!("gui: {e}"))
+    );
+    // `run_native` returns once the App is dropped, and the App owned the command sender, so the
+    // engine sees the channel close and writes its recovery ledger on the way out. Joining waits
+    // for that write: exiting while it is still pending loses the original priority class and the
+    // filter list, which is the difference between a block the operator can undo and one only
+    // `wf.msc` can. Joined on the error path too, where the window may have closed after a press.
+    let _ = worker.join();
+    outcome.map_err(|e| anyhow::anyhow!("gui: {e}"))
 }
 
 fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
@@ -271,7 +302,13 @@ fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shar
         // engine within a frame or two: `set_mode` and `set_floor` are instant, and the only
         // thing that genuinely takes a window is the next measurement, so the sleep was never
         // what made the button slow — the loop around it was.
-        let until = std::time::Instant::now() + Duration::from_secs_f64(eng.cfg().interval_secs);
+        //
+        // `window` is remembered for the whole loop, including the sample below: an
+        // `Cmd::Interval` pressed mid-window changes what the *next* deadline is, not what this
+        // span measured. Normalising an already-elapsed window by a length it did not wait would
+        // scale every rate, share and streak in the panel by the ratio of the two.
+        let window = eng.cfg().interval_secs;
+        let until = std::time::Instant::now() + Duration::from_secs_f64(window);
         loop {
             match rx.try_recv() {
                 Ok(cmd) => {
@@ -284,7 +321,7 @@ fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shar
                 }
                 // The window closed: the App that owned the sender is gone.
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    eng.flush_state();
+                    eng.report_state(eng.flush_state());
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
@@ -297,7 +334,7 @@ fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shar
             }
         }
 
-        let lines = eng.tick_now();
+        let lines = eng.tick_for(window);
         let panel = eng.panel();
         let sample = Sample {
             t: panel.t,
@@ -307,10 +344,14 @@ fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shar
         };
         // A throttle or a block that has not been persisted yet is one closed window away from
         // being unrecoverable, so flush every window rather than only on exit.
-        eng.flush_state();
+        eng.report_state(eng.flush_state());
         let mut g = lock(&shared);
         for l in lines {
-            g.log.push_back(Entry { t: l.t, kind: l.kind, text: l.text });
+            g.log.push_back(Entry {
+                t: l.t,
+                kind: l.kind,
+                text: l.text,
+            });
             while g.log.len() > LOG_CAP {
                 g.log.pop_front();
             }
@@ -336,24 +377,36 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
         Cmd::Interval(v) => {
             eng.set_interval(v);
             let secs = eng.cfg().interval_secs;
-            (Kind::Info, t!("采样窗口改为 {secs:.1} 秒", "window → {secs:.1}s"))
+            (
+                Kind::Info,
+                t!("采样窗口改为 {secs:.1} 秒", "window → {secs:.1}s"),
+            )
         }
         Cmd::Floor(v) => {
             eng.set_floor(v);
             let floor = human_rate(eng.cfg().min_up_bps);
-            (Kind::Info, t!("起量阈值改为 {floor}", "floor → {floor} upload"))
+            (
+                Kind::Info,
+                t!("起量阈值改为 {floor}", "floor → {floor} upload"),
+            )
         }
         Cmd::MaxActions(n) => {
             eng.set_max_actions(n);
             let cap = eng.cfg().max_actions;
-            (Kind::Info, t!("同时处置上限改为 {cap}", "action cap → {cap}"))
+            (
+                Kind::Info,
+                t!("同时处置上限改为 {cap}", "action cap → {cap}"),
+            )
         }
         Cmd::ReleaseWindows(n) => {
             eng.set_release_windows(n);
             let wins = eng.cfg().release_windows;
             (
                 Kind::Info,
-                t!("连续 {wins} 个安静窗口后自动解除软限速", "release after {wins} clean window(s)"),
+                t!(
+                    "连续 {wins} 个安静窗口后自动解除软限速",
+                    "release after {wins} clean window(s)"
+                ),
             )
         }
         Cmd::Dry(d) => (
@@ -376,10 +429,13 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
         Cmd::CutEndpoints(d) => (Kind::Sink, eng.cut_endpoints(&d)),
         Cmd::SaveConfig(path) => {
             let p = path.display().to_string();
+            let json = eng.config_json(&path);
             (
                 Kind::Info,
-                match std::fs::write(&path, eng.config_json()) {
+                match write_config(&path, &json) {
                     Ok(_) => t!("配置已写入 {p}", "config written to {p}"),
+                    // A settings file that refused to land has to say so here: the operator's next
+                    // launch reads the old numbers and believes they were saved.
                     Err(e) => t!("配置写入失败：{e}", "config not written: {e}"),
                 },
             )
@@ -387,12 +443,26 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
     })
 }
 
+/// Write the engine's config, creating the directory a first save needs. `%LOCALAPPDATA%` exists,
+/// but `--config` and a hand-typed path can point at a folder nobody made yet, and a bare
+/// `File::create` error would then read as a permissions problem.
+fn write_config(path: &Path, json: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, json)
+}
+
 /// Append one line the UI triggered, outside of a measurement window, and hand the panel back in
 /// its new shape. Republishing the panel is what makes a press read as done: the engine applied
 /// the change the moment the command arrived, and only the window was still asleep.
 fn publish(shared: &Arc<Mutex<Shared>>, eng: &Engine, kind: Kind, text: String) {
     let mut g = lock(shared);
-    g.log.push_back(Entry { t: eng.t(), kind, text });
+    g.log.push_back(Entry {
+        t: eng.t(),
+        kind,
+        text,
+    });
     while g.log.len() > LOG_CAP {
         g.log.pop_front();
     }
@@ -410,7 +480,11 @@ fn flush_lines(shared: &Arc<Mutex<Shared>>, eng: &mut Engine) {
     }
     let mut g = lock(shared);
     for l in lines {
-        g.log.push_back(Entry { t: l.t, kind: l.kind, text: l.text });
+        g.log.push_back(Entry {
+            t: l.t,
+            kind: l.kind,
+            text: l.text,
+        });
         while g.log.len() > LOG_CAP {
             g.log.pop_front();
         }
@@ -421,7 +495,7 @@ fn flush_lines(shared: &Arc<Mutex<Shared>>, eng: &mut Engine) {
 // ---------------------------------------------------------------- chrome
 
 fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
-    let mode = a.panel.mode;
+    let mode = a.mode();
     let up = a.panel.nic_up;
     let (wfp, etw, dry) = (a.panel.wfp, a.panel.etw_ok, a.panel.dry);
     // Wrapped, not a bare horizontal row: the three mode buttons plus the status chips need more
@@ -442,8 +516,10 @@ fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
             if ui
                 .add_sized([140.0, 30.0], Button::new(format!("{}  {undo}", glyph::UNDO)))
                 .on_hover_text(t!(
-                    "解除本引擎加上的全部软限速、过滤器与域名截断",
-                    "lift every throttle, filter and endpoint cut this engine can reach"
+                    "解除本引擎加上的全部软限速、过滤器与域名截断；被解除的进程在当前模式内不会再被自动处置，换模式或它自己安静下来后才会恢复判定",
+                    "lift every throttle, filter and endpoint cut this engine can reach. what came fully \
+                     off stays released for this mode — it is judged but not re-actioned until the mode \
+                     changes or its own verdict goes quiet"
                 ))
                 .clicked()
             {
@@ -484,7 +560,11 @@ fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
 }
 
 fn chip(ui: &mut Ui, p: &Palette, ok: bool, on: &str, off: &str) {
-    let (txt, col) = if ok { (on, p.success) } else { (off, p.caution) };
+    let (txt, col) = if ok {
+        (on, p.success)
+    } else {
+        (off, p.caution)
+    };
     Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0, p.stroke))
@@ -520,20 +600,23 @@ fn rail(ui: &mut Ui, p: &Palette, a: &mut App) {
 fn rail_item(ui: &mut Ui, p: &Palette, selected: bool, icon: &str, label: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(76.0, 52.0), Sense::click());
     if selected {
+        ui.painter().rect_filled(
+            rect.shrink(2.0),
+            theme::R_CONTROL,
+            theme::tint(p.accent, 0.20),
+        );
+        let pill = Rect::from_min_size(
+            pos2(rect.min.x + 2.0, rect.center().y - 9.0),
+            Vec2::new(3.0, 18.0),
+        );
         ui.painter()
-            .rect_filled(rect.shrink(2.0), theme::R_CONTROL, theme::tint(p.accent, 0.20));
-        let pill = Rect::from_min_size(pos2(rect.min.x + 2.0, rect.center().y - 9.0), Vec2::new(3.0, 18.0));
-        ui.painter().rect_filled(pill, egui::CornerRadius::same(3), p.accent);
+            .rect_filled(pill, egui::CornerRadius::same(3), p.accent);
     } else if resp.hovered() {
         ui.painter()
             .rect_filled(rect.shrink(2.0), theme::R_CONTROL, p.card_hover);
     }
     let fg = if selected { p.text } else { p.text_secondary };
-    for (dy, text, size) in [(
-        -11.0,
-        icon,
-        15.0,
-    ), (9.0, label, 11.0)] {
+    for (dy, text, size) in [(-11.0, icon, 15.0), (9.0, label, 11.0)] {
         ui.painter().text(
             pos2(rect.center().x, rect.center().y + dy),
             Align2::CENTER_CENTER,
@@ -551,8 +634,18 @@ fn status_bar(ui: &mut Ui, p: &Palette, a: &App) {
         let dim = |s: String| RichText::new(s).size(12.0).color(p.text_muted);
         // Format captures only see names in scope, so every value interpolated below is bound
         // first; the rate strings are ASCII either way and read as numbers in both languages.
-        let (n, adapter) = (panel.n, if panel.uplink.is_empty() { "—" } else { &panel.uplink });
-        let (attr, unattr) = (human_rate(panel.tcp_up_total), human_rate(panel.unattributed_up.max(0.0)));
+        let (n, adapter) = (
+            panel.n,
+            if panel.uplink.is_empty() {
+                "—"
+            } else {
+                &panel.uplink
+            },
+        );
+        let (attr, unattr) = (
+            human_rate(panel.tcp_up_total),
+            human_rate(panel.unattributed_up.max(0.0)),
+        );
         let cut = panel.sunk.len();
         ui.label(dim(t!("窗口 #{n}", "window #{n}")));
         ui.separator();
@@ -560,12 +653,19 @@ fn status_bar(ui: &mut Ui, p: &Palette, a: &App) {
         ui.separator();
         ui.label(dim(format!("↓ {}", human_rate(panel.nic_down))));
         ui.separator();
-        ui.label(dim(t!("已归因 {attr} · 未归因 {unattr}", "attributed {attr} · unattributed {unattr}")));
+        ui.label(dim(t!(
+            "已归因 {attr} · 未归因 {unattr}",
+            "attributed {attr} · unattributed {unattr}"
+        )));
         ui.separator();
         ui.label(
             RichText::new(t!("已切断 {cut} 个域名", "{cut} endpoint(s) cut"))
                 .size(12.0)
-                .color(if panel.sunk.is_empty() { p.text_muted } else { p.caution }),
+                .color(if panel.sunk.is_empty() {
+                    p.text_muted
+                } else {
+                    p.caution
+                }),
         );
         if !panel.spared.is_empty() {
             // The keys are protocol (`Panel::spared` stores them, the log prints them); only the
@@ -594,76 +694,117 @@ fn status_bar(ui: &mut Ui, p: &Palette, a: &App) {
 fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
     let panel = a.panel.clone();
     let hist = a.hist.clone();
-    ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let top = panel.rows.first();
-        let interval = panel.interval;
-        let moving = panel.rows.iter().filter(|r| r.up > 0.0).count();
-        let acting = panel.acted.len();
-        let (cap, wins) = (panel.max_actions, panel.release_windows);
-        let cards = vec![
-            Kpi {
-                title: t!("当前上行", "uplink now"),
-                value: human_rate(panel.nic_up),
-                sub: t!("每 {interval:.1} 秒一个窗口", "every {interval:.1}s window"),
-                accent: p.accent,
-            },
-            Kpi {
-                title: t!("已归因", "attributed"),
-                value: human_rate(panel.tcp_up_total),
-                sub: t!("{moving} 个进程在产生流量", "{moving} process(es) moving bytes"),
-                accent: p.success,
-            },
-            Kpi {
-                title: t!("未归因", "unattributed"),
-                value: human_rate(panel.unattributed_up.max(0.0)),
-                sub: t!("QUIC、UDP 与隧道 —— 内核事件看不到这些", "quic / udp / tunnel — kernel events miss these"),
-                accent: if panel.nic_up > 1e6 && panel.unattributed_up > panel.nic_up * 0.5 { p.caution } else { p.text_secondary },
-            },
-            Kpi {
-                title: t!("正在处置", "acting on"),
-                value: acting.to_string(),
-                sub: t!("上限 {cap} 个 · 连续 {wins} 个安静窗口后解除", "cap {cap} · release after {wins} clean window(s)"),
-                accent: if panel.acted.is_empty() { p.text_secondary } else { p.critical },
-            },
-            Kpi {
-                title: t!("最重进程", "heaviest"),
-                value: top.map(|r| human_rate(r.up)).unwrap_or_else(|| "—".into()),
-                sub: match top {
-                    Some(r) => {
-                        let (name, score) = (r.name.clone(), r.score);
-                        t!("{name} · 评分 {score}", "{name} · score {score}")
-                    }
-                    None => t!("没有超过阈值的进程", "nothing over the floor"),
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let top = panel.rows.first();
+            let interval = panel.interval;
+            let moving = panel.rows.iter().filter(|r| r.up > 0.0).count();
+            let acting = panel.acted.len();
+            let (cap, wins) = (panel.max_actions, panel.release_windows);
+            let cards = vec![
+                Kpi {
+                    title: t!("当前上行", "uplink now"),
+                    value: human_rate(panel.nic_up),
+                    sub: t!("每 {interval:.1} 秒一个窗口", "every {interval:.1}s window"),
+                    accent: p.accent,
                 },
-                accent: top.map(|r| level_color(r.level, p)).unwrap_or(p.text_secondary),
-            },
-        ];
-        kpi_row(ui, p, &cards);
+                Kpi {
+                    title: t!("已归因", "attributed"),
+                    value: human_rate(panel.tcp_up_total),
+                    sub: t!(
+                        "{moving} 个进程在产生流量",
+                        "{moving} process(es) moving bytes"
+                    ),
+                    accent: p.success,
+                },
+                Kpi {
+                    title: t!("未归因", "unattributed"),
+                    value: human_rate(panel.unattributed_up.max(0.0)),
+                    sub: t!(
+                        "QUIC、UDP 与隧道 —— 内核事件看不到这些",
+                        "quic / udp / tunnel — kernel events miss these"
+                    ),
+                    accent: if panel.nic_up > 1e6 && panel.unattributed_up > panel.nic_up * 0.5 {
+                        p.caution
+                    } else {
+                        p.text_secondary
+                    },
+                },
+                Kpi {
+                    title: t!("正在处置", "acting on"),
+                    value: acting.to_string(),
+                    sub: t!(
+                        "上限 {cap} 个 · 连续 {wins} 个安静窗口后解除",
+                        "cap {cap} · release after {wins} clean window(s)"
+                    ),
+                    accent: if panel.acted.is_empty() {
+                        p.text_secondary
+                    } else {
+                        p.critical
+                    },
+                },
+                Kpi {
+                    title: t!("最重进程", "heaviest"),
+                    value: top.map(|r| human_rate(r.up)).unwrap_or_else(|| "—".into()),
+                    sub: match top {
+                        Some(r) => {
+                            let (name, score) = (r.name.clone(), r.score);
+                            t!("{name} · 评分 {score}", "{name} · score {score}")
+                        }
+                        None => t!("没有超过阈值的进程", "nothing over the floor"),
+                    },
+                    accent: top
+                        .map(|r| level_color(r.level, p))
+                        .unwrap_or(p.text_secondary),
+                },
+            ];
+            kpi_row(ui, p, &cards);
 
-        ui.add_space(12.0);
-        let w = ui.available_width();
-        card(ui, p, &t!("上行总量与可归因量", "uplink against what we can attribute"), w, |ui| plot(ui, p, &hist));
+            ui.add_space(12.0);
+            let w = ui.available_width();
+            card(
+                ui,
+                p,
+                &t!("上行总量与可归因量", "uplink against what we can attribute"),
+                w,
+                |ui| plot(ui, p, &hist),
+            );
 
-        ui.add_space(12.0);
-        let gap = 12.0;
-        let left_w = (ui.available_width() - gap) * 0.56;
-        // Top-aligned: the enforcement list grows and shrinks, and centred rows would slide.
-        ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-            // The gap between the two cards is added by hand, so the layout's own 8 px has to go —
-            // counting both pushed the pair wider than the split asked for.
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.allocate_ui_with_layout(Vec2::new(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                card(ui, p, &t!("处置中", "enforcement"), left_w, |ui| acted(ui, p, a, &panel));
-            });
-            ui.add_space(gap);
-            let right_w = ui.available_width();
-            ui.allocate_ui_with_layout(Vec2::new(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                card(ui, p, &t!("判定依据", "evidence behind the verdict"), right_w, |ui| {
-                    evidence(ui, p, a.selected, &panel)
-                });
+            ui.add_space(12.0);
+            let gap = 12.0;
+            let left_w = (ui.available_width() - gap) * 0.56;
+            // Top-aligned: the enforcement list grows and shrinks, and centred rows would slide.
+            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                // The gap between the two cards is added by hand, so the layout's own 8 px has to go —
+                // counting both pushed the pair wider than the split asked for.
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card(ui, p, &t!("处置中", "enforcement"), left_w, |ui| {
+                            acted(ui, p, a, &panel)
+                        });
+                    },
+                );
+                ui.add_space(gap);
+                let right_w = ui.available_width();
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        card(
+                            ui,
+                            p,
+                            &t!("判定依据", "evidence behind the verdict"),
+                            right_w,
+                            |ui| evidence(ui, p, a.selected, &panel),
+                        );
+                    },
+                );
             });
         });
-    });
 }
 
 struct Kpi {
@@ -697,8 +838,8 @@ fn kpi_row(ui: &mut Ui, p: &Palette, cards: &[Kpi]) {
             // card ran past the right edge. Setting the spacing to GAP makes the arithmetic at
             // the top of this function exact: `cols * w + (cols - 1) * GAP == avail`.
             ui.spacing_mut().item_spacing.x = GAP;
-            for j in i..end {
-                kpi(ui, p, &cards[j], w);
+            for c in &cards[i..end] {
+                kpi(ui, p, c, w);
             }
         });
     }
@@ -716,7 +857,11 @@ fn kpi(ui: &mut Ui, p: &Palette, c: &Kpi, width: f32) {
             // title, value and note would all flow onto one line.
             ui.vertical(|ui| {
                 ui.set_width((width - 2.0 * M).max(120.0));
-                ui.label(RichText::new(i18n::caption(&c.title)).size(11.0).color(p.text_muted));
+                ui.label(
+                    RichText::new(i18n::caption(&c.title))
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
                 ui.label(RichText::new(&c.value).size(21.0).strong().color(c.accent));
                 ui.label(RichText::new(&c.sub).size(11.0).color(p.text_secondary));
             });
@@ -736,7 +881,11 @@ fn card(ui: &mut Ui, p: &Palette, title: &str, width: f32, body: impl FnOnce(&mu
         .show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.set_width((width - 2.0 * M).max(200.0));
-                ui.label(RichText::new(i18n::caption(title)).size(11.0).color(p.text_muted));
+                ui.label(
+                    RichText::new(i18n::caption(title))
+                        .size(11.0)
+                        .color(p.text_muted),
+                );
                 ui.add_space(6.0);
                 body(ui);
             });
@@ -758,7 +907,11 @@ fn slid<T: Copy + PartialEq>(
     tx: &Sender<Cmd>,
 ) -> bool {
     let mut v = held.unwrap_or(from_panel);
-    let r = ui.add(build(&mut v));
+    // `Edits`, not egui's default `Always`: a loaded value outside the rail — a 60 s window from a
+    // config file on a 2–30 s slider — would otherwise be rewritten to the rail's end the first
+    // time Settings paints, `changed()` would report that as an edit, and the run would silently
+    // lose the interval it was started with. A gesture still cannot leave the range.
+    let r = ui.add(build(&mut v).clamping(SliderClamping::Edits));
     if r.dragged() {
         *held = Some(v);
         return false;
@@ -784,7 +937,11 @@ fn slid<T: Copy + PartialEq>(
 
 fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>) {
     if hist.len() < 2 {
-        ui.label(RichText::new(t!("正在采集前几个窗口…", "collecting the first windows…")).size(12.0).color(p.text_muted));
+        ui.label(
+            RichText::new(t!("正在采集前几个窗口…", "collecting the first windows…"))
+                .size(12.0)
+                .color(p.text_muted),
+        );
         return;
     }
     // Megabits, because that is the unit the axis claims and the unit an ISP contract is quoted
@@ -822,9 +979,17 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>) {
             format!("{:.*}", decimals, mark.value)
         })
         .show(ui, |pl| {
-            pl.line(Line::new(t!("网线上行", "uplink on the wire"), up).stroke(Stroke::new(1.6, p.accent)));
-            pl.line(Line::new(t!("已归因到进程", "attributed to a pid"), tcp).stroke(Stroke::new(1.6, p.success)));
-            pl.line(Line::new(t!("未归因", "unattributed"), gap).stroke(Stroke::new(1.2, p.caution)));
+            pl.line(
+                Line::new(t!("网线上行", "uplink on the wire"), up)
+                    .stroke(Stroke::new(1.6, p.accent)),
+            );
+            pl.line(
+                Line::new(t!("已归因到进程", "attributed to a pid"), tcp)
+                    .stroke(Stroke::new(1.6, p.success)),
+            );
+            pl.line(
+                Line::new(t!("未归因", "unattributed"), gap).stroke(Stroke::new(1.2, p.caution)),
+            );
         });
 }
 
@@ -848,7 +1013,10 @@ fn nice_axis_step(span: f64) -> f64 {
 fn acted(ui: &mut Ui, p: &Palette, a: &mut App, panel: &EnginePanel) {
     if panel.acted.is_empty() {
         let idle = if panel.dry {
-            t!("演练模式 —— 不会执行任何处置", "dry run — nothing is being enforced")
+            t!(
+                "演练模式 —— 不会执行任何处置",
+                "dry run — nothing is being enforced"
+            )
         } else {
             t!("当前没有进程被处置", "nothing is being enforced right now")
         };
@@ -882,13 +1050,28 @@ fn acted(ui: &mut Ui, p: &Palette, a: &mut App, panel: &EnginePanel) {
                 } else {
                     applied.to_owned()
                 };
-                ui.label(RichText::new(txt).size(12.5).strong().color(action_color(t.applied, p)))
+                ui.label(
+                    RichText::new(txt)
+                        .size(12.5)
+                        .strong()
+                        .color(action_color(t.applied, p)),
+                )
             }
-            2 => ui.label(RichText::new(t.score.to_string()).size(12.5).color(p.text_secondary)),
+            2 => ui.label(
+                RichText::new(t.score.to_string())
+                    .size(12.5)
+                    .color(p.text_secondary),
+            ),
             3 => ui.label(
-                RichText::new(t.pids.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","))
-                    .size(11.5)
-                    .color(p.text_muted),
+                RichText::new(
+                    t.pids
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+                .size(11.5)
+                .color(p.text_muted),
             ),
             4 => ui.label(
                 RichText::new(format!("{}/{}", t.calm, panel.release_windows))
@@ -911,7 +1094,11 @@ fn acted(ui: &mut Ui, p: &Palette, a: &mut App, panel: &EnginePanel) {
             notes.push(trunc(why.trim(), 70).to_owned());
         }
         if !notes.is_empty() {
-            ui.label(RichText::new(format!("    {}", notes.join(ts!("、", " · ")))).size(11.0).color(p.text_muted));
+            ui.label(
+                RichText::new(format!("    {}", notes.join(ts!("、", " · "))))
+                    .size(11.0)
+                    .color(p.text_muted),
+            );
         }
         if release {
             a.ask(Cmd::ReleaseImage(t.image.clone()));
@@ -922,9 +1109,20 @@ fn acted(ui: &mut Ui, p: &Palette, a: &mut App, panel: &EnginePanel) {
 }
 
 fn evidence(ui: &mut Ui, p: &Palette, selected: Option<u32>, panel: &EnginePanel) {
-    let pick = panel.rows.iter().find(|r| Some(r.pid) == selected).or_else(|| panel.rows.first());
+    let pick = panel
+        .rows
+        .iter()
+        .find(|r| Some(r.pid) == selected)
+        .or_else(|| panel.rows.first());
     let Some(r) = pick else {
-        ui.label(RichText::new(t!("还没有进程达到起量阈值", "no process over the floor yet")).size(12.0).color(p.text_muted));
+        ui.label(
+            RichText::new(t!(
+                "还没有进程达到起量阈值",
+                "no process over the floor yet"
+            ))
+            .size(12.0)
+            .color(p.text_muted),
+        );
         return;
     };
     let level = i18n::level(r.level);
@@ -934,20 +1132,28 @@ fn evidence(ui: &mut Ui, p: &Palette, selected: Option<u32>, panel: &EnginePanel
             .strong()
             .color(level_color(r.level, p)),
     );
-    ui.label(RichText::new(trunc(&r.image, 70)).size(11.0).color(p.text_muted));
+    ui.label(
+        RichText::new(trunc(&r.image, 70))
+            .size(11.0)
+            .color(p.text_muted),
+    );
     let up = human_rate(r.up);
-    let (tcp, udp, est, listen) = (r.tcp_peers, r.udp_peers, r.tcp_est, r.tcp_listen);
+    let (tcp, udp, est, listen) = (r.tcp_peers, r.udp_fanout, r.tcp_est, r.tcp_listen);
     ui.label(
         RichText::new(t!(
-            "上行 {up} · TCP 对端 {tcp} 个 · UDP 对端 {udp} 个 · 已建立 {est} 个 · 监听 {listen} 个",
-            "up {up} · {tcp} tcp peer(s) · {udp} udp peer(s) · {est} established · {listen} listening"
+            "上行 {up} · TCP 对端 {tcp} 个 · UDP 端点 {udp} 个 · 已建立 {est} 个 · 监听 {listen} 个",
+            "up {up} · {tcp} tcp peer(s) · {udp} udp socket(s) · {est} established · {listen} listening"
         ))
         .size(12.0)
         .color(p.text_secondary),
     );
     if let Some(f) = &r.family {
         // The family is a rule id and stays as written; only the caption moves.
-        ui.label(RichText::new(t!("规则家族：{f}", "family: {f}")).size(12.0).color(p.text_secondary));
+        ui.label(
+            RichText::new(t!("规则家族：{f}", "family: {f}"))
+                .size(12.0)
+                .color(p.text_secondary),
+        );
     }
     if let Some(s) = r.spared {
         let reason = i18n::spared(s);
@@ -959,7 +1165,14 @@ fn evidence(ui: &mut Ui, p: &Palette, selected: Option<u32>, panel: &EnginePanel
     }
     ui.add_space(4.0);
     if r.evidence.is_empty() {
-        ui.label(RichText::new(t!("本窗口没有记录判定依据", "no evidence recorded for this window")).size(12.0).color(p.text_muted));
+        ui.label(
+            RichText::new(t!(
+                "本窗口没有记录判定依据",
+                "no evidence recorded for this window"
+            ))
+            .size(12.0)
+            .color(p.text_muted),
+        );
     }
     for e in &r.evidence {
         ui.label(RichText::new(e.trim()).size(12.0).color(p.text));
@@ -977,10 +1190,17 @@ fn processes(ui: &mut Ui, p: &Palette, a: &mut App) {
         // The search matches against the English rule id as well as the name and the path, so the
         // hint says what a user can type, not what the columns are called.
         let hint = t!("进程名、路径或规则", "name, path or rule");
-        ui.add_sized([300.0, 30.0], TextEdit::singleline(&mut a.filter).hint_text(format!("{}  {hint}", glyph::SEARCH)));
+        ui.add_sized(
+            [300.0, 30.0],
+            TextEdit::singleline(&mut a.filter).hint_text(format!("{}  {hint}", glyph::SEARCH)),
+        );
         ui.checkbox(&mut a.show_all, t!("显示静默进程", "show quiet processes"));
         let rows = a.panel.rows.len();
-        ui.label(RichText::new(t!("共 {rows} 行", "{rows} row(s)")).size(12.0).color(p.text_muted));
+        ui.label(
+            RichText::new(t!("共 {rows} 行", "{rows} row(s)"))
+                .size(12.0)
+                .color(p.text_muted),
+        );
     });
     ui.add_space(4.0);
     head(
@@ -996,7 +1216,7 @@ fn processes(ui: &mut Ui, p: &Palette, a: &mut App) {
             t!("等级", "level"),
             t!("动作", "action"),
             t!("TCP 对端", "tcp peers"),
-            t!("UDP 对端", "udp peers"),
+            t!("UDP 端点", "udp socks"),
             t!("规则", "rule"),
         ],
     );
@@ -1019,37 +1239,77 @@ fn processes(ui: &mut Ui, p: &Palette, a: &mut App) {
     let mut picked: Option<u32> = None;
     // The table would otherwise swallow the whole viewport and push the evidence card below it.
     let rows_h = (ui.available_height() - 240.0).max(180.0);
-    ScrollArea::vertical().auto_shrink([false, false]).max_height(rows_h).show(ui, |ui| {
-        for r in rows {
-            let resp = row(ui, p, &cols, a.selected == Some(r.pid), |ui, i| match i {
-                0 => ui.label(RichText::new(r.pid.to_string()).size(11.5).color(p.text_muted)),
-                1 => ui.label(RichText::new(trunc(&r.name, 28)).size(12.5).color(p.text)),
-                2 => ui.label(RichText::new(human_rate(r.up)).size(12.5).strong().color(p.text)),
-                // Down is context, not a signal: a PCDN node pushes bytes, a client pulls them.
-                3 => ui.label(RichText::new(human_rate(r.down)).size(12.5).color(p.text_secondary)),
-                4 => ui.label(RichText::new(r.score.to_string()).size(12.5).color(p.text_secondary)),
-                5 => ui.label(RichText::new(i18n::level(r.level)).size(12.0).color(level_color(r.level, p))),
-                6 => {
-                    // The spare reason is a policy key on the row, so it goes through the same map
-                    // the status bar and `guard` use.
-                    let txt = match r.spared {
-                        Some(s) => {
-                            let reason = i18n::spared(s);
-                            t!("已放行 · {reason}", "spared · {reason}")
-                        }
-                        None => r.action.as_label().to_owned(),
-                    };
-                    ui.label(RichText::new(txt).size(12.0).color(action_color(r.action, p)))
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .max_height(rows_h)
+        .show(ui, |ui| {
+            for r in rows {
+                let resp = row(ui, p, &cols, a.selected == Some(r.pid), |ui, i| match i {
+                    0 => ui.label(
+                        RichText::new(r.pid.to_string())
+                            .size(11.5)
+                            .color(p.text_muted),
+                    ),
+                    1 => ui.label(RichText::new(trunc(&r.name, 28)).size(12.5).color(p.text)),
+                    2 => ui.label(
+                        RichText::new(human_rate(r.up))
+                            .size(12.5)
+                            .strong()
+                            .color(p.text),
+                    ),
+                    // Down is context, not a signal: a PCDN node pushes bytes, a client pulls them.
+                    3 => ui.label(
+                        RichText::new(human_rate(r.down))
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    ),
+                    4 => ui.label(
+                        RichText::new(r.score.to_string())
+                            .size(12.5)
+                            .color(p.text_secondary),
+                    ),
+                    5 => ui.label(
+                        RichText::new(i18n::level(r.level))
+                            .size(12.0)
+                            .color(level_color(r.level, p)),
+                    ),
+                    6 => {
+                        // The spare reason is a policy key on the row, so it goes through the same map
+                        // the status bar and `guard` use.
+                        let txt = match r.spared {
+                            Some(s) => {
+                                let reason = i18n::spared(s);
+                                t!("已放行 · {reason}", "spared · {reason}")
+                            }
+                            None => r.action.as_label().to_owned(),
+                        };
+                        ui.label(
+                            RichText::new(txt)
+                                .size(12.0)
+                                .color(action_color(r.action, p)),
+                        )
+                    }
+                    7 => ui.label(
+                        RichText::new(r.tcp_peers.to_string())
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    ),
+                    8 => ui.label(
+                        RichText::new(r.udp_fanout.to_string())
+                            .size(12.0)
+                            .color(p.text_secondary),
+                    ),
+                    _ => ui.label(
+                        RichText::new(r.rule.clone().unwrap_or_else(|| "—".into()))
+                            .size(11.5)
+                            .color(p.text_muted),
+                    ),
+                });
+                if resp.clicked() {
+                    picked = Some(r.pid);
                 }
-                7 => ui.label(RichText::new(r.tcp_peers.to_string()).size(12.0).color(p.text_secondary)),
-                8 => ui.label(RichText::new(r.udp_peers.to_string()).size(12.0).color(p.text_secondary)),
-                _ => ui.label(RichText::new(r.rule.clone().unwrap_or_else(|| "—".into())).size(11.5).color(p.text_muted)),
-            });
-            if resp.clicked() {
-                picked = Some(r.pid);
             }
-        }
-    });
+        });
     if let Some(pid) = picked {
         a.selected = Some(pid);
     }
@@ -1061,11 +1321,20 @@ fn processes(ui: &mut Ui, p: &Palette, a: &mut App) {
     // The evidence block is longer than the space left under the table, so it scrolls inside its
     // own card instead of running off behind the status bar.
     let ev_h = (ui.available_height() - 56.0).max(120.0);
-    card(ui, p, &t!("判定依据", "evidence behind the verdict"), w, |ui| {
-        ScrollArea::vertical().auto_shrink([false, false]).max_height(ev_h).show(ui, |ui| {
-            evidence(ui, p, sel, &panel);
-        });
-    });
+    card(
+        ui,
+        p,
+        &t!("判定依据", "evidence behind the verdict"),
+        w,
+        |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .max_height(ev_h)
+                .show(ui, |ui| {
+                    evidence(ui, p, sel, &panel);
+                });
+        },
+    );
 }
 
 // ---------------------------------------------------------------- endpoints
@@ -1073,70 +1342,88 @@ fn processes(ui: &mut Ui, p: &Palette, a: &mut App) {
 fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
     let panel = a.panel.clone();
     let w = ui.available_width();
-    card(ui, p, &t!("已截断的域名", "sinkholed endpoints"), w, |ui| {
-        if panel.sunk.is_empty() {
-            let idle = if panel.sinkhole_open {
-                t!(
-                    "还没有截断任何域名 —— 需要先有一个家族达到「可疑」",
-                    "no endpoint cut yet — a family has to reach suspect first"
-                )
-            } else {
-                t!(
+    card(
+        ui,
+        p,
+        &t!("已截断的域名", "sinkholed endpoints"),
+        w,
+        |ui| {
+            if panel.sunk.is_empty() {
+                let idle = if panel.sinkhole_open {
+                    t!(
+                        "还没有截断任何域名 —— 需要先有一个家族达到「可疑」",
+                        "no endpoint cut yet — a family has to reach suspect first"
+                    )
+                } else {
+                    t!(
                     "域名截断已关闭：需要硬阻断模式，并在配置中开启 sinkhole_domains",
                     "endpoint sinkholing is off: it needs hard-block mode and sinkhole_domains in the config"
                 )
-            };
-            ui.label(RichText::new(idle).size(12.0).color(p.text_muted));
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                for d in &panel.sunk {
-                    Frame::new()
-                        .fill(p.input)
-                        .stroke(Stroke::new(1.0, p.stroke))
-                        .corner_radius(theme::R_CONTROL)
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            // The domain and the sinkhole address are data, not chrome.
-                            ui.label(RichText::new(format!("{d} → 0.0.0.0")).size(12.0).color(p.caution));
-                        });
-                }
-            });
-        }
-    });
+                };
+                ui.label(RichText::new(idle).size(12.0).color(p.text_muted));
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    for d in &panel.sunk {
+                        Frame::new()
+                            .fill(p.input)
+                            .stroke(Stroke::new(1.0, p.stroke))
+                            .corner_radius(theme::R_CONTROL)
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                // The domain and the sinkhole address are data, not chrome.
+                                ui.label(
+                                    RichText::new(format!("{d} → 0.0.0.0"))
+                                        .size(12.0)
+                                        .color(p.caution),
+                                );
+                            });
+                    }
+                });
+            }
+        },
+    );
 
     ui.add_space(12.0);
     let w = ui.available_width();
-    card(ui, p, &t!("手动截断域名", "cut an endpoint by hand"), w, |ui| {
-        ui.horizontal(|ui| {
-            ui.add_sized(
-                [440.0, 30.0],
-                TextEdit::singleline(&mut a.endpoint_input).hint_text(t!(
-                    "pcdn.example.com、node.example.cn —— 用逗号或空格分隔",
-                    "pcdn.example.com, node.example.cn — comma or space separated"
-                )),
-            );
-            if ui
-                .add_sized([140.0, 30.0], Button::new(t!("写入 hosts", "Add to hosts")))
-                .clicked()
-            {
-                let doms: Vec<String> = a
-                    .endpoint_input
-                    .split([',', ' ', '\n', ';'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_lowercase())
-                    .collect();
-                if doms.is_empty() {
-                    a.toast = Some((t!("没有需要截断的域名", "nothing to cut"), Kind::Fail));
-                } else {
-                    let n = doms.len();
-                    a.toast = Some((t!("正在截断 {n} 个域名", "cutting {n} endpoint(s)"), Kind::Sink));
-                    a.ask(Cmd::CutEndpoints(doms));
-                    a.endpoint_input.clear();
+    card(
+        ui,
+        p,
+        &t!("手动截断域名", "cut an endpoint by hand"),
+        w,
+        |ui| {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [440.0, 30.0],
+                    TextEdit::singleline(&mut a.endpoint_input).hint_text(t!(
+                        "pcdn.example.com、node.example.cn —— 用逗号或空格分隔",
+                        "pcdn.example.com, node.example.cn — comma or space separated"
+                    )),
+                );
+                if ui
+                    .add_sized([140.0, 30.0], Button::new(t!("写入 hosts", "Add to hosts")))
+                    .clicked()
+                {
+                    let doms: Vec<String> = a
+                        .endpoint_input
+                        .split([',', ' ', '\n', ';'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_lowercase())
+                        .collect();
+                    if doms.is_empty() {
+                        a.toast = Some((t!("没有需要截断的域名", "nothing to cut"), Kind::Fail));
+                    } else {
+                        let n = doms.len();
+                        a.toast = Some((
+                            t!("正在截断 {n} 个域名", "cutting {n} endpoint(s)"),
+                            Kind::Sink,
+                        ));
+                        a.ask(Cmd::CutEndpoints(doms));
+                        a.endpoint_input.clear();
+                    }
                 }
-            }
-        });
-        ui.label(
+            });
+            ui.label(
             RichText::new(t!(
                 "与判定走的是同一段代码：hosts 里只有一个区块，恢复时逐字节还原。通配域名（如 \
                  “*.szbdyd.com”）需要 DNS 层拦截 —— hosts 只能写主域名。",
@@ -1147,12 +1434,18 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
             .size(11.5)
             .color(p.text_muted),
         );
-    });
+        },
+    );
 
     ui.add_space(12.0);
     let w = ui.available_width();
-    card(ui, p, &t!("截断意味着什么", "what the cut means"), w, |ui| {
-        ui.label(
+    card(
+        ui,
+        p,
+        &t!("截断意味着什么", "what the cut means"),
+        w,
+        |ui| {
+            ui.label(
             RichText::new(t!(
                 "Windows 解析器先读 hosts 再查 DNS，所以即使 TUN 网卡下发的是假地址，被截断的域名也答不出来。\\\
                  视频会退回 CDN 分发，只有 P2P 上行会停下来。恢复会删掉整个区块，包括上一次运行留下的条目。",
@@ -1164,7 +1457,8 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
             .size(12.5)
             .color(p.text_secondary),
         );
-    });
+        },
+    );
 }
 
 // ---------------------------------------------------------------- timeline
@@ -1173,7 +1467,11 @@ fn timeline(ui: &mut Ui, p: &Palette, a: &mut App) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut a.autoscroll, t!("跟随最新", "follow"));
         let n = a.log.len();
-        ui.label(RichText::new(t!("共 {n} 条", "{n} line(s)")).size(12.0).color(p.text_muted));
+        ui.label(
+            RichText::new(t!("共 {n} 条", "{n} line(s)"))
+                .size(12.0)
+                .color(p.text_muted),
+        );
     });
     ui.add_space(4.0);
     let log: Vec<Entry> = a.log.iter().cloned().collect();
@@ -1189,8 +1487,17 @@ fn timeline(ui: &mut Ui, p: &Palette, a: &mut App) {
                     Kind::Pulse => p.text_secondary,
                     Kind::Info => p.text_muted,
                 };
-                let prefix = if e.kind == Kind::Pulse { String::new() } else { format!("{:>6.0}s  ", e.t) };
-                ui.label(RichText::new(format!("{prefix}{}", e.text)).monospace().size(12.0).color(col));
+                let prefix = if e.kind == Kind::Pulse {
+                    String::new()
+                } else {
+                    format!("{:>6.0}s  ", e.t)
+                };
+                ui.label(
+                    RichText::new(format!("{prefix}{}", e.text))
+                        .monospace()
+                        .size(12.0)
+                        .color(col),
+                );
             }
         });
 }
@@ -1199,12 +1506,19 @@ fn timeline(ui: &mut Ui, p: &Palette, a: &mut App) {
 
 fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
     let panel = a.panel.clone();
+    // The pressed mode, not the panel's: the two differ for a frame or two, and a second click in
+    // that gap would otherwise compare against the stale one and be swallowed.
+    let mode = a.mode();
     let w = ui.available_width();
     card(ui, p, &t!("执行到哪一步", "how far to go"), w, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(t!("模式", "mode")).size(12.5).color(p.text_secondary));
+            ui.label(
+                RichText::new(t!("模式", "mode"))
+                    .size(12.5)
+                    .color(p.text_secondary),
+            );
             for m in [Mode::Observe, Mode::SoftLimit, Mode::HardBlock] {
-                if ui.selectable_label(panel.mode == m, m.as_label()).clicked() && panel.mode != m {
+                if ui.selectable_label(mode == m, m.as_label()).clicked() && mode != m {
                     a.ask(Cmd::Mode(m));
                 }
             }
@@ -1257,78 +1571,88 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
 
     ui.add_space(12.0);
     let w = ui.available_width();
-    card(ui, p, &t!("测量与克制", "measurement and restraint"), w, |ui| {
-        // egui paints a slider rail with the shared inactive control fill, which on this palette
-        // is the card colour, so the track would be invisible. Scoped to this card so the
-        // buttons everywhere else keep Fluent's flat fill.
-        ui.style_mut().spacing.slider_rail_height = 4.0;
-        let v = ui.visuals_mut();
-        v.widgets.inactive.bg_fill = p.track;
-        v.slider_trailing_fill = true;
-        v.selection.bg_fill = theme::tint(p.accent, 0.85);
+    card(
+        ui,
+        p,
+        &t!("测量与克制", "measurement and restraint"),
+        w,
+        |ui| {
+            // egui paints a slider rail with the shared inactive control fill, which on this palette
+            // is the card colour, so the track would be invisible. Scoped to this card so the
+            // buttons everywhere else keep Fluent's flat fill.
+            ui.style_mut().spacing.slider_rail_height = 4.0;
+            let v = ui.visuals_mut();
+            v.widgets.inactive.bg_fill = p.track;
+            v.slider_trailing_fill = true;
+            v.selection.bg_fill = theme::tint(p.accent, 0.85);
 
-        slid(
-            ui,
-            &mut a.drag.interval,
-            &mut a.waiting,
-            panel.interval as f32,
-            |v| {
-                egui::Slider::new(v, 2.0..=30.0)
-                    .text(t!("采样窗口", "window"))
-                    .suffix(ts!(" 秒", " s"))
-            },
-            |v| Cmd::Interval(v as f64),
-            &a.tx,
-        );
-        // The panel stores bytes/second; the rail is labelled in megabits, so both directions of
-        // the conversion live here rather than in a suffix that would lie about the number.
-        slid(
-            ui,
-            &mut a.drag.floor,
-            &mut a.waiting,
-            (panel.floor_bps * 8.0 / 1e6) as f32,
-            |v| {
-                egui::Slider::new(v, 0.4..=400.0)
-                    .logarithmic(true)
-                    .max_decimals(1)
-                    .text(t!("低于此值忽略", "ignore below"))
-                    .suffix(" Mbps")
-            },
-            |v| Cmd::Floor(v as f64 * 1e6 / 8.0),
-            &a.tx,
-        );
-        // The same threshold in the unit the rest of the panel counts in. Megabits on the rail and
-        // KiB/s everywhere else read as two different numbers otherwise; this one tracks the handle
-        // while it moves, so it never quotes a value the engine is not about to get.
-        let held = a.drag.floor.unwrap_or((panel.floor_bps * 8.0 / 1e6) as f32) as f64;
-        let floor = human_rate(held * 1e6 / 8.0);
-        ui.label(
-            RichText::new(t!("当前阈值约合 {floor} 上行", "the rail is about {floor} upload"))
+            slid(
+                ui,
+                &mut a.drag.interval,
+                &mut a.waiting,
+                panel.interval as f32,
+                |v| {
+                    egui::Slider::new(v, 2.0..=30.0)
+                        .text(t!("采样窗口", "window"))
+                        .suffix(ts!(" 秒", " s"))
+                },
+                |v| Cmd::Interval(v as f64),
+                &a.tx,
+            );
+            // The panel stores bytes/second; the rail is labelled in megabits, so both directions of
+            // the conversion live here rather than in a suffix that would lie about the number.
+            slid(
+                ui,
+                &mut a.drag.floor,
+                &mut a.waiting,
+                (panel.floor_bps * 8.0 / 1e6) as f32,
+                |v| {
+                    egui::Slider::new(v, 0.4..=400.0)
+                        .logarithmic(true)
+                        .max_decimals(1)
+                        .text(t!("低于此值忽略", "ignore below"))
+                        .suffix(" Mbps")
+                },
+                |v| Cmd::Floor(v as f64 * 1e6 / 8.0),
+                &a.tx,
+            );
+            // The same threshold in the unit the rest of the panel counts in. Megabits on the rail and
+            // KiB/s everywhere else read as two different numbers otherwise; this one tracks the handle
+            // while it moves, so it never quotes a value the engine is not about to get.
+            let held = a.drag.floor.unwrap_or((panel.floor_bps * 8.0 / 1e6) as f32) as f64;
+            let floor = human_rate(held * 1e6 / 8.0);
+            ui.label(
+                RichText::new(t!(
+                    "当前阈值约合 {floor} 上行",
+                    "the rail is about {floor} upload"
+                ))
                 .size(11.0)
                 .color(p.text_muted),
-        );
-        slid(
-            ui,
-            &mut a.drag.max,
-            &mut a.waiting,
-            panel.max_actions as i32,
-            |v| egui::Slider::new(v, 0..=16).text(t!("同时处置上限", "simultaneous actions")),
-            |v| Cmd::MaxActions(v.max(0) as usize),
-            &a.tx,
-        );
-        slid(
-            ui,
-            &mut a.drag.release,
-            &mut a.waiting,
-            panel.release_windows as i32,
-            |v| {
-                egui::Slider::new(v, 1..=24)
-                    .text(t!("连续多少个安静窗口后解除限速", "clean windows before a throttle lifts"))
-            },
-            |v| Cmd::ReleaseWindows(v.max(1) as u32),
-            &a.tx,
-        );
-        ui.label(
+            );
+            slid(
+                ui,
+                &mut a.drag.max,
+                &mut a.waiting,
+                panel.max_actions as i32,
+                |v| egui::Slider::new(v, 0..=16).text(t!("同时处置上限", "simultaneous actions")),
+                |v| Cmd::MaxActions(v.max(0) as usize),
+                &a.tx,
+            );
+            slid(
+                ui,
+                &mut a.drag.release,
+                &mut a.waiting,
+                panel.release_windows as i32,
+                |v| {
+                    egui::Slider::new(v, 1..=24).text(t!(
+                        "连续多少个安静窗口后解除限速",
+                        "clean windows before a throttle lifts"
+                    ))
+                },
+                |v| Cmd::ReleaseWindows(v.max(1) as u32),
+                &a.tx,
+            );
+            ui.label(
             RichText::new(t!(
                 "突发型客户端在短窗口里会说谎；撑过连续窗口的才是持续上传者。硬封断不会自动解除 —— 只有恢复能把它带回来。",
                 "short windows lie about bursty clients; the streak is what carries a sustained uploader \
@@ -1337,21 +1661,59 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
             .size(11.5)
             .color(p.text_muted),
         );
-    });
+        },
+    );
 
     ui.add_space(12.0);
     let w = ui.available_width();
     card(ui, p, &t!("配置文件", "config file"), w, |ui| {
         let path = Config::default_path().unwrap_or_else(|| PathBuf::from("config.json"));
-        ui.label(RichText::new(path.display().to_string()).size(12.0).color(p.text_secondary));
+        ui.label(
+            RichText::new(path.display().to_string())
+                .size(12.0)
+                .color(p.text_secondary),
+        );
+        // The rehearsal flag is not a config field, so nothing in the written file says the next
+        // launch only reports: saving `hard-block` from a dry run arms it. The first press says so
+        // and a second one on the same path, within a minute, is what writes.
+        let armed = a
+            .confirm_save
+            .as_ref()
+            .is_some_and(|(p, t)| *p == path && t.elapsed() < Duration::from_secs(60));
+        let warns = panel.dry && mode != Mode::Observe;
+        let going = mode.as_label();
         ui.horizontal(|ui| {
+            let label = if warns && !armed {
+                t!("写入当前设置", "Write current settings")
+            } else {
+                t!("确认写入设置", "Confirm write")
+            };
             if ui
-                .add_sized([186.0, 30.0], Button::new(t!("写入当前设置", "Write current settings")))
+                .add_sized([186.0, 30.0], Button::new(label))
+                .on_hover_text(t!(
+                    "由引擎写出当前运行的配置，包括模式、窗口与阈值",
+                    "writes the running config: mode, window and thresholds"
+                ))
                 .clicked()
             {
-                a.ask(Cmd::SaveConfig(path.clone()));
                 let p = path.display().to_string();
-                a.toast = Some((t!("已请求引擎保存到 {p}", "asked the engine to save {p}"), Kind::Info));
+                if warns && !armed {
+                    a.confirm_save = Some((path.clone(), std::time::Instant::now()));
+                    a.toast = Some((
+                        t!(
+                            "当前处于演练：这个文件保存后，下次启动会直接执行 {going}。再按一次确认写入。",
+                            "this run is dry: the file would enforce {going} on the next launch. press again to confirm."
+                        ),
+                        Kind::Fail,
+                    ));
+                } else {
+                    a.confirm_save = None;
+                    a.ask(Cmd::SaveConfig(path.clone()));
+                    a.toast = Some((
+                        t!("已请求引擎保存到 {p}", "asked the engine to save {p}"),
+                        Kind::Info,
+                    ));
+                }
             }
             ui.label(
                 RichText::new(t!(
@@ -1362,6 +1724,16 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
                 .color(p.text_muted),
             );
         });
+        if warns {
+            ui.label(
+                RichText::new(t!(
+                    "注意：演练状态不会写入配置 —— 保存的模式在下次启动时即生效。",
+                    "note: the dry-run flag is not saved — the mode in this file takes effect at the next start."
+                ))
+                .size(11.5)
+                .color(p.caution),
+            );
+        }
     });
 }
 
@@ -1438,10 +1810,17 @@ fn row(
     let bottom = ui.cursor().min.y.max(rect.max.y);
     let full = Rect::from_min_max(rect.min, pos2(rect.max.x, bottom));
     if selected {
-        ui.painter().rect_stroke(full, 4, Stroke::new(1.0, p.accent), egui::StrokeKind::Middle);
+        ui.painter().rect_stroke(
+            full,
+            4,
+            Stroke::new(1.0, p.accent),
+            egui::StrokeKind::Middle,
+        );
     }
     // Salting the enclosing Ui's id, so the same row position in two tables stays two widgets.
-    let id = ui.scope_id().with(("row", full.min.y as i32, full.min.x as i32));
+    let id = ui
+        .scope_id()
+        .with(("row", full.min.y as i32, full.min.x as i32));
     ui.interact(full, id, Sense::click())
 }
 

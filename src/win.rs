@@ -8,9 +8,7 @@ pub fn human_bytes(mut b: f64) -> String {
         u += 1;
     }
     let mut s = String::new();
-    if u == 0 {
-        write!(&mut s, "{b:.0} {}", UNITS[u]).unwrap();
-    } else if b >= 100.0 {
+    if u == 0 || b >= 100.0 {
         write!(&mut s, "{b:.0} {}", UNITS[u]).unwrap();
     } else {
         write!(&mut s, "{b:.1} {}", UNITS[u]).unwrap();
@@ -134,6 +132,193 @@ impl Drop for ConsoleUtf8 {
             let _ = unsafe { SetConsoleOutputCP(prev) };
         }
     }
+}
+
+/// Whether a pid still names a running process.
+///
+/// Lock files and persisted undo records both name a pid, and a pid outlives its process, so
+/// "is the holder still there" has to be asked of the OS rather than assumed from the record.
+pub fn pid_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return false;
+    };
+    let mut code = 0u32;
+    let ok = unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE;
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    ok
+}
+
+/// Whether this process runs with an elevated token.
+///
+/// Distinct from "can read the interface counters" and from "can open the filter engine": UAC can be
+/// off, the guest account can be an administrator, and `MIB_IF_ROW2` needs a different right again.
+/// A status line that conflates them tells the operator nothing about why a lever is unavailable, so
+/// every caller reports the capability it actually tested and this one answers the token question.
+/// `Some(false)` means the OS said so; `None` means the question could not be asked.
+pub fn elevated() -> Option<bool> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut token = windows::Win32::Foundation::HANDLE::default();
+    // SAFETY: `token` is a writable out-parameter for a handle we own, and the query below passes a
+    // correctly sized `TOKEN_ELEVATION` with its own length.
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        ok.then_some(elev.TokenIsElevated != 0)
+    }
+}
+
+/// A cooperative cross-process lock: one sidecar file per protected file, containing the holder's
+/// pid.
+///
+/// Written files here are read-modify-write over a whole document (hosts, `state.json`), which no
+/// std API makes atomic across processes: two `block --domain` commands can both read the old
+/// bytes and the second write silently drops the first domain. The lock serialises our own
+/// writers; the pid inside makes a lock left by a killed run reclaimable instead of a permanent
+/// refusal to touch the file. It is not advisory-safe against third parties — nothing on a plain
+/// file is — so the writers also re-read before committing.
+pub struct FileLock {
+    path: std::path::PathBuf,
+}
+
+impl FileLock {
+    /// Take the lock that guards `target`, waiting up to `wait` for a live holder.
+    pub fn acquire(
+        target: &std::path::Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<FileLock> {
+        use std::io::Write as _;
+        use std::time::Instant;
+        let path = Self::path(target);
+        let deadline = Instant::now() + wait;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    let _ = f.write_all(std::process::id().to_string().as_bytes());
+                    let _ = f.sync_all();
+                    return Ok(FileLock { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let holder = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|t| t.trim().parse::<u32>().ok());
+                    match holder {
+                        Some(pid) if pid == std::process::id() => {
+                            // Same process, second thread: the OS cannot tell that from a live
+                            // foreign holder, and waiting would only burn the timeout.
+                            anyhow::bail!(
+                                "{}: {}",
+                                target.display(),
+                                t!(
+                                    "本进程已在编辑该文件，请串行执行",
+                                    "this process is already editing it; one writer at a time"
+                                )
+                            )
+                        }
+                        // A lock from a killed or crashed run: its pid is gone, so the file is
+                        // ours to take rather than stranded.
+                        Some(pid) if !pid_alive(pid) => {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        _ => {
+                            if Instant::now() >= deadline {
+                                let who = match holder {
+                                    Some(pid) => t!("进程 {pid}", "process {pid}"),
+                                    None => t!("另一个进程", "another process"),
+                                };
+                                anyhow::bail!(
+                                    "{}: {}",
+                                    target.display(),
+                                    t!(
+                                        "{who} 正在编辑该文件，请等待其完成后重试",
+                                        "{who} is editing it; wait for it to finish and re-run"
+                                    )
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                    }
+                }
+                Err(e) => anyhow::bail!("{}: {e}", path.display()),
+            }
+        }
+    }
+
+    /// The sidecar that stands in for a lock on `target`. Only the tests need to reach it — to
+    /// forge a holder that never existed — so it stays out of the shipped binary.
+    #[cfg(test)]
+    pub fn sidecar(target: &std::path::Path) -> std::path::PathBuf {
+        Self::path(target)
+    }
+
+    fn path(target: &std::path::Path) -> std::path::PathBuf {
+        let mut name = target
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "pcdn-guard".into());
+        name.push_str(".pcdn-guard.lock");
+        target.with_file_name(name)
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Write `bytes` where `target` lives, then move it into place.
+///
+/// `File::create` truncates first, so a crash or a full disk between the truncate and the last byte
+/// leaves the operator with an empty file where their undo record was. Same-directory rename is
+/// atomic enough here: a reader sees either the old document or the new one. The temp name is
+/// derived from the target so two protected files never share one staging spot.
+pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "pcdn-guard".into());
+    name.push_str(".pcdn-guard.new");
+    let tmp = target.with_file_name(name);
+    let wrote = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, target)
+    })();
+    if wrote.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    wrote
 }
 
 pub fn win_err(code: u32) -> String {

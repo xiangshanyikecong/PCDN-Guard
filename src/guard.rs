@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use serde::Serialize;
 
 use crate::collect::procs;
@@ -15,6 +16,15 @@ use crate::rules::{Registry, Tier};
 use crate::score::{Action, Judge, Level, Mode};
 use crate::win::{self, human_rate};
 
+/// One sampled process instance: the number plus the stamp that says *which* process held it when
+/// the bytes were counted. A pid alone is not an identity — it outlives its process, and an action
+/// taken on the heir punishes something we never measured.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Seen {
+    pid: u32,
+    created: u64,
+}
+
 /// One enforcement target. A WFP app-id filter keys on the image path, so that is the
 /// map key; throttling is per-pid, so the live pids ride along.
 #[derive(Default)]
@@ -23,16 +33,17 @@ struct Track {
     want: Action,
     applied: Action,
     calm: u32,
-    pids: Vec<u32>,
-    /// pid plus the priority class it had before we touched it, so release is exact.
-    throttled: Vec<(u32, u32)>,
+    pids: Vec<Seen>,
+    /// The instances we softened, each with the priority class it had before we touched it,
+    /// so a release is exact and can refuse a pid that changed hands in between.
+    throttled: Vec<throttle::Target>,
     score: u16,
     evidence: Vec<String>,
 }
 
 struct Want {
     action: Action,
-    pids: Vec<u32>,
+    pids: Vec<Seen>,
     score: u16,
     name: String,
     evidence: Vec<String>,
@@ -52,15 +63,32 @@ struct LogLine {
 /// What we left behind, so `unblock-all` can undo throttling after a crash that skipped
 /// the in-memory state. WFP filters describe themselves, so `blocked` is for reporting.
 #[derive(Serialize, serde::Deserialize, Default)]
-struct StateFile {
-    /// pid plus the priority class to restore.
-    throttled: Vec<(u32, u32)>,
+pub struct StateFile {
+    /// Every softened instance, with its stamp and original class.
+    pub throttled: Vec<throttle::Target>,
     /// Every image we installed WFP filters for, either kind: a datagram cut and a full block
     /// undo through the same sweep, so one list keeps `unblock-all`'s report honest.
-    blocked: Vec<String>,
+    pub blocked: Vec<String>,
     /// Endpoints this run put in the hosts region, for reporting only: `unblock-all` clears
     /// the region itself, which also removes entries another process or run added.
-    hosts: Vec<String>,
+    pub hosts: Vec<String>,
+    /// The addresses a `block --domain` pinned in WFP, per domain.
+    #[serde(default)]
+    pub pins: Vec<Pin>,
+}
+
+/// One address pin, recorded at install time so `unblock --domain` can lift exactly it.
+///
+/// The undo cannot re-resolve: the point of the block is that the name may no longer answer (or
+/// may answer with something else entirely once hosts points it at 127.0.0.1), and a pin that is
+/// not recorded is a persistent filter with no name to remove it by — `--no-hosts` blocks would be
+/// `wf.msc`-only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct Pin {
+    pub domain: String,
+    pub ip: String,
+    pub port: Option<u16>,
+    pub proto: Option<u8>,
 }
 
 /// Why a line was emitted, so a graphical front end can colour it without re-parsing text and
@@ -92,7 +120,7 @@ pub struct Acted {
     pub applied: Action,
     pub calm: u32,
     pub pids: Vec<u32>,
-    pub throttled: Vec<(u32, u32)>,
+    pub throttled: Vec<throttle::Target>,
     pub score: u16,
     pub evidence: Vec<String>,
 }
@@ -112,7 +140,7 @@ pub struct ProcRow {
     pub rule: Option<String>,
     pub family: Option<String>,
     pub tcp_peers: usize,
-    pub udp_peers: usize,
+    pub udp_fanout: usize,
     pub tcp_est: usize,
     pub tcp_listen: usize,
     /// Which policy floor protected this process, so a spared call is visible, not silent.
@@ -161,6 +189,20 @@ pub struct Engine {
     // Endpoints we already sinkholed this run, and whether the attempt is even open: hosts is
     // a system file, so one refusal is enough to stop asking every window.
     sunk: HashSet<String>,
+    /// Endpoints a dry run only *pretended* to cut. Kept apart from `sunk` on purpose: a preview
+    /// that lands in the applied set suppresses the real write once the operator turns the dry
+    /// flag off, and it shows up in `status` as a cut that never happened.
+    preview: HashSet<String>,
+    // Keys this run has acted on, so `flush_state` may rewrite them and must not touch the rest:
+    // a second guard instance or a `block` from another shell owns records this engine has never
+    // seen, and rebuilding the file from tracks alone deletes their only undo.
+    own_pids: HashSet<u32>,
+    own_images: HashSet<String>,
+    own_hosts: HashSet<String>,
+    /// Images the operator lifted by hand. The scorer would otherwise reach the same verdict in
+    /// the next window and reinstall what was just released, which turns "Restore all" into a
+    /// one-window pause. The hold ends when the image's own verdict clears or the mode changes.
+    released: HashSet<String>,
     sinkhole_closed: Option<String>,
     n: u32,
     // The per-window line is throttled, so keep the run-wide tally: a short run of the
@@ -173,12 +215,20 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(cfg: Config, dry: bool) -> anyhow::Result<Self> {
+    pub fn start(mut cfg: Config, dry: bool) -> anyhow::Result<Self> {
+        // The GUI builds its config from live panel numbers, so the window is checked here as well
+        // as on the CLI paths: this is the last point before a sampler thread starts sleeping on it.
+        cfg.check()?;
         let reg = match &cfg.rules {
             Some(p) => std::sync::Arc::new(
                 Registry::builtin()
                     .with_file(std::path::Path::new(p))
-                    .map_err(|e| anyhow::anyhow!("rules {p}: {e}"))?,
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
+                             null for the built-in registry"
+                        )
+                    })?,
             ),
             None => std::sync::Arc::new(Registry::builtin()),
         };
@@ -197,6 +247,11 @@ impl Engine {
             log,
             t0: Instant::now(),
             sunk: HashSet::new(),
+            preview: HashSet::new(),
+            own_pids: HashSet::new(),
+            own_images: HashSet::new(),
+            own_hosts: HashSet::new(),
+            released: HashSet::new(),
             sinkhole_closed: None,
             n: 0,
             spared_run: HashMap::new(),
@@ -224,6 +279,9 @@ impl Engine {
 
     pub fn set_mode(&mut self, m: Mode) {
         self.cfg.mode = m;
+        // A hand release speaks about the mode it was made in: lifting a throttle under
+        // soft-limit is not a promise to spare the same process once the operator asks for blocks.
+        self.released.clear();
         // Opening the engine is cheap and idempotent; doing it here means an operator who
         // elevated after launch still gets real blocks without restarting the run.
         if m == Mode::HardBlock && self.guard.is_none() {
@@ -234,7 +292,10 @@ impl Engine {
         let wfp = if self.guard.is_some() {
             ts!("筛选引擎已打开", "wfp open")
         } else {
-            ts!("筛选引擎不可用（需管理员）", "wfp unavailable (needs admin)")
+            ts!(
+                "筛选引擎不可用（需管理员）",
+                "wfp unavailable (needs admin)"
+            )
         };
         let endpoints = if self.sinkhole_open() {
             ts!("节点域名走 hosts", "endpoints via hosts")
@@ -243,7 +304,10 @@ impl Engine {
         };
         self.say(
             Kind::Info,
-            &t!("{mode} 模式 · {wfp} · {endpoints}", "mode → {mode} · {wfp} · {endpoints}"),
+            &t!(
+                "{mode} 模式 · {wfp} · {endpoints}",
+                "mode → {mode} · {wfp} · {endpoints}"
+            ),
         );
     }
 
@@ -280,10 +344,6 @@ impl Engine {
         );
     }
 
-    pub fn dry(&self) -> bool {
-        self.dry
-    }
-
     /// The run banner: `key=value` on purpose, in both languages. It is the one line a support
     /// report or a script greps, and the GUI's timeline shows it first — a Chinese operator
     /// reads the values, not the keys. `lang=` says which language the lines *below* it were
@@ -303,12 +363,31 @@ impl Engine {
         )
     }
 
+    /// A ledger write that failed is a throttle that cannot be undone later, so it is a line in
+    /// the log rather than an `let _ =`. Public because the panel persists on its own.
+    pub fn report_state(&mut self, r: anyhow::Result<()>) {
+        if let Err(e) = r {
+            let m = e.to_string();
+            self.say(
+                Kind::Fail,
+                &t!(
+                    "状态未写入 state.json：{m}",
+                    "state.json was not written: {m}"
+                ),
+            );
+        }
+    }
+
     fn sinkhole_open(&self) -> bool {
         self.cfg.sinkhole_domains && self.cfg.mode == Mode::HardBlock && hosts::path().is_some()
     }
 
     fn say(&mut self, kind: Kind, text: &str) {
-        self.lines.push(Line { t: self.t0.elapsed().as_secs_f64(), kind, text: text.into() });
+        self.lines.push(Line {
+            t: self.t0.elapsed().as_secs_f64(),
+            kind,
+            text: text.into(),
+        });
     }
 
     /// Lines the engine queued outside a window — a mode switch, a release, a language change.
@@ -329,9 +408,24 @@ impl Engine {
     /// until the sleep ended, which reads as a dead button rather than as a slow measurement.
     /// The sampler measures its own wall-clock span, so slicing the sleep does not skew rates.
     pub fn tick_now(&mut self) -> Vec<Line> {
+        let window = self.cfg.interval_secs;
+        self.tick_for(window)
+    }
+
+    /// `tick_now` for a caller that scheduled its own wait. The sampler divides by the wall-clock
+    /// span it measured, floored at half the window it was asked for, so a GUI window that was
+    /// planned at 60 s and is closed after an operator drops the slider to 5 s would otherwise
+    /// normalise a 60 s sample by 2.5 s and print a rate 24× too high.
+    pub fn tick_for(&mut self, window: f64) -> Vec<Line> {
         self.n += 1;
-        let snap = self.sampler.tick(self.cfg.interval_secs);
-        let alive: HashSet<u32> = procs::snapshot().keys().copied().collect();
+        let snap = self.sampler.tick(window);
+        // pid → creation stamp, not just a set of numbers: a track that keeps a pid whose process
+        // exited would carry a dead instance into its next action, and one whose holder changed
+        // hands would carry a live but unrelated one.
+        let alive: HashMap<u32, u64> = procs::snapshot()
+            .into_iter()
+            .map(|(pid, i)| (pid, i.created))
+            .collect();
         let sink_open = self.sinkhole_open();
         let verdicts = self.judge.evaluate(&snap, self.cfg.mode);
 
@@ -340,11 +434,20 @@ impl Engine {
         let mut rows: Vec<ProcRow> = Vec::with_capacity(snap.procs.len());
         let mut pending: Vec<String> = Vec::new();
         for (p, v) in &verdicts {
-            rows.push(row(p, v, self.cfg.leave_alone_reason(&p.name, &p.image)));
+            let spared_by = self.cfg.leave_alone_reason(&p.name, &p.image);
+            // A release the operator pressed holds this image back for the rest of the mode, and the
+            // row has to say why: a judged process with nothing happening to it otherwise reads as
+            // a broken control, not as a decision that was taken and honoured.
+            let held = self.released.contains(&p.image.to_lowercase());
+            let shown = match spared_by {
+                Some(r) => Some(r),
+                None if held => Some("released by hand"),
+                None => None,
+            };
+            rows.push(row(p, v, shown));
             if p.up() < self.cfg.min_up_bps {
                 continue;
             }
-            let spared_by = self.cfg.leave_alone_reason(&p.name, &p.image);
             // Worth naming even when the score alone would not have acted: "2 conferencing"
             // is the operator's proof that a live call was seen and deliberately skipped.
             if v.level >= Level::Suspect {
@@ -354,11 +457,15 @@ impl Engine {
             }
             // A report-only family is spared *because* its endpoints can be cut instead, so
             // this is checked before the action gate, not after it. An app the operator
-            // whitelist protects gets no endpoint cut either: `allow` means leave it alone.
-            if sink_open && spared_by.is_none() {
+            // whitelist protects gets no endpoint cut either: `allow` means leave it alone. And
+            // neither does one they just released by hand, or "restore" would last one window.
+            if sink_open && spared_by.is_none() && !held {
                 if let Some(doms) = endpoints_for(&self.reg, v) {
                     for d in doms {
-                        if !self.sunk.contains(d) && !pending.contains(d) {
+                        if !self.sunk.contains(d)
+                            && !self.preview.contains(d)
+                            && !pending.contains(d)
+                        {
                             pending.push(d.clone());
                         }
                     }
@@ -375,11 +482,17 @@ impl Engine {
             // closed, bytes still moving on TCP can only come from TCP, and the next rung is the
             // block. Only for a process a rule actually named — an unmatched one never gets cut
             // outright from a judge.
-            let cut_already = matches!(self.tracks.get(&key), Some(t) if t.applied == Action::CutUdp);
+            let cut_already =
+                matches!(self.tracks.get(&key), Some(t) if t.applied == Action::CutUdp);
             let tcp_still_loud = p.tcp_up >= (self.cfg.min_up_bps * 2.0).max(1_000_000.0);
             let mut act = v.action;
             let mut escalated = false;
-            if cut_already && act == Action::CutUdp && tcp_still_loud && v.rule.is_some() && v.tier == Tier::HardBlock {
+            if cut_already
+                && act == Action::CutUdp
+                && tcp_still_loud
+                && v.rule.is_some()
+                && v.tier == Tier::HardBlock
+            {
                 act = Action::Block;
                 escalated = true;
             }
@@ -402,8 +515,11 @@ impl Engine {
             }
             w.action = w.action.max(act);
             w.score = w.score.max(v.score);
-            if !w.pids.contains(&p.pid) {
-                w.pids.push(p.pid);
+            if !w.pids.iter().any(|s| s.pid == p.pid) {
+                w.pids.push(Seen {
+                    pid: p.pid,
+                    created: p.created,
+                });
             }
         }
         rows.sort_by(|a, b| b.up.total_cmp(&a.up));
@@ -420,34 +536,71 @@ impl Engine {
         for (image, w) in &wants {
             let t = self.tracks.entry(image.clone()).or_default();
             t.name.clone_from(&w.name);
-            t.want = w.action;
             t.score = w.score;
             t.evidence.clone_from(&w.evidence);
             t.pids.clone_from(&w.pids);
             t.calm = 0;
+            // Nothing installed and the operator said "restore": keep the judgement on the row,
+            // drop the intention. An effect that is still in place keeps its own want, so a release
+            // that failed halfway stays offered instead of being quietly re-applied over.
+            t.want = wanted(self.released.contains(image), w.action, t.applied);
         }
         for (image, t) in self.tracks.iter_mut() {
             if !wants.contains_key(image) {
                 t.want = Action::None;
+                // The verdict went quiet on its own, so the hold has nothing left to protect and
+                // a later flare-up is the operator's business again.
+                self.released.remove(image);
                 t.calm += 1;
-                t.pids.retain(|p| alive.contains(p));
+                t.pids.retain(|s| {
+                    alive
+                        .get(&s.pid)
+                        // A sample with no stamp (the process was unopenable while it was read) stays
+                        // on the list by number; `throttle::set` refuses the write unless it can
+                        // confirm the instance, so an unknown stamp is not an excuse to act.
+                        .is_some_and(|c| s.created == 0 || *c == s.created)
+                });
             }
         }
 
-        let active = self.tracks.values().filter(|t| t.applied != Action::None).count();
+        let active = self
+            .tracks
+            .values()
+            .filter(|t| t.applied != Action::None)
+            .count();
         let mut room = self.cfg.max_actions.saturating_sub(active);
         let mut todo: Vec<(String, Action)> = Vec::new();
         let mut capped: Vec<String> = Vec::new();
         for (image, t) in self.tracks.iter() {
-            if t.want <= t.applied {
+            // The cap counts images, not actions on them: escalating a datagram cut to a block, or
+            // catching up a pid that joined a process already throttled, changes no image from
+            // inactive to active and so needs no slot of its own. Charging it anyway froze the
+            // strongest offender at a weaker lever whenever the cap was tight.
+            let unthrottled = t.want == Action::Throttle
+                && t.applied == Action::Throttle
+                && t.pids.iter().any(|s| {
+                    // A record on the previous holder of this pid does not cover the instance the
+                    // sample just scored, so the new one is still owed its throttle.
+                    !t.throttled
+                        .iter()
+                        .any(|x| x.pid == s.pid && (s.created == 0 || x.created == s.created))
+                });
+            if t.want <= t.applied && !unthrottled {
                 continue;
             }
-            if room == 0 {
-                capped.push(format!("{}:{}", win::trunc(&t.name, 20), t.applied.as_label()));
+            let needs_slot = t.applied == Action::None;
+            if needs_slot && room == 0 {
+                capped.push(format!(
+                    "{}:{}",
+                    win::trunc(&t.name, 20),
+                    t.applied.as_label()
+                ));
                 continue;
             }
-            room -= 1;
-            todo.push((image.clone(), t.want));
+            if needs_slot {
+                room -= 1;
+            }
+            todo.push((image.clone(), t.want.max(t.applied)));
         }
         if !capped.is_empty() {
             let cap = self.cfg.max_actions;
@@ -461,29 +614,68 @@ impl Engine {
             );
         }
 
+        // Every key touched below becomes ours: `flush_state` rewrites it and leaves the rest of
+        // the file to whichever other writer put it there.
+        self.own_images.extend(todo.iter().map(|(i, _)| i.clone()));
+        let mut freed: Vec<u32> = Vec::new();
         for (image, want) in todo {
-            let Some(t) = self.tracks.get_mut(&image) else { continue };
-            let (name, pids, score, ev) = (t.name.clone(), t.pids.clone(), t.score, t.evidence.clone());
-            let (ok, note, done) = apply(self.guard.as_ref(), &image, &pids, &t.throttled, want, self.dry);
-            if !done.is_empty() {
-                for d in &done {
-                    if !t.throttled.iter().any(|(p, _)| *p == d.0) {
-                        t.throttled.push(*d);
-                    }
-                }
+            let Some(t) = self.tracks.get_mut(&image) else {
+                continue;
+            };
+            let (name, pids, score, ev) =
+                (t.name.clone(), t.pids.clone(), t.score, t.evidence.clone());
+            let (ok, note, held) = apply(
+                self.guard.as_ref(),
+                &image,
+                &pids,
+                &t.throttled,
+                want,
+                self.dry,
+            );
+            // The ledger comes back as the whole post-action truth, so it replaces the row and the
+            // shared file follows the difference: a record dropped without a release would outlive
+            // its own undo, and one added without a write would be lost to a crash.
+            let prev = std::mem::replace(&mut t.throttled, held);
+            let gone: Vec<u32> = prev
+                .iter()
+                .map(|p| p.pid)
+                .filter(|p| !t.throttled.iter().any(|h| h.pid == *p))
+                .collect();
+            let added: Vec<throttle::Target> = t
+                .throttled
+                .iter()
+                .copied()
+                .filter(|h| !prev.iter().any(|p| p.pid == h.pid))
+                .collect();
+            let mut ledger = Ok(());
+            if !gone.is_empty() {
+                ledger = forget_throttled(&gone);
+            }
+            if ledger.is_ok() && !added.is_empty() {
                 // Persist immediately: a guard killed by Ctrl-C must still be undoable.
-                record_throttled(&done);
+                ledger = record_throttled(&added);
             }
             if ok && !self.dry {
                 t.applied = want;
-                if want.needs_wfp() {
-                    // The filter is the whole point now; a leftover IDLE priority would only
-                    // confuse the next `status` reading.
-                    t.throttled.clear();
-                }
+            }
+            // Collected instead of marked inline: `t` still holds the tracks borrow here.
+            freed.extend(gone.iter().copied());
+            if let Err(e) = ledger {
+                let m = e.to_string();
+                self.say(
+                    Kind::Fail,
+                    &t!(
+                        "记录未写入 state.json：{m}",
+                        "the ledger was not written: {m}"
+                    ),
+                );
             }
             let word = verb(want, self.dry);
-            let pids_s = pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
+            let pids_s = pids
+                .iter()
+                .map(|s| s.pid.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             let why = ev.first().map(|e| e.trim()).unwrap_or("");
             let tail = if note.is_empty() {
                 String::new()
@@ -495,27 +687,43 @@ impl Engine {
                 t!("  失败：{note}", "  FAILED: {note}")
             };
             self.say(
-                if note.is_empty() { Kind::Act } else { Kind::Fail },
+                if note.is_empty() {
+                    Kind::Act
+                } else {
+                    Kind::Fail
+                },
                 &t!(
                     "{word} {name} 进程号[{pids_s}] 评分 {score} — {why}{tail}",
                     "{word} {name} pid[{pids_s}] score {score} — {why}{tail}"
                 ),
             );
             if want.needs_wfp() && ok && !self.dry {
-                self.flush_state();
+                self.report_state(self.flush_state());
             }
+            let mut log_err: Option<String> = None;
             if let Some(f) = self.log.as_mut() {
-                write_log(
+                log_err = write_log(
                     f,
                     &LogLine {
                         t: self.t0.elapsed().as_secs_f64(),
                         image,
                         name,
-                        pids,
+                        pids: pids.iter().map(|s| s.pid).collect(),
                         score,
                         action: act_str(want),
                         evidence: ev,
                     },
+                )
+                .err()
+                .map(|e| e.to_string());
+            }
+            // Reported after the file borrow, and the lever closes for the run: a full disk would
+            // otherwise answer every window with the same error line.
+            if let Some(m) = log_err {
+                self.log = None;
+                self.say(
+                    Kind::Fail,
+                    &t!("决策日志已停用：{m}", "decisions.log disabled: {m}"),
                 );
             }
         }
@@ -523,7 +731,7 @@ impl Engine {
         // A throttle is a measurement, so it lifts once the process behaves. A block is a
         // decision: it stays until `unblock`/`unblock-all`, because a blocked process
         // legitimately stops moving bytes and would otherwise look innocent.
-        let mut relax: Vec<(String, Vec<(u32, u32)>, String)> = Vec::new();
+        let mut relax: Vec<(String, Vec<throttle::Target>, String)> = Vec::new();
         for (image, t) in self.tracks.iter() {
             let expired = t.calm >= self.cfg.release_windows;
             if t.applied == Action::Throttle && (expired || t.pids.is_empty()) {
@@ -531,35 +739,71 @@ impl Engine {
             }
         }
         for (image, pids, name) in relax {
-            let (done, errs) = if self.dry {
-                (0, Vec::new())
+            let mut ledger = Ok(());
+            let rel = if self.dry {
+                throttle::Release::default()
             } else {
-                let (done, errs) = throttle::release_all(&pids);
-                forget_throttled(&pids.iter().map(|(p, _)| *p).collect::<Vec<_>>());
-                (done, errs)
+                let rel = throttle::release_all(&pids);
+                ledger = forget_throttled(&rel.done);
+                freed.extend(rel.done.iter().copied());
+                rel
             };
-            if let Some(t) = self.tracks.get_mut(&image) {
-                t.throttled.clear();
-                t.applied = Action::None;
-            }
-            if let Some(e) = errs.first() {
-                self.say(Kind::Fail, &t!("恢复 {name}（{image}）失败：{e}", "release {name} {image}: {e}"));
-            } else if self.dry {
-                self.say(Kind::Release, &t!("拟解除 {name} 的软限速", "would release throttle {name}"));
-            } else if done > 0 {
+            if self.dry {
                 let n = pids.len();
                 self.say(
                     Kind::Release,
-                    &t!("已解除 {name} 的软限速（{n} 个进程号）", "release throttle {name} ({n} pid(s))"),
+                    &t!(
+                        "拟解除 {name} 的软限速（{n} 个进程号）",
+                        "would release throttle {name} ({n} pid(s))"
+                    ),
+                );
+                continue;
+            }
+            if let Some(t) = self.tracks.get_mut(&image) {
+                if !rel.clean() {
+                    // A pid we could not put back keeps its record and the image stays throttled:
+                    // dropping the row here would strand a live process at IDLE with no undo left.
+                    t.throttled.retain(|x| !rel.done.contains(&x.pid));
+                    t.calm = 0;
+                } else {
+                    t.throttled.clear();
+                    t.applied = Action::None;
+                }
+            }
+            if let Some((pid, e)) = rel.failed.first() {
+                let pid = *pid;
+                let m = rel.failed.len();
+                self.say(
+                    Kind::Fail,
+                    &t!(
+                        "恢复 {name}（{image}）失败：{m} 个进程号未还原，首个 {pid}：{e}",
+                        "release {name} {image}: {m} pid(s) unrestored, first {pid}: {e}"
+                    ),
+                );
+            } else if !rel.done.is_empty() {
+                let n = rel.done.len();
+                self.say(
+                    Kind::Release,
+                    &t!(
+                        "已解除 {name} 的软限速（{n} 个进程号）",
+                        "release throttle {name} ({n} pid(s))"
+                    ),
                 );
             }
+            self.report_state(ledger);
         }
+        self.own_pids.extend(freed);
         self.tracks.retain(|_, t| {
-            t.applied != Action::None || (t.want != Action::None && t.calm < self.cfg.release_windows)
+            t.applied != Action::None
+                || (t.want != Action::None && t.calm < self.cfg.release_windows)
         });
 
-        if self.n == 1 || self.n % 12 == 0 {
-            let held: Vec<&Track> = self.tracks.values().filter(|t| t.applied != Action::None).collect();
+        if self.n == 1 || self.n.is_multiple_of(12) {
+            let held: Vec<&Track> = self
+                .tracks
+                .values()
+                .filter(|t| t.applied != Action::None)
+                .collect();
             // The reason key is policy vocabulary, so it is looked up rather than printed raw.
             let spared: Vec<String> = self
                 .last_spared
@@ -615,13 +859,21 @@ impl Engine {
             let list = pending.join(" ");
             self.say(
                 Kind::Sink,
-                &t!("拟黑洞 {n} 个节点域名：{list}", "would sinkhole {n} endpoint(s): {list}"),
+                &t!(
+                    "拟黑洞 {n} 个节点域名：{list}",
+                    "would sinkhole {n} endpoint(s): {list}"
+                ),
             );
-            self.sunk.extend(pending.iter().cloned());
+            // Deduped in `preview`, never in `sunk`: a preview that joined the applied set would
+            // hide the domain from `status` *and* stop the next real run from writing it.
+            self.preview.extend(pending.iter().cloned());
             return;
         }
         if let Some(e) = self.sinkhole_closed.clone() {
-            self.say(Kind::Sink, &t!("节点域名未切断：{e}", "endpoints not cut: {e}"));
+            self.say(
+                Kind::Sink,
+                &t!("节点域名未切断：{e}", "endpoints not cut: {e}"),
+            );
             return;
         }
         let Some(file) = hosts::path() else {
@@ -631,10 +883,14 @@ impl Engine {
         match hosts::apply(&file, pending) {
             Ok(r) => {
                 self.sunk.extend(r.added.iter().cloned());
+                self.own_hosts.extend(r.added.iter().cloned());
                 for x in &r.refused {
                     self.say(
                         Kind::Sink,
-                        &t!("hosts：已拒绝 {x}（通配后缀要改 DNS 层）", "hosts: refused {x} (a suffix needs the DNS layer)"),
+                        &t!(
+                            "hosts：已拒绝 {x}（通配后缀要改 DNS 层）",
+                            "hosts: refused {x} (a suffix needs the DNS layer)"
+                        ),
                     );
                 }
                 if !r.added.is_empty() {
@@ -651,7 +907,7 @@ impl Engine {
                              falls back to CDN, peers stop; `unblock-all` reverts"
                         ),
                     );
-                    self.flush_state();
+                    self.report_state(self.flush_state());
                 }
             }
             Err(e) => {
@@ -662,13 +918,24 @@ impl Engine {
     }
 
     /// Operator override: lift everything we did to one image. Returns the sentence to show.
+    ///
+    /// The row is only marked released once both filter families came back clean and every
+    /// throttle restored or exited. Clearing `applied` after a delete that failed leaves a
+    /// persistent filter dropping traffic with nothing in the panel to lift it, and dropping a
+    /// throttle record whose restore failed loses the original class. Retrying is free — the keys
+    /// are hashed from the names and a filter that is not there is not an error — so keeping the
+    /// control available costs nothing and is the only way back short of `wf.msc`.
     pub fn release_image(&mut self, image: &str) -> String {
         let Some(t) = self.tracks.get_mut(image) else {
-            return t!("{image} 当前没有被处置", "{image} is not being enforced right now");
+            return t!(
+                "{image} 当前没有被处置",
+                "{image} is not being enforced right now"
+            );
         };
         let name = t.name.clone();
         let applied = t.applied;
         let mut out: Vec<String> = Vec::new();
+        let mut wfp_ok = true;
         if applied.needs_wfp() {
             match &self.guard {
                 Some(g) => {
@@ -684,36 +951,67 @@ impl Engine {
                             "已解除 {name} 的封断：移除 {n} 条全量过滤器、{m} 条 UDP 过滤器",
                             "unblock {name}: {n} app filter(s), {m} datagram filter(s) removed"
                         )),
-                        Err(e) => out.push(t!(
-                            "解除 {name} 的封断失败：{e}",
-                            "unblock {name} failed: {e}"
-                        )),
+                        Err(e) => {
+                            wfp_ok = false;
+                            out.push(t!(
+                                "解除 {name} 的封断失败：{e}",
+                                "unblock {name} failed: {e}"
+                            ));
+                        }
                     }
                 }
-                None => out.push(t!(
-                    "{name} 仍被封断：筛选引擎需要管理员权限",
-                    "{name} stays blocked: the filter engine needs elevation"
-                )),
+                None => {
+                    wfp_ok = false;
+                    out.push(t!(
+                        "{name} 仍被封断：筛选引擎需要管理员权限",
+                        "{name} stays blocked: the filter engine needs elevation"
+                    ));
+                }
             }
         }
+        let mut throttle_ok = true;
+        let mut freed: Vec<u32> = Vec::new();
+        let mut ledger = Ok(());
         if !t.throttled.is_empty() {
-            let pids: Vec<u32> = t.throttled.iter().map(|(p, _)| *p).collect();
-            let (done, errs) = throttle::release_all(&t.throttled);
-            forget_throttled(&pids);
-            t.throttled.clear();
-            match errs.first() {
-                Some(e) => out.push(t!("恢复 {name}：{e}", "release {name}: {e}")),
+            let rel = throttle::release_all(&t.throttled);
+            // Only a confirmed restore (or an instance that exited) retires a record; the failed
+            // pids keep theirs and this control stays offered.
+            ledger = forget_throttled(&rel.done);
+            freed = rel.done.clone();
+            t.throttled
+                .retain(|x| rel.failed.iter().any(|(pid, _)| *pid == x.pid));
+            throttle_ok = rel.clean();
+            let done = rel.done.len();
+            match rel.failed.first() {
+                Some((pid, why)) => out.push(t!(
+                    "恢复 {name}：pid {pid} {why}",
+                    "release {name}: pid {pid} {why}"
+                )),
                 None => out.push(t!(
                     "已解除 {name} 的软限速（{done} 个进程号）",
                     "release throttle {name} ({done} pid(s))"
                 )),
             }
         }
-        t.applied = Action::None;
-        t.want = Action::None;
-        // Past the release bar, so the next retain() drops the row instead of re-showing it.
-        t.calm = self.cfg.release_windows;
-        self.flush_state();
+        if wfp_ok && throttle_ok {
+            t.applied = Action::None;
+            t.want = Action::None;
+            self.released.insert(image.to_string());
+            out.push(t!(
+                "{name} 在本模式内保持已恢复，不会再自动处置",
+                "{name} stays released for this mode"
+            ));
+            // Past the release bar, so the next retain() drops the row instead of re-showing it.
+            t.calm = self.cfg.release_windows;
+        }
+        self.own_pids.extend(freed);
+        self.own_images.insert(image.to_string());
+        if let Err(e) = ledger {
+            out.push(t!("记录未更新：{e}", "the ledger was not updated: {e}"));
+        }
+        if let Err(e) = self.flush_state() {
+            out.push(t!("记录未写入：{e}", "state.json was not written: {e}"));
+        }
         if out.is_empty() {
             t!("{name} 此前未被处置", "{name} was not enforced")
         } else {
@@ -721,43 +1019,143 @@ impl Engine {
         }
     }
 
-    /// Undo everything this engine can reach, the same way `unblock-all` does from a shell.
+    /// Undo everything this engine can reach, the same way `unblock-all` does from a shell. The
+    /// images that come fully off are held back from re-enforcement for the rest of the mode, so the
+    /// button is a decision and not a one-window pause; `released` says which ones.
+    ///
+    /// Each lever reports its own outcome and a track is only cleared for the part that actually
+    /// came back. Blanket-clearing after a partial filter sweep tells the operator the machine is
+    /// open while a persistent filter still drops traffic, and wiping the throttle ledger when a
+    /// restore failed throws away the only copy of that process's original class — both also hide
+    /// the row that keeps the Release control offered.
     pub fn release_all(&mut self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
+        let mut wfp = false;
         match &self.guard {
-            Some(g) => {
-                out.push(match g.unblock_all() {
-                    Ok(n) => t!("移除 {n} 条过滤器", "removed {n} filter(s)"),
-                    Err(e) => t!("过滤器：{e}", "filters: {e}"),
-                })
-            }
-            None => out.push(t!("筛选引擎未打开（非管理员）", "no filter engine open (not elevated)")),
-        }
-        let pairs: Vec<(u32, u32)> = self.tracks.values().flat_map(|t| t.throttled.clone()).collect();
-        if !pairs.is_empty() {
-            let pids: Vec<u32> = pairs.iter().map(|(p, _)| *p).collect();
-            let (done, _) = throttle::release_all(&pairs);
-            forget_throttled(&pids);
-            out.push(t!("已恢复 {done} 个被软限速的进程", "released {done} throttled process(es)"));
-        }
-        match hosts::path() {
-            Some(f) if hosts::is_ours(&f) => match hosts::clear(&f) {
-                Ok(n) => out.push(t!("hosts：移除 {n} 个被黑洞的节点域名", "hosts: removed {n} sinkholed endpoint(s)")),
-                Err(e) => out.push(t!("hosts：{e}", "hosts: {e}")),
+            Some(g) => match g.unblock_all() {
+                Ok((n, failed)) => {
+                    wfp = failed.is_empty();
+                    if wfp {
+                        out.push(t!("移除 {n} 条过滤器", "removed {n} filter(s)"));
+                    } else {
+                        let m = failed.len();
+                        let first = failed[0].clone();
+                        out.push(t!(
+                            "移除 {n} 条过滤器，另有 {m} 条未能删除：{first}",
+                            "removed {n} filter(s), {m} could not be deleted: {first}"
+                        ));
+                    }
+                }
+                Err(e) => out.push(t!("过滤器：{e}", "filters: {e}")),
             },
-            Some(f) => {
-                let path = f.display().to_string();
-                out.push(t!("hosts：{path} 未改动", "hosts: {path} is untouched"));
+            // No engine means no sweep: whatever is installed stays installed.
+            None => out.push(t!(
+                "筛选引擎未打开（非管理员）",
+                "no filter engine open (not elevated)"
+            )),
+        }
+        // The panel's control has to reach what an earlier run left behind as well: the ledger is
+        // the only list of those pids, and a throttle this engine never made still needs its class
+        // back. Tracks first (they are the visible ones), then anything on disk we have not seen.
+        let mut pairs: Vec<throttle::Target> = self
+            .tracks
+            .values()
+            .flat_map(|t| t.throttled.clone())
+            .collect();
+        let (saved, saved_blocked) = load_state();
+        for t in saved {
+            if !pairs.iter().any(|p| p.pid == t.pid) {
+                pairs.push(t);
             }
+        }
+        pairs.sort_by_key(|t| t.pid);
+        if !pairs.is_empty() {
+            let rel = throttle::release_all(&pairs);
+            // Only the finished instances leave the shared ledger; a live pid we could not restore
+            // keeps its record so the next sweep — or `unblock-all` after a restart — still knows
+            // what its priority was.
+            let ledger = forget_throttled(&rel.done);
+            self.own_pids.extend(rel.done.iter().copied());
+            let bad: Vec<u32> = rel.failed.iter().map(|(p, _)| *p).collect();
+            for t in self.tracks.values_mut() {
+                t.throttled.retain(|x| bad.contains(&x.pid));
+            }
+            let done = rel.done.len();
+            if let Err(e) = ledger {
+                out.push(t!("记录未更新：{e}", "the ledger was not updated: {e}"));
+            }
+            match rel.failed.first() {
+                Some((pid, why)) => out.push(t!(
+                    "软限速未能全部恢复（{done} 个已还原）：pid {pid} {why}",
+                    "throttle release incomplete ({done} restored): pid {pid} {why}"
+                )),
+                None => out.push(t!(
+                    "已恢复 {done} 个被软限速的进程",
+                    "released {done} throttled process(es)"
+                )),
+            }
+        }
+        // `clear` answers the two questions `is_ours` conflated: whether there was anything of
+        // ours to remove, and whether the file could be read or written at all.
+        let mut hosts_clean = true;
+        match hosts::path() {
+            Some(f) => match hosts::clear(&f) {
+                Ok(0) => {
+                    let path = f.display().to_string();
+                    out.push(t!("hosts：{path} 未改动", "hosts: {path} is untouched"));
+                }
+                Ok(n) => out.push(t!(
+                    "hosts：移除 {n} 个被黑洞的节点域名",
+                    "hosts: removed {n} sinkholed endpoint(s)"
+                )),
+                Err(e) => {
+                    hosts_clean = false;
+                    out.push(t!("hosts：{e}", "hosts: {e}"));
+                }
+            },
             None => out.push("hosts: no %SystemRoot% hosts file".into()),
         }
-        for t in self.tracks.values_mut() {
-            t.applied = Action::None;
-            t.throttled.clear();
+        let mut lifted: Vec<String> = Vec::new();
+        for (image, t) in self.tracks.iter_mut() {
+            if !wfp && t.applied.needs_wfp() {
+                // Still blocked in the engine: the row has to keep saying so.
+                continue;
+            }
+            t.applied = if t.throttled.is_empty() {
+                Action::None
+            } else {
+                Action::Throttle
+            };
             t.calm = self.cfg.release_windows;
+            // Whatever came fully off goes on hold, or the next window scores the same image the
+            // same way and puts back what this button was pressed to remove.
+            if t.applied == Action::None {
+                lifted.push(image.clone());
+            }
         }
-        self.sunk.clear();
-        self.flush_state();
+        let held_back = lifted.len();
+        self.released.extend(lifted);
+        if held_back > 0 {
+            out.push(t!(
+                "{held_back} 个镜像在本模式内保持已恢复",
+                "{held_back} image(s) stay released for this mode"
+            ));
+        }
+        // A filter sweep removes every filter this program owns, whichever process installed it,
+        // so the images recorded on disk are ours to clear too — leaving them there would report a
+        // block that no longer exists.
+        if wfp {
+            self.own_images.extend(saved_blocked);
+        }
+        self.own_images.extend(self.tracks.keys().cloned());
+        if hosts_clean {
+            self.own_hosts.extend(self.sunk.iter().cloned());
+            self.sunk.clear();
+            self.preview.clear();
+        }
+        if let Err(e) = self.flush_state() {
+            out.push(t!("记录未写入：{e}", "state.json was not written: {e}"));
+        }
         out
     }
 
@@ -778,9 +1176,15 @@ impl Engine {
         let added = self.sunk.len().saturating_sub(before);
         let want = doms.len();
         if self.dry {
-            return t!("拟黑洞 {want} 个节点域名（演练模式）", "would sinkhole {want} endpoint(s) (dry run)");
+            return t!(
+                "拟黑洞 {want} 个节点域名（演练模式）",
+                "would sinkhole {want} endpoint(s) (dry run)"
+            );
         }
-        t!("已黑洞 {added}/{want} 个节点域名", "{added} of {want} endpoint(s) now sinkholed")
+        t!(
+            "已黑洞 {added}/{want} 个节点域名",
+            "{added} of {want} endpoint(s) now sinkholed"
+        )
     }
 
     /// Snapshot of what the operator should see right now.
@@ -798,14 +1202,15 @@ impl Engine {
                 want: t.want,
                 applied: t.applied,
                 calm: t.calm,
-                pids: t.pids.clone(),
+                pids: t.pids.iter().map(|s| s.pid).collect(),
                 throttled: t.throttled.clone(),
                 score: t.score,
                 evidence: t.evidence.clone(),
             })
             .collect();
-        acted.sort_by(|a, b| b.score.cmp(&a.score));
-        let mut spared: Vec<(&'static str, usize)> = self.last_spared.iter().map(|(r, c)| (*r, *c)).collect();
+        acted.sort_by_key(|a| std::cmp::Reverse(a.score));
+        let mut spared: Vec<(&'static str, usize)> =
+            self.last_spared.iter().map(|(r, c)| (*r, *c)).collect();
         spared.sort();
         Panel {
             n: self.n,
@@ -842,14 +1247,39 @@ impl Engine {
 
     /// The live settings as the file format, so the GUI can save exactly what is running
     /// instead of reconstructing a Config from its own copy of the numbers.
-    pub fn config_json(&self) -> String {
-        serde_json::to_string_pretty(&self.cfg).unwrap_or_else(|_| "{}".into())
+    ///
+    /// A relative `rules`/`log` means "relative to the directory this process started in" — that is
+    /// how the running engine opened them. Written verbatim into a config in another directory they
+    /// would point at a different file, or none, on the next launch, so the outgoing copy carries
+    /// the absolute paths this run actually uses. `dest` only backs up a process with no cwd.
+    pub fn config_json(&self, dest: &std::path::Path) -> String {
+        let mut cfg = self.cfg.clone();
+        let base = std::env::current_dir().ok().or_else(|| {
+            dest.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_path_buf())
+        });
+        if let Some(base) = base {
+            for slot in [&mut cfg.rules, &mut cfg.log] {
+                let Some(rel) = slot.as_ref().map(std::path::PathBuf::from) else {
+                    continue;
+                };
+                if rel.is_relative() {
+                    *slot = Some(base.join(rel).to_string_lossy().into_owned());
+                }
+            }
+        }
+        serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into())
     }
 
-    /// Persist what is still applied, so a closed window cannot strand a throttle or a block.
-    pub fn flush_state(&self) {
-        let mut state = StateFile {
-            throttled: self.tracks.values().flat_map(|t| t.throttled.clone()).collect(),
+    /// What this run has applied, in the shape the ledger file stores it.
+    fn ledger(&self) -> StateFile {
+        let mut ours = StateFile {
+            throttled: self
+                .tracks
+                .values()
+                .flat_map(|t| t.throttled.clone())
+                .collect(),
             blocked: self
                 .tracks
                 .iter()
@@ -857,30 +1287,65 @@ impl Engine {
                 .map(|(i, _)| i.clone())
                 .collect(),
             hosts: self.sunk.iter().cloned().collect(),
+            // The engine sinkholes by name and never resolves, so it owns no endpoint pins. Those
+            // belong to `block --domain`, and `persist` leaves `st.pins` alone for exactly that
+            // reason; an empty list here means "nothing of mine to say", not "clear the record".
+            pins: Vec::new(),
         };
-        state.hosts.sort();
-        save_state(&state);
+        ours.throttled.sort_by_key(|t| t.pid);
+        ours.blocked.sort();
+        ours.hosts.sort();
+        ours
+    }
+
+    /// Persist what is still applied, so a closed window cannot strand a throttle or a block.
+    pub fn flush_state(&self) -> anyhow::Result<()> {
+        self.persist(&self.ledger())
+    }
+
+    /// Write our half of the ledger, keeping what belongs to someone else.
+    ///
+    /// `state.json` is the only undo record a later process can read, and this engine sees only
+    /// its own tracks: a guard started while an earlier run's throttle was still on disk would
+    /// otherwise overwrite that entry with an empty list, and the throttled process would keep its
+    /// IDLE class until somebody edited it back by hand. Keys this run acted on (`own_*`, filled as
+    /// actions land and as releases are confirmed) are replaced with the current view; everything
+    /// else on disk stays. The whole merge runs inside the file's lock, so a CLI writer cannot
+    /// lose its record between our read and our write.
+    fn persist(&self, ours: &StateFile) -> anyhow::Result<()> {
+        let owned: HashSet<u32> = self
+            .own_pids
+            .iter()
+            .copied()
+            .chain(ours.throttled.iter().map(|t| t.pid))
+            .collect();
+        let images = &self.own_images;
+        let hosts = &self.own_hosts;
+        with_state(|st| {
+            st.throttled.retain(|t| !owned.contains(&t.pid));
+            st.throttled.extend(ours.throttled.iter().copied());
+            st.throttled.sort_by_key(|t| t.pid);
+            st.throttled.dedup_by(|a, b| a.pid == b.pid);
+            merge_keys(&mut st.blocked, &ours.blocked, images);
+            merge_keys(&mut st.hosts, &ours.hosts, hosts);
+        })
     }
 
     /// The closing sentence, identical in shape to the one the console prints.
     pub fn summary(&self) -> String {
-        let mut state = StateFile {
-            throttled: self.tracks.values().flat_map(|t| t.throttled.clone()).collect(),
-            blocked: self
-                .tracks
-                .iter()
-                .filter(|(_, t)| t.applied.needs_wfp())
-                .map(|(i, _)| i.clone())
-                .collect(),
-            hosts: self.sunk.iter().cloned().collect(),
-        };
-        state.hosts.sort();
+        let state = self.ledger();
         let mut spared: Vec<(&&str, &usize)> = self.spared_run.iter().collect();
         spared.sort();
         let n = self.n;
         let (hard, udp) = (
-            self.tracks.values().filter(|t| t.applied == Action::Block).count(),
-            self.tracks.values().filter(|t| t.applied == Action::CutUdp).count(),
+            self.tracks
+                .values()
+                .filter(|t| t.applied == Action::Block)
+                .count(),
+            self.tracks
+                .values()
+                .filter(|t| t.applied == Action::CutUdp)
+                .count(),
         );
         let throttled = state.throttled.len();
         let cut = state.hosts.len();
@@ -917,7 +1382,20 @@ fn endpoints_for<'r>(reg: &'r Registry, v: &crate::score::Verdict) -> Option<&'r
         return None;
     }
     let id = v.rule.as_deref()?;
-    reg.find(id).filter(|r| !r.domains.is_empty()).map(|r| r.domains.as_slice())
+    reg.find(id)
+        .filter(|r| !r.domains.is_empty())
+        .map(|r| r.domains.as_slice())
+}
+
+/// What a window should *want* from an image. A hand release suppresses the action while leaving
+/// the judgement standing, but only over an image that is actually clear: if a filter or a
+/// throttle record survived the release, the row has to keep asking for the lever that removes it.
+fn wanted(released: bool, verdict: Action, applied: Action) -> Action {
+    if released && applied == Action::None && verdict > Action::None {
+        Action::None
+    } else {
+        verdict
+    }
 }
 
 fn row(p: &ProcStat, v: &crate::score::Verdict, spared: Option<&'static str>) -> ProcRow {
@@ -933,7 +1411,7 @@ fn row(p: &ProcStat, v: &crate::score::Verdict, spared: Option<&'static str>) ->
         rule: v.rule.clone(),
         family: v.family.clone(),
         tcp_peers: p.tcp_peers,
-        udp_peers: p.udp_peers,
+        udp_fanout: p.udp_fanout,
         tcp_est: p.tcp_est,
         tcp_listen: p.tcp_listen,
         spared,
@@ -959,7 +1437,16 @@ pub fn run(cfg: Config, windows: u32, dry: bool) -> anyhow::Result<()> {
             break;
         }
     }
-    eng.flush_state();
+    if let Err(e) = eng.flush_state() {
+        let m = e.to_string();
+        println!(
+            "{}",
+            t!(
+                "状态未写入 state.json：{m}",
+                "state.json was not written: {m}"
+            )
+        );
+    }
     let summary = eng.summary();
     println!(
         "{}",
@@ -989,119 +1476,353 @@ fn act_str(a: Action) -> &'static str {
     a.as_str()
 }
 
+/// Run one action and hand back the process' throttle ledger *after* it.
+///
+/// The third element is the complete list of pids still holding a soft limit, not a delta: the
+/// caller stores it verbatim, so a record can never be lost by a branch forgetting to clear it.
+/// A hard block releases any soft limit first, but a release that fails leaves those targets on
+/// the ledger — the original priority class exists nowhere else, and dropping the row would strand
+/// the process at IDLE for good.
+///
+/// Returns `(took_effect, note_for_the_log, still_throttled)`.
 fn apply(
     guard: Option<&Guard>,
     image: &str,
-    pids: &[u32],
-    throttled: &[(u32, u32)],
+    pids: &[Seen],
+    throttled: &[throttle::Target],
     want: Action,
     dry: bool,
-) -> (bool, String, Vec<(u32, u32)>) {
+) -> (bool, String, Vec<throttle::Target>) {
     if dry || want == Action::None {
-        return (true, String::new(), Vec::new());
+        return (true, String::new(), throttled.to_vec());
     }
     match want {
         Action::Block => match guard {
-            None => (false, "no WFP engine (not elevated)".into(), Vec::new()),
+            None => (
+                false,
+                "no WFP engine (not elevated)".into(),
+                throttled.to_vec(),
+            ),
             Some(g) => match g.block_app(image) {
-                Ok(_) => {
-                    if !throttled.is_empty() {
-                        let _ = throttle::release_all(throttled);
-                    }
-                    (true, String::new(), Vec::new())
-                }
-                Err(e) => (false, e.to_string(), Vec::new()),
+                Ok(_) => lift_soft_limit(image, throttled),
+                Err(e) => (false, e.to_string(), throttled.to_vec()),
             },
         },
         // The datagram cut: same engine, narrower filters. DNS (UDP/53) and loopback stay open,
         // so the process keeps resolving and its local control channel — it just stops carrying
         // peer traffic.
         Action::CutUdp => match guard {
-            None => (false, "no WFP engine (not elevated)".into(), Vec::new()),
+            None => (
+                false,
+                "no WFP engine (not elevated)".into(),
+                throttled.to_vec(),
+            ),
             Some(g) => match g.block_udp(image) {
-                Ok(_) => {
-                    if !throttled.is_empty() {
-                        let _ = throttle::release_all(throttled);
-                    }
-                    (true, String::new(), Vec::new())
-                }
-                Err(e) => (false, e.to_string(), Vec::new()),
+                Ok(_) => lift_soft_limit(image, throttled),
+                Err(e) => (false, e.to_string(), throttled.to_vec()),
             },
         },
         Action::Throttle => {
-            let mut done: Vec<(u32, u32)> = Vec::new();
+            let mut done: Vec<throttle::Target> = throttled.to_vec();
             let mut errs: Vec<String> = Vec::new();
-            for p in pids {
-                if throttled.iter().any(|(t, _)| t == p) {
+            for s in pids {
+                if let Some(i) = done.iter().position(|t| t.pid == s.pid) {
+                    if s.created == 0 || done[i].created == s.created {
+                        continue;
+                    }
+                    // The instance we softened is gone and the number now belongs to the process this
+                    // window scored. Retire the dead row before writing the live one: two claims on
+                    // one pid means the second release restores to the first stranger's class.
+                    done.remove(i);
+                }
+                // Read from one handle, so the saved class and the stamp describe the same process,
+                // and refuse the action unless that handle still names the instance the sample
+                // measured. `throttle::set` then re-asks on the handle it writes through.
+                let live = throttle::target(s.pid);
+                if s.created != 0 && live.created != s.created {
+                    errs.push(format!(
+                        "{}: the process behind the number changed between the sample and the action",
+                        s.pid
+                    ));
                     continue;
                 }
-                let orig = throttle::priority(*p).unwrap_or(0);
-                match throttle::set(*p, true, orig) {
-                    Ok(()) => done.push((*p, orig)),
+                match throttle::set(live, true) {
+                    Ok(t) => {
+                        // Written before the next pid is touched. A guard killed halfway through a
+                        // five-process image would otherwise leave three processes at IDLE with
+                        // nothing on disk saying so, and the batched write the caller makes from the
+                        // returned ledger is idempotent — this only moves durability earlier.
+                        if let Err(e) = record_throttled(std::slice::from_ref(&t)) {
+                            errs.push(format!("{}: state write failed: {e}", t.pid));
+                        }
+                        done.push(t);
+                    }
                     Err(e) => errs.push(e.to_string()),
                 }
             }
             (!done.is_empty() || errs.is_empty(), errs.join("; "), done)
         }
-        Action::None => (true, String::new(), Vec::new()),
+        Action::None => (true, String::new(), throttled.to_vec()),
     }
+}
+
+/// Escalating to a hard rule makes the soft limit pointless, so lift it — but keep whatever the
+/// OS refused to give back, with the reason in the note.
+fn lift_soft_limit(
+    image: &str,
+    throttled: &[throttle::Target],
+) -> (bool, String, Vec<throttle::Target>) {
+    if throttled.is_empty() {
+        return (true, String::new(), Vec::new());
+    }
+    let rel = throttle::release_all(throttled);
+    if rel.clean() {
+        return (true, String::new(), Vec::new());
+    }
+    let left: Vec<throttle::Target> = rel
+        .failed
+        .iter()
+        .filter_map(|(pid, _)| throttled.iter().find(|t| t.pid == *pid).copied())
+        .collect();
+    let m = rel.failed.len();
+    let first = rel.failed[0].1.clone();
+    (
+        true,
+        t!(
+            "已封断，但 {m} 个进程号的软限速未还原（{image}）：{first}",
+            "blocked, but {m} pid(s) kept their soft limit ({image}): {first}"
+        ),
+        left,
+    )
 }
 
 fn open_log(path: &str) -> Option<std::fs::File> {
-    if let Some(d) = std::path::Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()) {
+    if let Some(d) = std::path::Path::new(path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
         let _ = std::fs::create_dir_all(d);
     }
-    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
 }
 
-fn write_log(f: &mut std::fs::File, l: &LogLine) {
-    if let Ok(j) = serde_json::to_string(l) {
-        let _ = writeln!(f, "{j}");
-    }
+fn write_log(f: &mut std::fs::File, l: &LogLine) -> std::io::Result<()> {
+    let j = serde_json::to_string(l)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    writeln!(f, "{j}")?;
+    // Unbuffered enough that a decision survives the process being killed: the log is the
+    // operator's record of what was done to which pid, and a lost tail is a lost defence.
+    f.flush()
 }
 
-fn save_state(s: &StateFile) {
-    let Some(p) = Config::state_path() else { return };
+/// Write the ledger without the lock, for callers already inside [`with_state`].
+fn write_state(p: &std::path::Path, s: &StateFile) -> anyhow::Result<()> {
+    let j = serde_json::to_string_pretty(s)?;
+    crate::win::replace_atomic(p, j.as_bytes()).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+}
+
+/// Read, change and write the ledger as one locked transaction, staged through a temp file.
+///
+/// Every writer goes through here — the engine's own persistence and the CLI's one-shot
+/// `throttle`/`unblock-all` commands — because a merge that reads outside the lock is a merge that
+/// loses whoever else wrote in between: two `pcdn-guard throttle` shells can each read the same
+/// record and each write a complete document, and the last one erases the other pid's undo even
+/// though both throttles took. The rename is what protects a *reader* — the GUI, or `unblock-all`
+/// after a crash — which would otherwise see an empty or half-written file, or nothing at all if
+/// the writer were killed between the truncate and the last byte.
+pub fn with_state<T>(f: impl FnOnce(&mut StateFile) -> T) -> anyhow::Result<T> {
+    let p =
+        Config::state_path().context(t!("找不到 state.json 的位置", "no path for state.json"))?;
     if let Some(d) = p.parent() {
         let _ = std::fs::create_dir_all(d);
     }
-    if let Ok(j) = serde_json::to_string_pretty(s) {
-        let _ = std::fs::write(p, j);
+    let _lock = win::FileLock::acquire(&p, Duration::from_secs(5))?;
+    let mut st = read_at(&p);
+    let out = f(&mut st);
+    write_state(&p, &st)?;
+    Ok(out)
+}
+
+/// The ledger as it stands on disk: `(throttled pids, blocked images)`.
+pub fn load_state() -> (Vec<throttle::Target>, Vec<String>) {
+    let s = read();
+    (s.throttled, s.blocked)
+}
+
+/// What the file says, with a warning when it is there but unusable: a corrupt record stands for
+/// live filters and throttles nobody will undo, and starting from an empty ledger would hide that.
+fn read() -> StateFile {
+    match Config::state_path() {
+        Some(p) => read_at(&p),
+        None => StateFile::default(),
     }
 }
 
-pub fn load_state() -> Option<(Vec<(u32, u32)>, Vec<String>)> {
-    let s = read();
-    Some((s.throttled, s.blocked))
+fn read_at(p: &std::path::Path) -> StateFile {
+    let text = match std::fs::read_to_string(p) {
+        Ok(t) => t,
+        Err(_) => return StateFile::default(),
+    };
+    match serde_json::from_str::<StateFile>(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            warn_bad_state(&format!("{}: {e}", p.display()));
+            StateFile::default()
+        }
+    }
 }
 
-/// The record as written; `load_state` keeps its two-tuple shape for the CLI commands.
-fn read() -> StateFile {
-    let p = match Config::state_path() {
-        Some(p) => p,
-        None => return StateFile::default(),
-    };
-    std::fs::read_to_string(p)
-        .ok()
-        .and_then(|t| serde_json::from_str::<StateFile>(&t).ok())
-        .unwrap_or_default()
+/// Once per run: the engine merges the ledger every window, and the same broken file would
+/// otherwise print the same line over and over.
+fn warn_bad_state(what: &str) {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    let mut once = false;
+    DONE.call_once(|| once = true);
+    if once {
+        eprintln!("[state] {what}");
+    }
+}
+
+/// Fold one key list into another: the disk entries this run owns are dropped, then its own list
+/// is added, so a key belonging to a different writer is never rewritten here.
+fn merge_keys(disk: &mut Vec<String>, ours: &[String], owned: &HashSet<String>) {
+    disk.retain(|k| !owned.contains(k));
+    for k in ours {
+        if !disk.contains(k) {
+            disk.push(k.clone());
+        }
+    }
+    disk.sort();
+    disk.dedup();
 }
 
 /// Merge freshly throttled pids into the on-disk record, so a later `unblock-all` from a
 /// different shell restores the exact priority class rather than assuming NORMAL.
-pub fn record_throttled(pairs: &[(u32, u32)]) {
-    let mut st = read();
-    for (p, o) in pairs {
-        if !st.throttled.iter().any(|(x, _)| x == p) {
-            st.throttled.push((*p, *o));
-        }
+pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<()> {
+    if targets.is_empty() {
+        return Ok(());
     }
-    save_state(&st);
+    with_state(|st| {
+        for t in targets {
+            if let Some(x) = st.throttled.iter_mut().find(|x| x.pid == t.pid) {
+                *x = *t;
+            } else {
+                st.throttled.push(*t);
+            }
+        }
+    })
 }
 
 /// Drop pids from the record once they have been released.
-pub fn forget_throttled(pids: &[u32]) {
-    let mut st = read();
-    st.throttled.retain(|(p, _)| !pids.contains(p));
-    save_state(&st);
+pub fn forget_throttled(pids: &[u32]) -> anyhow::Result<()> {
+    if pids.is_empty() {
+        return Ok(());
+    }
+    with_state(|st| st.throttled.retain(|t| !pids.contains(&t.pid)))
+}
+
+/// Remember which addresses a domain name was pinned to, alongside the hosts entry that goes with
+/// it, so the undo can be exact rather than another guess at what DNS said.
+pub fn record_block(domain: &str, pins: &[Pin]) -> anyhow::Result<()> {
+    let domain = domain.to_lowercase();
+    let pins = pins.to_vec();
+    with_state(|st| {
+        if !st.hosts.contains(&domain) {
+            st.hosts.push(domain.clone());
+        }
+        for p in pins {
+            if !st.pins.iter().any(|x| {
+                x.domain == p.domain && x.ip == p.ip && x.port == p.port && x.proto == p.proto
+            }) {
+                st.pins.push(p);
+            }
+        }
+        st.hosts.sort();
+    })
+}
+
+/// Take a domain's pins out of the record, and report which of them another domain still holds.
+///
+/// Two vendor names can resolve to one CDN address; lifting the first must not silently open the
+/// second, so a shared endpoint is returned in `shared` and the caller leaves its filter alone.
+pub fn take_pins(domain: &str) -> anyhow::Result<(Vec<Pin>, Vec<Pin>)> {
+    let domain = domain.to_lowercase();
+    with_state(|st| {
+        let mine: Vec<Pin> = st
+            .pins
+            .iter()
+            .filter(|p| p.domain == domain)
+            .cloned()
+            .collect();
+        let shared: Vec<Pin> = mine
+            .iter()
+            .filter(|p| {
+                st.pins.iter().any(|q| {
+                    q.domain != p.domain && q.ip == p.ip && q.port == p.port && q.proto == p.proto
+                })
+            })
+            .cloned()
+            .collect();
+        st.pins.retain(|p| p.domain != domain);
+        (mine, shared)
+    })
+}
+
+/// Put pins back under the domain they came from after an undo that could not finish.
+///
+/// Unlike [`record_block`] this does not re-add the hosts entry: that half really was removed, and
+/// claiming it back would make `status` report a sinkhole that is not in the file. The pins are the
+/// part still worth retrying, so they stay in the record until a filter is confirmed gone.
+pub fn restore_pins(domain: &str, pins: &[Pin]) -> anyhow::Result<()> {
+    let domain = domain.to_lowercase();
+    let pins = pins.to_vec();
+    with_state(|st| {
+        for p in pins {
+            if !st.pins.iter().any(|x| {
+                x.domain == domain && x.ip == p.ip && x.port == p.port && x.proto == p.proto
+            }) {
+                let mut p = p;
+                p.domain = domain.clone();
+                st.pins.push(p);
+            }
+        }
+        st.pins.sort_by(|a, b| {
+            (&a.domain, &a.ip, a.port, a.proto).cmp(&(&b.domain, &b.ip, b.port, b.proto))
+        });
+    })
+}
+
+/// Drop a domain from the record once its hosts entry is gone.
+pub fn forget_host(domain: &str) -> anyhow::Result<()> {
+    let domain = domain.to_lowercase();
+    with_state(|st| st.hosts.retain(|h| h != &domain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wanted;
+    use crate::score::Action;
+
+    /// The "Restore all" contract: a release holds the image back for the rest of the mode, but it
+    /// is not allowed to hide an effect that is still installed — that row is the only way the
+    /// operator gets offered the lever that removes it.
+    #[test]
+    fn a_release_holds_a_clear_image_but_not_a_live_one() {
+        assert_eq!(wanted(true, Action::Block, Action::None), Action::None);
+        assert_eq!(wanted(true, Action::Throttle, Action::None), Action::None);
+        // Still blocked in the engine: the release failed, so the want survives to offer it again.
+        assert_eq!(wanted(true, Action::Block, Action::Block), Action::Block);
+        assert_eq!(
+            wanted(true, Action::CutUdp, Action::Throttle),
+            Action::CutUdp
+        );
+        // Nothing on hold behaves exactly as the verdict says.
+        assert_eq!(wanted(false, Action::Block, Action::None), Action::Block);
+        assert_eq!(wanted(false, Action::None, Action::None), Action::None);
+        assert_eq!(wanted(true, Action::None, Action::None), Action::None);
+    }
 }

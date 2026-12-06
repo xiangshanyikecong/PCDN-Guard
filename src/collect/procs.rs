@@ -1,12 +1,11 @@
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-    TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
@@ -15,15 +14,12 @@ const EXE_NAME_FORMAT: PROCESS_NAME_FORMAT = PROCESS_NAME_FORMAT(0);
 #[derive(Clone, Debug, Default)]
 pub struct ProcInfo {
     pub pid: u32,
-    pub ppid: u32,
     pub name: String,
     pub image: String,
-}
-
-impl ProcInfo {
-    pub fn stem(&self) -> String {
-        self.name.rsplit('.').next().unwrap_or(&self.name).to_lowercase()
-    }
+    /// Creation time as a FILETIME. PIDs are recycled, so this is what makes an identity:
+    /// a counter attributed to a dead `xunlei.exe` must not score the next process that
+    /// inherits the number, and a throttle must never be released on the wrong instance.
+    pub created: u64,
 }
 
 pub fn snapshot() -> HashMap<u32, ProcInfo> {
@@ -39,13 +35,14 @@ pub fn snapshot() -> HashMap<u32, ProcInfo> {
     let mut more = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
     while more {
         let pid = entry.th32ProcessID;
+        let (image, created) = describe(pid);
         map.insert(
             pid,
             ProcInfo {
                 pid,
-                ppid: entry.th32ParentProcessID,
                 name: utf16_arr(&entry.szExeFile),
-                image: image_path(pid).unwrap_or_default(),
+                image,
+                created,
             },
         );
         more = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
@@ -61,11 +58,16 @@ fn utf16_arr(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-pub fn image_path(pid: u32) -> Option<String> {
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+/// Image path and creation time from a single handle: the snapshot touches every process on
+/// the box, so opening twice per pid would double the handle churn for nothing. `created` is
+/// 0 when the process could not be opened — treat it as "unknown", not as a shared identity.
+fn describe(pid: u32) -> (String, u64) {
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return (String::new(), 0);
+    };
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
-    let ok = unsafe {
+    let image = if unsafe {
         QueryFullProcessImageNameW(
             h,
             EXE_NAME_FORMAT,
@@ -73,15 +75,46 @@ pub fn image_path(pid: u32) -> Option<String> {
             &mut len,
         )
     }
-    .is_ok();
+    .is_ok()
+    {
+        utf16_arr(&buf[..len as usize])
+    } else {
+        String::new()
+    };
+
+    let created = created_of(h);
     unsafe {
         let _ = CloseHandle(h);
     }
-    if ok {
-        Some(utf16_arr(&buf[..len as usize]))
+    (image, created)
+}
+
+/// The creation stamp of a handle that is already open, in the same FILETIME packing as
+/// [`ProcInfo::created`]. A caller that holds a handle for one reason and needs the identity for
+/// another must not open the pid a second time: between two opens the number can change hands, and
+/// the two reads would then describe different processes. 0 means the OS would not say.
+pub fn created_of(h: HANDLE) -> u64 {
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    let times = unsafe { GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) };
+    if times.is_ok() {
+        (creation.dwHighDateTime as u64) << 32 | creation.dwLowDateTime as u64
     } else {
-        None
+        0
     }
+}
+
+pub fn image_path(pid: u32) -> Option<String> {
+    let (image, _) = describe(pid);
+    (!image.is_empty()).then_some(image)
+}
+
+/// Creation time of the process, used to tell two owners of the same pid apart. A `0` means
+/// the process was already gone or could not be opened.
+pub fn created(pid: u32) -> u64 {
+    describe(pid).1
 }
 
 pub fn name_of(map: &HashMap<u32, ProcInfo>, pid: u32) -> String {
