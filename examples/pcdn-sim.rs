@@ -58,8 +58,11 @@ fn main() {
         "usink" => {
             let span = num(4, 100);
             let port = bind_port(&at(2, "0.0.0.0:21000"));
-            if port + span > u16::MAX as u64 {
-                eprintln!("usink: port {port} + {span} sockets is past port 65535");
+            // The *last* socket in the span has to fit, not one past it: `--usink 65535 1` names a
+            // real port. Summed in u64 the way `bind_port` already keeps it, so no wrap to hide.
+            let last = port + span.saturating_sub(1);
+            if span == 0 || last > u16::MAX as u64 {
+                eprintln!("usink: needs at least one port, and the span has to end by 65535 (asked for {port}+{span})");
                 return;
             }
             usink(&at(2, "0.0.0.0:21000"), num(3, 30), span as u16)
@@ -362,6 +365,9 @@ fn usink(bind: &str, secs: u64, span: u16) {
     let pkts = Arc::new(AtomicU64::new(0));
     let live = Arc::new(AtomicBool::new(true));
     let mut open = 0usize;
+    let mut refused = 0u64;
+    let mut names: Vec<String> = Vec::new();
+    let mut shown = 0u64;
     for i in 0..span {
         let (bytes, pkts, live) = (bytes.clone(), pkts.clone(), live.clone());
         // Widened before adding: `port + i` on two u16s wraps past 65535 (and panics in a debug
@@ -382,7 +388,32 @@ fn usink(bind: &str, secs: u64, span: u16) {
                     }
                 }
             });
+        } else {
+            refused += 1;
+            if shown < 6 {
+                shown += 1;
+                names.push(p.to_string());
+            }
         }
+    }
+    if open == 0 {
+        // Silence from a sink that never opened looks exactly like a successful cut to whoever is
+        // reading the guard's panel, so say what happened and stop rather than measure nothing.
+        eprintln!("usink: 0 of {span} socket(s) bound — nothing was measured");
+        return;
+    }
+    if refused > 0 {
+        // A partial span still measures, but every port that did not open is one the sender can
+        // keep using, and a silent list reads as a cut across the whole range.
+        let tail = if refused > names.len() as u64 {
+            " …"
+        } else {
+            ""
+        };
+        eprintln!(
+            "  {open}/{span} bound; refused {refused}: {}{tail}",
+            names.join(", ")
+        );
     }
     eprintln!("udp sink on {addr}:{port}+{span} ({open} sockets) for {secs}s");
     let stop = Instant::now() + Duration::from_secs(secs);

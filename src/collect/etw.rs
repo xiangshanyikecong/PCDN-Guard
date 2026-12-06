@@ -52,8 +52,6 @@ pub struct PidBytes {
     /// Loopback transfers: a local proxy re-sends them, so counting them would double up.
     pub up_local: u64,
     pub down_local: u64,
-    pub sends: u64,
-    pub recvs: u64,
     /// connect/accept and close opcodes: PCDN churns through peers, a player does not.
     pub opens: u64,
     pub closes: u64,
@@ -178,9 +176,12 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
     }
     let data = std::slice::from_raw_parts(r.UserData as *const u8, len);
     let op = h.EventDescriptor.Opcode;
-    let Some(fam) = family(op) else { return };
     let sent = op == OP_SEND || op == OP_SEND_V6;
     with_state(|s| {
+        // Everything the TCP-IP provider publishes is buffered before any filtering, because an
+        // opcode this build does not know is exactly what `--raw` exists to show: dropping it here
+        // would leave the probe's "UNKNOWN OPCODE" row unreachable and read as "no such traffic".
+        // The opcode filter below stays, and stays the only gate on attribution.
         if s.capture_raw && s.raw.len() < RAW_CAP {
             s.raw.push(RawEvent {
                 opcode: op,
@@ -188,6 +189,7 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
                 data: data.to_vec(),
             });
         }
+        let Some(fam) = family(op) else { return };
         let f = match decode(data, fam, sent) {
             Some(f) => f,
             None => {
@@ -207,14 +209,12 @@ unsafe extern "system" fn on_event(rec: *mut EVENT_RECORD) {
                     } else {
                         e.up += f.bytes;
                     }
-                    e.sends += 1;
                 } else {
                     if local_only {
                         e.down_local += f.bytes;
                     } else {
                         e.down += f.bytes;
                     }
-                    e.recvs += 1;
                 }
                 if s.flows.len() < FLOW_CAP {
                     s.flows.push(f);
@@ -267,8 +267,51 @@ pub fn undecoded() -> u64 {
 pub struct Session {
     logger: windows::Win32::System::Diagnostics::Etw::CONTROLTRACE_HANDLE,
     name: &'static mut [u16],
-    lock: Option<std::path::PathBuf>,
+    /// The OS-held claim on this label's slot, released when the session ends.
+    claim: Option<crate::win::FileLock>,
+    /// Set once the pump thread has been started; cleared if it reports that it never attached.
     pumped: bool,
+    /// Signalled by the pump thread when it finishes, so `stop` can wait for it.
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+/// Why the trace stopped delivering events, if it ever did. A pump thread that dies takes the
+/// process's entire TCP attribution with it, and a run that silently degrades to NIC counters is
+/// worse than one that says so.
+static PUMP_ERR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Set while `stop` is tearing the session down, so the pump thread can tell its own shutdown from
+/// a session that was taken away from under it.
+static TEARING_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_pump_error(msg: String) {
+    let mut slot = PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        *slot = Some(msg);
+    }
+}
+
+/// The pump failure for this process, if the trace is not delivering events.
+pub fn pump_error() -> Option<String> {
+    PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+/// Drop the byte counters and flow records queued for these pids.
+///
+/// A pid whose owner this window could not prove still has events sitting in the kernel queue: they
+/// were written by whoever held it before the process snapshot ran. Carrying them into the next
+/// window charges a dead process's traffic to its successor, which is the exact error the identity
+/// check exists to prevent — one window later.
+pub fn forget_pids(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    with_state(|s| {
+        for p in pids {
+            s.counts.remove(p);
+        }
+        s.flows.retain(|f| !pids.contains(&f.pid));
+    });
 }
 
 /// Deterministic on purpose: the session claims `SYSTEM_TRACE_CONTROL`, which is one
@@ -292,12 +335,12 @@ fn lock_path(label: &str) -> std::path::PathBuf {
     root.join("pcdn-guard").join(format!("{label}.etw.lock"))
 }
 
-/// The pid that asked for this slot and is still running, if it is not us.
-fn live_holder(path: &std::path::Path) -> Option<u32> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let pid: u32 = text.trim().parse().ok()?;
-    (pid != std::process::id() && crate::win::pid_alive(pid)).then_some(pid)
-}
+/// How long to wait for another run's capture to release the slot before giving up on it.
+const SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long `pump` waits for the thread to report that it attached to the session.
+const ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long `stop` waits for a predecessor's pump to finish before it releases the slot.
+const PUMP_JOIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Stop a session by name with no handle. A run killed before its Drop leaves the
 /// exclusive system-trace slot held until reboot, which fails every later capture.
@@ -336,28 +379,60 @@ pub fn start(label: &str, capture_raw: bool) -> anyhow::Result<Session> {
         );
     }
     let lock = lock_path(label);
-    if let Some(pid) = live_holder(&lock) {
-        LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
-        anyhow::bail!(
-            "process {pid} is capturing with the logger name PCDNGuard-{label}; the kernel \
-             trace slot is exclusive, so stop that run first"
-        );
-    }
-    let _ = std::fs::remove_file(&lock);
+    // The claim is an exclusively-held handle, taken before anything is read or written: a pid
+    // file tested then written is two syscalls wide, and two runs starting together both pass the
+    // test. Holding it across the ownership check, the startup and the shutdown is what makes the
+    // reclaim below safe — an `ERROR_ALREADY_EXISTS` on a name we exclusively own can only be our
+    // own orphan, never somebody else's live capture.
+    let claim = match crate::win::FileLock::try_acquire(&lock, SLOT_WAIT) {
+        Ok(c) => c,
+        Err(crate::win::LockBusy::Reentrant) => {
+            LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
+            anyhow::bail!(
+                "{}",
+                t!(
+                    "本进程已有一个 PCDNGuard-{label} 抓取在运行，请先停止它",
+                    "this process already holds PCDNGuard-{label}; stop that capture first"
+                )
+            )
+        }
+        Err(crate::win::LockBusy::Held(pid)) => {
+            LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
+            let who = match pid {
+                Some(pid) => t!("进程 {pid}", "process {pid}"),
+                None => t!("另一个进程", "another process"),
+            };
+            anyhow::bail!(
+                "{}",
+                t!(
+                    "{who} 正在用 PCDNGuard-{label} 抓取内核事件；内核会话槽位是独占的，请先停止那个运行",
+                    "{who} is capturing with the logger name PCDNGuard-{label}; the kernel trace slot is exclusive, so stop that run first"
+                )
+            )
+        }
+        Err(crate::win::LockBusy::Io(e)) => {
+            LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
+            let where_ = lock.display().to_string();
+            anyhow::bail!(
+                "{}",
+                t!(
+                    "无法声明内核抓取槽位 {where_}: {e}（该目录需要可写）",
+                    "cannot claim the trace slot at {where_}: {e} (the directory has to be writable)"
+                )
+            )
+        }
+    };
     with_state(|s| {
         s.counts.clear();
         s.flows.clear();
         s.raw.clear();
         s.capture_raw = capture_raw;
     });
+    // A fresh capture starts with a clean failure report: the panel reads this to decide whether
+    // the numbers in front of it are TCP-attributed or NIC-only.
+    *PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    TEARING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
     let name = logger_name(label);
-    if let Some(dir) = lock.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    // Whether we managed to record this process as the slot's holder. The reclaim below is only
-    // honest with a yes: without our own claim, an `ERROR_ALREADY_EXISTS` says nothing about who is
-    // capturing, and stopping that session would cut somebody else's collection to make room.
-    let holder_written = std::fs::write(&lock, std::process::id().to_string()).is_ok();
     let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
     let total = props_size + name.len() * 2;
     let mut blob = vec![0u8; total];
@@ -381,26 +456,19 @@ pub fn start(label: &str, capture_raw: bool) -> anyhow::Result<Session> {
 
         let mut handle = Default::default();
         let mut code = StartTraceW(&mut handle, PCWSTR(name.as_ptr()), props);
-        if code.0 == ERROR_ALREADY_EXISTS && holder_written {
-            // We just claimed the name in the lock file, so the session holding the slot is our own
-            // orphan from a run that was killed instead of exiting. Without that claim — the write
-            // failed, or the file belonged to someone else — the holder is unknown and stopping it
-            // here would end a live capture we cannot prove is ours.
+        if code.0 == ERROR_ALREADY_EXISTS {
+            // The slot claim above is an exclusive handle, so the session holding this logger name
+            // can only be this process's own orphan from a run that was killed instead of exiting:
+            // no other run could have taken the name while we hold it.
             stop_orphan(name);
             std::thread::sleep(std::time::Duration::from_millis(200));
             code = StartTraceW(&mut handle, PCWSTR(name.as_ptr()), props);
         }
         if code != WIN32_ERROR(0) {
             Err(format!(
-                "StartTraceW: {} — another kernel session holds the slot{}",
-                crate::win::win_err(code.0),
-                if holder_written {
-                    format!("; stop it with `logman stop PCDNGuard-{label} -ets`")
-                } else {
-                    // Say which half failed, because the fix is different: an unwritable
-                    // `%ProgramData%\pcdn-guard` is a permissions problem, not a competing capture.
-                    format!(", and {} could not record this process as the owner, so the running trace is not ours to stop", lock.display())
-                }
+                "StartTraceW: {} — another kernel session holds the slot; stop it with \
+                 `logman stop PCDNGuard-{label} -ets`",
+                crate::win::win_err(code.0)
             ))
         } else {
             let en = EnableTraceEx2(
@@ -427,9 +495,8 @@ pub fn start(label: &str, capture_raw: bool) -> anyhow::Result<Session> {
     let logger = match opened {
         Ok(h) => h,
         Err(msg) => {
-            if holder_written {
-                let _ = std::fs::remove_file(&lock);
-            }
+            // `claim` goes with this return, so the slot is free for whoever asks next.
+            drop(claim);
             LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
             anyhow::bail!(msg);
         }
@@ -437,45 +504,96 @@ pub fn start(label: &str, capture_raw: bool) -> anyhow::Result<Session> {
     Ok(Session {
         logger,
         name,
-        lock: Some(lock),
+        claim: Some(claim),
         pumped: false,
+        done: None,
     })
 }
 
 impl Session {
-    /// ProcessTrace blocks, so the real-time pump lives on its own thread.
-    pub fn pump(&mut self) {
+    /// Start the real-time pump and wait for it to attach.
+    ///
+    /// ProcessTrace blocks, so the reader lives on its own thread — but a thread that cannot open
+    /// the trace leaves the whole run reading NIC counters while every caller believes it has per
+    /// process TCP bytes. Attaching is therefore reported back here instead of printed and dropped.
+    pub fn pump(&mut self) -> anyhow::Result<()> {
         if self.pumped {
-            return;
+            return Ok(());
         }
         self.pumped = true;
         let ptr = self.name.as_mut_ptr();
         let len = self.name.len();
         let name = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        self.done = Some(rx_done);
         std::thread::spawn(move || {
-            let mut lf = EVENT_TRACE_LOGFILEW::default();
-            lf.LoggerName = PWSTR(name.as_mut_ptr());
-            lf.Anonymous1 = EVENT_TRACE_LOGFILEW_0 {
-                ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD,
+            let mut lf = EVENT_TRACE_LOGFILEW {
+                LoggerName: PWSTR(name.as_mut_ptr()),
+                Anonymous1: EVENT_TRACE_LOGFILEW_0 {
+                    ProcessTraceMode: PROCESS_TRACE_MODE_REAL_TIME
+                        | PROCESS_TRACE_MODE_EVENT_RECORD,
+                },
+                Anonymous2: EVENT_TRACE_LOGFILEW_1 {
+                    EventRecordCallback: Some(on_event),
+                },
+                ..Default::default()
             };
-            lf.Anonymous2 = EVENT_TRACE_LOGFILEW_1 {
-                EventRecordCallback: Some(on_event),
-            };
+            let h = unsafe { OpenTraceW(&mut lf) };
+            if h.Value == u64::MAX {
+                let why = format!("OpenTraceW: {}", crate::win::last_error());
+                let _ = tx.send(Err(why.clone()));
+                set_pump_error(why);
+                return;
+            }
+            let _ = tx.send(Ok(()));
+            let code = unsafe { ProcessTrace(&[h], None, None) };
             unsafe {
-                let h = OpenTraceW(&mut lf);
-                if h.Value == u64::MAX {
-                    eprintln!("[etw] OpenTraceW: INVALID_PROCESSTRACE_HANDLE");
-                    return;
-                }
-                let _ = ProcessTrace(&[h], None, None);
                 let _ = CloseTrace(h);
             }
+            // A zero return is the shutdown `stop` asked for; anything else means the events dried
+            // up while the session was still supposed to be live.
+            if code != WIN32_ERROR(0) && !TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                set_pump_error(format!("ProcessTrace: {}", crate::win::win_err(code.0)));
+            }
+            let _ = tx_done.send(());
         });
+        match rx.recv_timeout(ATTACH_WAIT) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => {
+                self.pumped = false;
+                anyhow::bail!(
+                    "{}",
+                    t!(
+                        "内核事件会话已建立但抓取线程无法接入：{msg}",
+                        "the kernel session started but the reader could not attach: {msg}"
+                    )
+                )
+            }
+            Err(_) => {
+                self.pumped = false;
+                anyhow::bail!(
+                    "{}",
+                    t!(
+                        "抓取线程在 {ATTACH_WAIT:?} 内没有接入内核会话",
+                        "the reader thread did not attach to the kernel session within {ATTACH_WAIT:?}"
+                    )
+                )
+            }
+        }
     }
 
+    /// Stop the session, and do not hand the slot to a successor until this session's reader
+    /// thread is finished with it.
+    ///
+    /// The callback writes into process-global state that the *next* capture resets and then reads,
+    /// so a thread still inside `ProcessTrace` when a successor starts would deliver the old
+    /// session's events into the new window's counters. `StopTraceW` is what ends the thread, and
+    /// waiting for it is the only thing that makes releasing `LIVE` honest.
     pub fn stop(&mut self) {
         let props_size = std::mem::size_of::<EVENT_TRACE_PROPERTIES>();
         let mut blob = vec![0u8; props_size + self.name.len() * 2];
+        TEARING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
         unsafe {
             let props = &mut *(blob.as_mut_ptr() as *mut EVENT_TRACE_PROPERTIES);
             props.Wnode.BufferSize = blob.len() as u32;
@@ -489,16 +607,27 @@ impl Session {
                 EVENT_TRACE_CONTROL_STOP,
             );
         }
-        if let Some(path) = self.lock.take() {
-            if std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| t.trim().parse::<u32>().ok())
-                == Some(std::process::id())
-            {
-                let _ = std::fs::remove_file(path);
+        if let Some(rx) = self.done.take() {
+            // The thread signals after `ProcessTrace` returns, which the stop control above is what
+            // unblocks. A timeout is not a licence to continue: leaving the reader attached to a
+            // dead session and freeing the slot for a successor is the failure this waits for.
+            if rx.recv_timeout(PUMP_JOIN).is_err() {
+                set_pump_error(format!(
+                    "the reader thread did not exit {PUMP_JOIN:?} after the session was stopped"
+                ));
             }
+        }
+        // Nothing may be delivered after this point, so the decode state is no longer in use.
+        with_state(|s| {
+            s.capture_raw = false;
+            s.counts.clear();
+            s.flows.clear();
+            s.raw.clear();
+        });
+        if self.claim.take().is_some() {
             LIVE.store(0, std::sync::atomic::Ordering::SeqCst);
         }
+        self.pumped = false;
     }
 }
 
@@ -626,5 +755,42 @@ mod tests {
         let mut e = v6_event([0u8; 16], 1, [0u8; 16], 2, 4096, 16);
         e.truncate(43);
         assert!(decode(&e, Fam::V6, true).is_none());
+    }
+
+    /// The ordering `probe --raw` exists for: the buffer is filled before the opcode is filtered, so
+    /// a new kernel opcode shows up with its length instead of vanishing and reading as "no such
+    /// traffic". Being kept is not being believed — it never reaches the per-process counters.
+    #[test]
+    fn an_unknown_opcode_still_reaches_the_probe_buffer() {
+        let payload = v4_event("127.0.0.2", 18097, "127.0.0.1", 50799, 4096, 16);
+        let mut rec = EVENT_RECORD::default();
+        rec.EventHeader.ProviderId = TCPIP_CLASSIC;
+        // 0xFE: no opcode this build decodes, and no legal one either, so it stands for whatever a
+        // future build of TCP/IP publishes.
+        rec.EventHeader.EventDescriptor.Opcode = 0xFE;
+        rec.EventHeader.ProcessId = 4242;
+        rec.UserData = payload.as_ptr() as *mut core::ffi::c_void;
+        rec.UserDataLength = payload.len() as u16;
+        with_state(|s| {
+            s.capture_raw = true;
+            s.raw.clear();
+            s.counts.clear();
+        });
+        unsafe { on_event(&mut rec) };
+        let (kept, counted) = with_state(|s| {
+            let kept = s
+                .raw
+                .iter()
+                .any(|e| e.opcode == 0xFE && e.pid == 4242 && e.data.len() == payload.len());
+            (kept, s.counts.contains_key(&4242))
+        })
+        .unwrap();
+        with_state(|s| {
+            s.capture_raw = false;
+            s.raw.clear();
+            s.counts.clear();
+        });
+        assert!(kept, "the probe dropped the one opcode it is run to see");
+        assert!(!counted, "an undecoded payload must not be attributed");
     }
 }

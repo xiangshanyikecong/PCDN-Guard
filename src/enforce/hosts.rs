@@ -28,6 +28,22 @@ pub struct Report {
     /// Endpoints now in the region, including the ones already there.
     pub total: usize,
     pub backup: Option<PathBuf>,
+    /// The endpoints are in the file and the resolver was flushed; the read-only bit hosts is
+    /// normally kept under is still off. A separate, retryable condition — not a failed edit.
+    pub readonly_pending: bool,
+}
+
+/// How a write to the file finished. Both variants are committed: they differ only in a file
+/// attribute, so they must not differ in what the caller records. hosts is the durable lever for a
+/// client that runs PCDN in its own process, and an edit reported as a failure is an edit the engine
+/// forgets it made — it stops retrying, never releases the endpoint on `unblock-all`, and the machine
+/// stays sinkholed behind a message saying nothing happened.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Written {
+    /// On disk, and the file is read-only again as it was found.
+    Done,
+    /// On disk, but the read-only bit refused to come back: the file is writable until it is fixed.
+    BitPending,
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -160,7 +176,11 @@ fn strip(text: &[u8]) -> Option<Vec<u8>> {
 /// the same write access as editing hosts does, so the lock can never refuse an edit the operator
 /// could otherwise make, and it never leaves state in a directory nobody thinks to clean.
 fn edit_lock(file: &Path) -> anyhow::Result<crate::win::FileLock> {
-    crate::win::FileLock::acquire(file, Duration::from_secs(5))
+    crate::win::FileLock::acquire(file, Duration::from_secs(5)).map_err(|e| {
+        // Every refusal here is about a writer that is still working: its lock goes away when it
+        // finishes, so the edit is worth another window rather than a closed lever.
+        anyhow::Error::new(Conflict(e.to_string()))
+    })
 }
 
 /// `File::create` truncates before it writes, so anything the operator saved between our read
@@ -168,18 +188,18 @@ fn edit_lock(file: &Path) -> anyhow::Result<crate::win::FileLock> {
 /// so this narrows the window from a whole command to two syscalls and refuses loudly when the
 /// file moved inside it.
 fn recheck(file: &Path, text: &[u8]) -> anyhow::Result<()> {
-    let now = std::fs::read(file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    let now = std::fs::read(file).map_err(|e| read_err(file, e))?;
     if now == text {
         return Ok(());
     }
-    anyhow::bail!(
+    anyhow::bail!(Conflict(format!(
         "{}: {}",
         file.display(),
         t!(
             "文件在我们读取后被其它程序改动，已放弃写入以免覆盖它；请重新执行命令",
             "changed after we read it, so nothing was written and the other edit survives; re-run the command"
         )
-    )
+    )))
 }
 
 fn write_once(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -189,8 +209,26 @@ fn write_once(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
+fn set_readonly_bit(path: &Path, on: bool) -> std::io::Result<()> {
+    let mut p = std::fs::metadata(path)?.permissions();
+    p.set_readonly(on);
+    std::fs::set_permissions(path, p)
+}
+
+/// Put the read-only bit back and report whether it took.
+///
+/// Worth separating from the write: a refused `SetFileAttributesW` leaves the endpoints in the file,
+/// so it is a condition the operator can retry rather than an edit that failed. Nothing is swallowed
+/// silently — the caller turns `BitPending` into a message about a writable hosts file.
+fn restore_bit(path: &Path) -> Written {
+    match set_readonly_bit(path, true) {
+        Ok(()) => Written::Done,
+        Err(_) => Written::BitPending,
+    }
+}
+
 /// Commit `bytes` only while the file still holds the `text` they were computed from.
-fn commit(file: &Path, text: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
+fn commit(file: &Path, text: &[u8], bytes: &[u8]) -> anyhow::Result<Written> {
     recheck(file, text)?;
     write_back(file, bytes)
 }
@@ -200,18 +238,17 @@ fn commit(file: &Path, text: &[u8], bytes: &[u8]) -> anyhow::Result<()> {
 /// Every exit path restores the bit and, when the write failed partway, the bytes we read
 /// first. A run that strands hosts writable — or half-written — is a worse outcome on a
 /// machine every name on it resolves through than the block that failed to land.
-fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+///
+/// A bit that will not come back *after* a successful write is reported as `Written::BitPending`
+/// instead of an error: the edit landed, and a caller that unwinds it as a failure forgets work the
+/// machine is now living with.
+fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
     let before = std::fs::read(path).ok();
     let readonly = std::fs::metadata(path)
         .map(|m| m.permissions().readonly())
         .unwrap_or(false);
-    let set_bit = |on: bool| -> std::io::Result<()> {
-        let mut p = std::fs::metadata(path)?.permissions();
-        p.set_readonly(on);
-        std::fs::set_permissions(path, p)
-    };
     if readonly {
-        set_bit(false).map_err(|e| {
+        set_readonly_bit(path, false).map_err(|e| {
             anyhow::anyhow!("{}: could not clear the read-only bit: {e}", path.display())
         })?;
     }
@@ -220,9 +257,11 @@ fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             .as_deref()
             .map(|b| write_once(path, b).is_ok())
             .unwrap_or(true);
-        if readonly {
-            let _ = set_bit(true);
-        }
+        let bit_back = if readonly {
+            set_readonly_bit(path, true).is_ok()
+        } else {
+            true
+        };
         // The group name stays in English both ways: that is what UAC and `net localgroup` show.
         let why = t!(
             "写入 hosts 需要 Administrators 组成员权限",
@@ -233,17 +272,78 @@ fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         } else {
             t!("；原内容未能还原，请用同目录的 .pcdn-guard.bak 备份恢复", "; its previous contents could NOT be restored, recover them from the .pcdn-guard.bak copy")
         };
-        anyhow::bail!("{}: {e} — {why}{tail}", path.display());
+        // The two halves of the failed path get reported apart too: nothing landed, but a bit
+        // that stays off is a second hole the operator has to close, not a detail of the first.
+        let bit = if bit_back {
+            String::new()
+        } else {
+            t!(
+                "；只读位也未能恢复，hosts 现在可写",
+                "; and the read-only bit did not come back either — hosts is writable now"
+            )
+        };
+        let msg = format!("{}: {e} — {why}{tail}{bit}", path.display());
+        return Err(if held_just_now(&e) {
+            // Somebody holds the file open: the cut is still the right one, only the moment is not.
+            anyhow::Error::new(Conflict(msg))
+        } else {
+            anyhow::anyhow!(msg)
+        });
     }
     if readonly {
-        set_bit(true).map_err(|e| {
-            anyhow::anyhow!(
-                "{}: written, but the read-only bit could not be put back: {e}",
-                path.display()
-            )
-        })?;
+        return Ok(restore_bit(path));
     }
-    Ok(())
+    Ok(Written::Done)
+}
+
+/// Whether a refused read or write says something about *who holds the file right now* rather than
+/// about what this program is allowed to do to it.
+///
+/// Windows hands both the same `ErrorKind::PermissionDenied`-adjacent shape, so the code is the
+/// only honest signal: 32 is ERROR_SHARING_VIOLATION (another program has it open) and 33 is
+/// ERROR_LOCK_VIOLATION (a byte range is held). An access-denied from the ACL is neither, and no
+/// amount of retrying an un-elevated run will make it one.
+fn held_just_now(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
+/// A failed read of the file, keeping the distinction a caller needs: a momentary holder is worth
+/// another window, a missing path or a refused ACL is the operator's to fix.
+fn read_err(file: &Path, e: std::io::Error) -> anyhow::Error {
+    let msg = format!("{}: {e}", file.display());
+    if held_just_now(&e) {
+        anyhow::Error::new(Conflict(msg))
+    } else {
+        anyhow::anyhow!(msg)
+    }
+}
+
+/// A hosts edit refused by the file's state at this moment: another program saved over the bytes we
+/// compared, or still holds it open. The same edit is worth attempting again from a fresh read, so
+/// a caller marks it retryable instead of closing the lever for the run.
+#[derive(Debug)]
+pub struct Conflict(pub String);
+
+impl std::fmt::Display for Conflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Conflict {}
+
+/// The one thing an operator has to do about a write that landed but left hosts writable. Loud and
+/// non-fatal: the block works, the exposure is the thing to fix, and both statements have to survive
+/// being read next to a success line.
+fn warn_bit_pending(file: &Path) {
+    let p = file.display().to_string();
+    eprintln!(
+        "[hosts] {}",
+        t!(
+            "已写入，但只读位没能恢复：{p} 现在可写。请执行 `attrib +R` 重新加上（下一次黑洞写入也会补上）；黑洞本身已生效。",
+            "the entries are in place, but the read-only bit did not come back: {p} is writable now. Run `attrib +R` on it (the next sinkhole write sets it again); the sinkhole itself is live."
+        )
+    )
 }
 
 /// `ipconfig /flushdns` so a name cached minutes ago stops resolving to the old answer.
@@ -263,7 +363,7 @@ fn flush_if_system(file: &Path) {
 /// the same bytes.
 pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
     let _lock = edit_lock(file)?;
-    let text = std::fs::read(file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
     let mut report = Report::default();
     let mut have = domains(&text);
     for d in add {
@@ -295,8 +395,12 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
         return Ok(report);
     }
     report.backup = backup(file)?;
-    commit(file, &text, &splice(&text, &have))?;
+    let wrote = commit(file, &text, &splice(&text, &have))?;
+    report.readonly_pending = wrote == Written::BitPending;
     flush_if_system(file);
+    if report.readonly_pending {
+        warn_bit_pending(file);
+    }
     Ok(report)
 }
 
@@ -325,7 +429,7 @@ fn backup(file: &Path) -> anyhow::Result<Option<PathBuf>> {
 /// Remove specific endpoints, keeping the rest of the region.
 pub fn remove(file: &Path, drop: &[String]) -> anyhow::Result<usize> {
     let _lock = edit_lock(file)?;
-    let text = std::fs::read(file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
     let gone: Vec<String> = drop.iter().map(|d| d.trim().to_ascii_lowercase()).collect();
     let have = domains(&text);
     let keep: Vec<String> = have.iter().filter(|d| !gone.contains(d)).cloned().collect();
@@ -338,7 +442,10 @@ pub fn remove(file: &Path, drop: &[String]) -> anyhow::Result<usize> {
     } else {
         splice(&text, &keep)
     };
-    commit(file, &text, &next)?;
+    // The removal is committed whatever the bit does, so the caller's count stays true.
+    if commit(file, &text, &next)? == Written::BitPending {
+        warn_bit_pending(file);
+    }
     flush_if_system(file);
     Ok(removed)
 }
@@ -346,13 +453,15 @@ pub fn remove(file: &Path, drop: &[String]) -> anyhow::Result<usize> {
 /// Take the whole region out. The backup is left in place for the operator to diff or restore.
 pub fn clear(file: &Path) -> anyhow::Result<usize> {
     let _lock = edit_lock(file)?;
-    let text = std::fs::read(file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
     let gone = domains(&text).len();
     if gone == 0 && locate(&text).is_none() {
         return Ok(0);
     }
     let next = strip(&text).unwrap_or_else(|| text.clone());
-    commit(file, &text, &next)?;
+    if commit(file, &text, &next)? == Written::BitPending {
+        warn_bit_pending(file);
+    }
     flush_if_system(file);
     Ok(gone)
 }
@@ -361,7 +470,7 @@ pub fn clear(file: &Path) -> anyhow::Result<usize> {
 /// tell the operator that nothing was ever blocked here, and an access-denied or locked file would
 /// make that claim sound like a fact.
 pub fn is_ours(file: &Path) -> anyhow::Result<bool> {
-    let text = std::fs::read(file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+    let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
     Ok(locate(&text).is_some())
 }
 
@@ -373,8 +482,8 @@ pub fn is_ours_bytes(text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at, remove, splice,
-        strip, valid, BEGIN, END, SINK4,
+        apply, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at, remove,
+        restore_bit, splice, strip, valid, write_back, Conflict, Written, BEGIN, END, SINK4,
     };
     use std::path::Path;
 
@@ -596,6 +705,43 @@ mod tests {
         cleanup(&f);
     }
 
+    /// A committed edit and a bit that will not come back are different outcomes, and only the
+    /// second one is the operator's to retry: forcing `SetFileAttributesW` to refuse a file we just
+    /// wrote needs an ACL an ordinary test cannot arrange, so the decision is checked where it is
+    /// made, and a clean apply is checked to report no stray condition.
+    #[test]
+    fn a_refused_bit_is_not_reported_as_a_failed_edit() {
+        let f = tmp("hosts-bit");
+        std::fs::write(&f, stock()).unwrap();
+        let mut p = std::fs::metadata(&f).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&f, p).unwrap();
+        // The ordinary outcome: the bytes land and the bit comes back, so there is nothing to warn
+        // the operator about.
+        let next = splice(&std::fs::read(&f).unwrap(), &["a.com".to_string()]);
+        assert_eq!(write_back(&f, &next).unwrap(), Written::Done);
+        // A path that no longer exists cannot take the attribute. That is the pending case, and it
+        // is reported instead of unwinding an edit that did land. The bit has to come off first:
+        // Windows refuses to delete or rewrite a read-only file, which is the whole hazard the
+        // pending case describes.
+        // Windows-only: this is literally the read-only attribute being taken off, which is the
+        // case the test is about. The Unix lint has no meaning for a file attribute on NTFS.
+        #[allow(clippy::permissions_set_readonly_false)]
+        let off = |file: &Path| {
+            let mut p = std::fs::metadata(file).unwrap().permissions();
+            p.set_readonly(false);
+            std::fs::set_permissions(file, p).unwrap();
+        };
+        off(&f);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(restore_bit(&f), Written::BitPending);
+        std::fs::write(&f, stock()).unwrap();
+        let r = apply(&f, &["a.com".to_string()]).unwrap();
+        assert!(!r.readonly_pending, "a clean edit reported a stray bit");
+        assert_eq!(r.added, vec!["a.com".to_string()]);
+        cleanup(&f);
+    }
+
     /// Two commands, one file: the second must not be able to overwrite what the first wrote.
     #[test]
     fn a_foreign_edit_stops_the_commit() {
@@ -609,6 +755,13 @@ mod tests {
         // The wording follows the panel language, so match the fact rather than the sentence.
         let msg = err.to_string();
         assert!(msg.contains("changed") || msg.contains("改动"), "{msg}");
+        // Marked as worth retrying, and still recognisable as such once the caller wraps it for
+        // display: guard.rs closes the sinkhole lever for the run on anything it cannot identify
+        // as a conflict, so the marker has to survive the context chain, not just the first hop.
+        assert!(
+            err.context("hosts").downcast_ref::<Conflict>().is_some(),
+            "a conflict hid behind the context it was reported in"
+        );
         assert!(
             String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("printer.local"),
             "the commit clobbered the other editor"

@@ -229,11 +229,13 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     // Pin the theme before styling it: on "auto", egui follows the OS and the widgets keep the
     // stock style while everything painted by hand stays ours.
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
-    let mut style = Style::default();
-    style.visuals = if dark {
-        Visuals::dark()
-    } else {
-        Visuals::light()
+    let mut style = Style {
+        visuals: if dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        },
+        ..Default::default()
     };
     let p = palette(dark);
     let v = &mut style.visuals;

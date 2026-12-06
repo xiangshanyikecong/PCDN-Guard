@@ -46,6 +46,8 @@ windows = { version = "0.62", features = [
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Rpc",
+    # WriteFile: naming the holder inside a lock sidecar, through the handle that holds it.
+    "Win32_System_IO",
 ] }
 
 [profile.release]

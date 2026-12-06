@@ -24,7 +24,7 @@ use config::Config;
 use enforce::hosts;
 use i18n::Lang;
 use rules::{Kind, Registry};
-use score::{Action, Judge, Mode};
+use score::{Action, Judge, Mode, Verdict};
 use win::{human_mbps, human_rate, pad};
 
 #[derive(Parser)]
@@ -150,7 +150,7 @@ enum Cmd {
         /// Stop after N windows; 0 runs until Ctrl-C
         #[arg(long, default_value_t = 0)]
         windows: u32,
-        /// Report decisions without touching anything
+        /// Rehearse: automatic decisions are reported, not applied; manual block/release still act
         #[arg(long)]
         dry_run: bool,
     },
@@ -163,7 +163,7 @@ enum Cmd {
         mode: Option<Mode>,
         #[arg(long)]
         interval: Option<f64>,
-        /// Report decisions without touching anything
+        /// Rehearse: automatic decisions are reported, not applied; manual block/release still act
         #[arg(long)]
         dry_run: bool,
     },
@@ -523,6 +523,13 @@ fn rank_target(p: &collect::sampler::ProcStat, target: &str) -> u8 {
     }
 }
 
+/// Whether a window's match displaces the verdict already held. A stronger name always does; an
+/// equally strong one does too, because the later window is the fresher measurement; a weaker one
+/// never does, or a substring collision would silence the exact process already explained.
+fn keep_match(new: u8, held: Option<u8>) -> bool {
+    held.is_none_or(|h| new >= h)
+}
+
 fn explain_cmd(
     target: &str,
     interval: f64,
@@ -533,7 +540,7 @@ fn explain_cmd(
     let reg = registry(rules);
     let mut sampler = Sampler::start()?;
     let mut judge = Judge::new(reg.clone());
-    let mut last = None;
+    let mut last: Option<(u8, u32, f64, Verdict)> = None;
     for _ in 0..windows.max(1) {
         let snap = sampler.sample(interval);
         let verdicts = judge.evaluate(&snap, Mode::Observe);
@@ -543,12 +550,13 @@ fn explain_cmd(
             .into_iter()
             .filter(|(p, _)| rank_target(p, target) > 0)
             .min_by_key(|(p, _)| std::cmp::Reverse(rank_target(p, target)));
-        match hit {
-            Some((p, v)) => last = Some((p.pid, snap.secs, v)),
-            None => continue,
+        let Some((p, v)) = hit else { continue };
+        let rank = rank_target(p, target);
+        if keep_match(rank, last.as_ref().map(|(r, ..)| *r)) {
+            last = Some((rank, p.pid, snap.secs, v));
         }
     }
-    let Some((pid, secs, v)) = last else {
+    let Some((_, pid, secs, v)) = last else {
         println!("no traffic attributed to {target} in {windows} window(s)");
         return Ok(());
     };
@@ -569,6 +577,9 @@ fn explain_cmd(
     Ok(())
 }
 
+/// `block`'s argument list, one parameter per CLI flag. Clap hands them over flat, and grouping them
+/// into a struct would move every flag away from the subcommand definition that names it.
+#[allow(clippy::too_many_arguments)]
 fn block_cmd(
     pid: Option<u32>,
     name: Option<String>,
@@ -661,14 +672,22 @@ fn block_cmd(
     Ok(())
 }
 
+/// The config `block` has to honour, or the reason it cannot be known. Defaults stand for a machine
+/// that has no config file; a file that exists but will not load says nothing about which processes
+/// the operator exempted, and falling back to defaults there would install persistent filters
+/// against a name the file may well have put on the allow list.
+fn blockable_config(path: Option<PathBuf>) -> anyhow::Result<Config> {
+    match path {
+        Some(p) if p.exists() => Config::load(&p),
+        _ => Ok(Config::default()),
+    }
+}
+
 /// `block` points a gun at one process, and the automatic path refuses some targets. The manual
 /// path asks the same policy: without it, `block --image C:\Windows\System32\csrss.exe`
 /// would take the machine down along with whatever node client the operator meant.
 fn check_blockable(image: &str) -> anyhow::Result<()> {
-    let cfg = Config::default_path()
-        .filter(|p| p.exists())
-        .and_then(|p| Config::load(&p).ok())
-        .unwrap_or_default();
+    let cfg = blockable_config(Config::default_path())?;
     let name = std::path::Path::new(image)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -678,7 +697,7 @@ fn check_blockable(image: &str) -> anyhow::Result<()> {
     }
     let why = cfg.leave_alone_reason(&name, image).unwrap_or("protected");
     anyhow::bail!(
-        "{image} is off limits ({why}); block is for node clients, not system or conferencing          processes — use netsh or wf.msc if you really mean it"
+        "{image} is off limits ({why}); block is for node clients, not system or conferencing processes — use netsh or wf.msc if you really mean it"
     )
 }
 
@@ -796,6 +815,7 @@ fn block_domain(
     }
     let d = write;
     let mut pinned: Vec<guard::Pin> = Vec::new();
+    let mut filters = 0usize;
     match enforce::wfp::Guard::open() {
         Err(e) => out.push(format!("wfp: no live-address pin ({e})")),
         Ok(g) => {
@@ -809,19 +829,16 @@ fn block_domain(
                     }
                 ));
             } else {
-                let mut n = 0usize;
-                for a in &real {
-                    n += guard_filter(&g, *a, port, proto);
-                    pinned.push(guard::Pin {
-                        domain: d.clone(),
-                        ip: a.to_string(),
-                        port,
-                        proto,
-                    });
-                }
-                out.push(format!(
-                    "wfp: pinned {} live address(es), {n} filter(s)",
-                    real.len()
+                let landed: Vec<usize> = real
+                    .iter()
+                    .map(|a| guard_filter(&g, *a, port, proto))
+                    .collect();
+                filters = landed.iter().sum();
+                pinned = recorded_pins(&d, &real, &landed, port, proto);
+                let (ok_n, real_n) = (pinned.len(), real.len());
+                out.push(t!(
+                    "wfp：已固定 {ok_n}/{real_n} 个地址，共 {filters} 条过滤器",
+                    "wfp: pinned {ok_n}/{real_n} live address(es), {filters} filter(s)"
                 ));
             }
         }
@@ -831,12 +848,54 @@ fn block_domain(
         // would leave the operator defending a peer that was never touched.
         anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
     }
-    if let Err(e) = guard::record_block(&d, &pinned) {
-        out.push(format!("state: {e}"));
-    }
+    // A ledger that refuses the pins hides them from `unblock --domain`, which finds filters only
+    // through the record. The hosts half really did land and is undone by that same command, so the
+    // two are reported apart: the filter list names the addresses the operator has to lift by hand.
+    let unrecorded = match guard::record_block(&d, &pinned) {
+        Err(e) if !pinned.is_empty() => Some(e.to_string()),
+        Err(e) => {
+            out.push(format!("state: {e}"));
+            None
+        }
+        Ok(()) => None,
+    };
     println!("{}", out.join("\n"));
+    if let Some(e) = unrecorded {
+        let by_ip = pinned
+            .iter()
+            .map(|p| p.ip.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(anyhow::anyhow!(t!(
+            "{e} — 已为 {d} 安装 {filters} 条过滤器但未写入记录（{by_ip}），请用 `pcdn-guard unblock --ip <地址>` 逐条解除，或 `unblock-all`",
+            "{e} — {filters} filter(s) installed for {d} are not recorded ({by_ip}); lift them with `pcdn-guard unblock --ip <address>` per address, or `unblock-all`"
+        )));
+    }
     println!("undo with `pcdn-guard unblock --domain {d}` or `unblock-all`");
     Ok(())
+}
+
+/// Pins worth recording: one per address the engine actually placed a filter for. An address it
+/// rejected has nothing to lift, and recording it would promise `unblock --domain` coverage for a
+/// rule that was never written.
+fn recorded_pins(
+    domain: &str,
+    addrs: &[IpAddr],
+    landed: &[usize],
+    port: Option<u16>,
+    proto: Option<u8>,
+) -> Vec<guard::Pin> {
+    addrs
+        .iter()
+        .zip(landed)
+        .filter(|(_, n)| **n > 0)
+        .map(|(a, _)| guard::Pin {
+            domain: domain.to_string(),
+            ip: a.to_string(),
+            port,
+            proto,
+        })
+        .collect()
 }
 
 fn guard_filter(g: &enforce::wfp::Guard, a: IpAddr, port: Option<u16>, proto: Option<u8>) -> usize {
@@ -869,37 +928,67 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
     pids.dedup();
     let (recorded, _) = guard::load_state();
     let mut done: Vec<enforce::throttle::Target> = Vec::new();
-    let mut released: Vec<u32> = Vec::new();
+    let mut released: Vec<enforce::throttle::Target> = Vec::new();
     let mut ok = 0usize;
     for p in &pids {
-        // Releasing has to know both what the class was before we changed it and which process
-        // instance we changed. The record left by the guard (or by this command) is the only
-        // place that says so; without it the class stays as found rather than being guessed.
-        let t = match (off, recorded.iter().find(|x| x.pid == *p).copied()) {
-            (true, Some(r)) => r,
-            (true, None) => enforce::throttle::Target {
-                pid: *p,
-                created: enforce::throttle::target(*p).created,
-                priority: 0,
-                power: false,
-            },
-            _ => enforce::throttle::target(*p),
-        };
-        match enforce::throttle::set(t, !off) {
-            // The returned record is what was actually applied — it knows whether the power
-            // throttle landed, which is the second lever a release has to lift.
+        if off {
+            // A release is written against the record, not against a fresh read of the process: the
+            // class the pid had *before* we touched it exists nowhere else. `release_all` is the
+            // same sweep `unblock-all` runs, so a number whose process exited — or that changed
+            // hands — retires its row here instead of rewriting the stranger's priority, and a
+            // protected process that will not answer stays throttled with its record intact.
+            let t = match recorded.iter().find(|x| x.pid == *p).copied() {
+                Some(r) => r,
+                None => enforce::throttle::Target {
+                    pid: *p,
+                    created: procs::created(*p),
+                    priority: 0,
+                    power: false,
+                },
+            };
+            let rel = enforce::throttle::release_all(std::slice::from_ref(&t));
+            if rel.clean() {
+                ok += 1;
+                released.extend(rel.done);
+            } else if let Some((_, e)) = rel.failed.first() {
+                eprintln!("[throttle] pid {p}: {e}");
+            }
+            continue;
+        }
+        // The returned record is what was actually applied — it knows whether the power throttle
+        // landed, which is the second lever a release has to lift.
+        match enforce::throttle::set(enforce::throttle::target(*p), true) {
             Ok(applied) => {
                 ok += 1;
-                if off {
-                    // Only a confirmed restore leaves the ledger: a pid whose class we could not
-                    // put back has to keep its record for the next attempt.
-                    released.push(*p);
-                } else {
-                    done.push(applied);
-                }
+                done.push(applied);
             }
             Err(e) => eprintln!("[throttle] pid {p}: {e}"),
         }
+    }
+    // The record has to survive before the change is worth keeping. A process left at IDLE with no
+    // ledger row is stranded: neither `throttle --off` nor `unblock-all` can know what to restore
+    // it to, so a write that fails rolls the changes back rather than reporting an undo nobody has.
+    let mut record_err: Option<String> = None;
+    let mut owed: Vec<(enforce::throttle::Target, String)> = Vec::new();
+    if !off {
+        if let Err(e) = guard::record_throttled(&done) {
+            record_err = Some(e.to_string());
+            for t in &done {
+                if let Err(re) = enforce::throttle::set(*t, false) {
+                    owed.push((*t, re.to_string()));
+                }
+            }
+            if !owed.is_empty() {
+                // A pid still at IDLE has to stay recoverable, so the write is retried for exactly
+                // those rows; if it refuses again the error below hands the class to the operator.
+                let keep: Vec<enforce::throttle::Target> = owed.iter().map(|(t, _)| *t).collect();
+                if let Err(re) = guard::record_throttled(&keep) {
+                    eprintln!("[state] {re}");
+                }
+            }
+        }
+    } else if let Err(e) = guard::forget_throttled(&released) {
+        eprintln!("[state] {e}");
     }
     println!(
         "{} {ok}/{} pid(s): {}",
@@ -916,17 +1005,42 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
             None => println!("  pid {p}: priority unreadable (gone or protected)"),
         }
     }
-    if !off {
-        if let Err(e) = guard::record_throttled(&done) {
-            // The processes are already at IDLE. Saying nothing here means the next
-            // `unblock-all` has no record to restore them from.
-            eprintln!("[state] {e}");
-        }
-        println!("priority drops to IDLE and the process stops claiming the machine; a bandwidth cap needs the tunnel shaper");
-    } else if let Err(e) = guard::forget_throttled(&released) {
-        eprintln!("[state] {e}");
+    if off {
+        return Ok(());
     }
-    Ok(())
+    let Some(e) = record_err else {
+        println!("priority drops to IDLE and the process stops claiming the machine; a bandwidth cap needs the tunnel shaper");
+        return Ok(());
+    };
+    if owed.is_empty() {
+        let rolled = done.len();
+        return Err(anyhow::anyhow!(t!(
+            "{e} — 未能写入撤销记录，已将 {rolled} 个进程恢复为原来的优先级，本次没有限流",
+            "{e} — the undo record could not be written, so {rolled} pid(s) were restored to their original class; nothing is throttled"
+        )));
+    }
+    let owed_n = owed.len();
+    let detail = owed
+        .iter()
+        .map(|(t, r)| format!("{r} [{}]", recovery_hint(t)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(anyhow::anyhow!(t!(
+        "{e} — 已回滚，但有 {owed_n} 个进程仍停在 IDLE：{detail}；请立即手动恢复该优先级",
+        "{e} — rollback left {owed_n} pid(s) at IDLE: {detail}; restore those classes by hand now"
+    )))
+}
+
+/// What it takes to undo a throttle without the ledger: the pid and the class it had before we
+/// touched it. The number is printed as the flag value because `pri_name` has no arm for every
+/// class the OS can return.
+fn recovery_hint(t: &enforce::throttle::Target) -> String {
+    format!(
+        "pid {} was {} (0x{:04x})",
+        t.pid,
+        pri_name(t.priority),
+        t.priority
+    )
 }
 
 /// `GetPriorityClass` returns the creation-flag bits; name the ones that matter.
@@ -943,8 +1057,26 @@ fn pri_name(v: u32) -> &'static str {
     }
 }
 
+/// Whether a ledger row still owes an undo after a release sweep. A row this run never acted on is
+/// somebody else's work — a second shell can throttle a pid, or restate one, between `load_state`
+/// and this write — so only a row the sweep confirmed finished may be dropped.
+fn throttle_row_owed(
+    row: &enforce::throttle::Target,
+    snapshot: &[enforce::throttle::Target],
+    failed: &[u32],
+) -> bool {
+    match snapshot.iter().find(|t| t.pid == row.pid) {
+        None => true,
+        Some(acted) => failed.contains(&row.pid) || row != acted,
+    }
+}
+
 fn unblock_all_cmd() -> anyhow::Result<()> {
     let mut out = Vec::new();
+    // What the switch was asked to undo and did not: one line each, and the reason the command ends
+    // in an error. A script that reads exit 0 as "the machine is clear" must not see that while a
+    // filter is still dropping traffic or a pid is still at IDLE.
+    let mut owed: Vec<String> = Vec::new();
     let mut wfp_clean = true;
     match enforce::wfp::Guard::open() {
         Ok(g) => {
@@ -957,6 +1089,7 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
                     out.push(format!("removed {n} filter(s)"));
                     if !failed.is_empty() {
                         wfp_clean = false;
+                        owed.push(format!("{} WFP filter(s) still installed", failed.len()));
                         out.push(format!("  {} could not be deleted:", failed.len()));
                         for f in failed.iter().take(5) {
                             out.push(format!("  {f}"));
@@ -965,12 +1098,14 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
                 }
                 Err(e) => {
                     wfp_clean = false;
+                    owed.push(format!("WFP filters were not touched: {e}"));
                     out.push(format!("wfp: not touched ({e})"));
                 }
             }
         }
         Err(e) => {
             wfp_clean = false;
+            owed.push(format!("WFP filters were not touched: {e}"));
             out.push(format!("wfp: not touched ({e})"));
         }
     }
@@ -988,48 +1123,94 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
                 "hosts: removed {n} sinkholed endpoint(s) from {}",
                 f.display()
             )),
-            Err(e) => out.push(format!("hosts: {e}")),
+            Err(e) => {
+                owed.push(format!(
+                    "hosts region of {} is still in place: {e}",
+                    f.display()
+                ));
+                out.push(format!("hosts: {e}"));
+            }
         }
     }
     let (pids, blocked) = guard::load_state();
     let rel = enforce::throttle::release_all(&pids);
+    let failed: Vec<u32> = rel.failed.iter().map(|(p, _)| *p).collect();
     out.push(format!("released {} throttled process(es)", rel.done.len()));
     for (pid, e) in rel.failed.iter().take(3) {
         out.push(format!("  pid {pid}: {e}"));
+    }
+    if !failed.is_empty() {
+        owed.push(format!(
+            "{failed_n} pid(s) still throttled",
+            failed_n = failed.len()
+        ));
     }
     if !blocked.is_empty() {
         out.push(format!("had blocked: {}", blocked.join(", ")));
     }
     if let Some(p) = Config::state_path() {
-        // The file goes only when there is nothing left to undo. Deleting it after a partial
-        // release destroys the last copy of those processes' original priority class.
-        let keep = !rel.failed.is_empty() || !wfp_clean;
-        let r = if keep {
-            guard::with_state(|st| {
-                st.throttled
-                    .retain(|t| rel.failed.iter().any(|(p, _)| *p == t.pid));
-                if wfp_clean {
-                    st.blocked.clear();
-                    st.hosts.clear();
-                    st.pins.clear();
-                }
-            })
-            .map(|_| ())
-        } else {
-            std::fs::remove_file(&p).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
-        };
-        if let Err(e) = r {
-            out.push(format!("state: {e}"));
-        } else if keep {
-            out.push(format!(
-                "state: kept {} (still undoable work: {} throttle(s))",
-                p.display(),
-                rel.failed.len()
-            ));
+        // Pruned under the ledger's own lock, and only row by row: deleting the file after a
+        // partial release destroyed the last copy of those processes' original priority class, and
+        // filtering on the earlier snapshot threw away records this command never acted on.
+        let r = guard::with_state(|st| {
+            st.throttled
+                .retain(|t| throttle_row_owed(t, &pids, &failed));
+            if wfp_clean {
+                st.blocked.clear();
+                st.hosts.clear();
+                st.pins.clear();
+            }
+            st.throttled.len()
+        });
+        match r {
+            Ok(0) => {}
+            Ok(left) => {
+                owed.push(format!("{left} throttle record(s) still owed"));
+                out.push(format!(
+                    "state: kept {} ({left} throttle record(s) still undoable)",
+                    p.display()
+                ));
+            }
+            Err(e) => {
+                owed.push(format!("state: {e}"));
+                out.push(format!("state: {e}"));
+            }
         }
     }
     println!("{}", out.join("\n"));
+    if !owed.is_empty() {
+        anyhow::bail!("unblock-all did not finish: {}", owed.join("; "));
+    }
     Ok(())
+}
+
+/// Whether two ledger rows name the same endpoint filter. The protocol is part of the identity, so
+/// an any-protocol pin and a TCP pin on one address and port are two rules, not one rule recorded
+/// twice.
+fn same_endpoint(a: &guard::Pin, b: &guard::Pin) -> bool {
+    a.ip == b.ip && a.port == b.port && a.proto == b.proto
+}
+
+/// Which of a domain's recorded pins this command may lift: the port the operator named, and not an
+/// endpoint another blocked domain also claims. The rest stay in the record — a port the command
+/// passed over is a later run's work, and a shared endpoint belongs to the other name until that one
+/// is lifted.
+fn split_pins(
+    mine: &[guard::Pin],
+    shared: &[guard::Pin],
+    port: Option<u16>,
+) -> (Vec<guard::Pin>, Vec<guard::Pin>) {
+    let mut lift = Vec::new();
+    let mut held = Vec::new();
+    for p in mine {
+        let wanted = port.is_none_or(|w| p.port == Some(w));
+        if wanted && !shared.iter().any(|q| same_endpoint(p, q)) {
+            lift.push(p.clone());
+        } else {
+            held.push(p.clone());
+        }
+    }
+    (lift, held)
 }
 
 fn unblock_cmd(
@@ -1051,6 +1232,11 @@ fn unblock_cmd(
         // The live-address half comes out of the undo record, never from a fresh lookup: hosts now
         // answers this name with the sinkhole, so re-resolving would lift the wrong address, and a
         // name that has left DNS could not be lifted at all.
+        //
+        // The ledger hands a domain's pins out only by taking them, so they go straight back before
+        // a filter is touched. From there on every deletion runs against a record that still names
+        // every one of them, and an interrupted run leaves an undo rather than a live filter that
+        // nothing can lift by name.
         let (pins, shared) = match guard::take_pins(&d) {
             Ok(v) => v,
             Err(e) => {
@@ -1058,17 +1244,35 @@ fn unblock_cmd(
                 (Vec::new(), Vec::new())
             }
         };
-        let (lift, held): (Vec<guard::Pin>, Vec<guard::Pin>) = pins
-            .into_iter()
-            .partition(|p| port.is_none() || p.port == port);
-        let mut retry: Vec<guard::Pin> = held;
+        if !pins.is_empty() {
+            // An empty hand-back is either no record at all or a ledger this command could not read,
+            // and in neither case did it just lose rows it still owes.
+            if let Err(e) = guard::restore_pins(&d, &pins) {
+                let pin_n = pins.len();
+                let by_ip = pins
+                    .iter()
+                    .map(|p| p.ip.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                // Nothing has been lifted, so this is the ledger losing rows it still owes.
+                // `unblock --ip` is the only undo left for an address no record names.
+                return Err(anyhow::anyhow!(t!(
+                    "state: {e} — {d} 的 {pin_n} 个地址（{by_ip}）可能已不在记录里，请用 `unblock --ip <地址>` 或 `unblock-all` 解除",
+                    "state: {e} — the {pin_n} address(es) of {d} ({by_ip}) may no longer be recorded; lift them with `unblock --ip <address>` or `unblock-all`"
+                )));
+            }
+        }
+        let (lift, held) = split_pins(&pins, &shared, port);
+        // Everything this command does not confirm deleted stays in the record.
+        let mut owed = held;
+        let mut missed = 0usize;
         let mut removed = 0usize;
-        let mut skip = 0usize;
         if !lift.is_empty() {
             match enforce::wfp::Guard::open() {
                 Err(e) => {
                     println!("wfp: {} pinned address(es) left in place ({e})", lift.len());
-                    retry.extend(lift.iter().cloned());
+                    missed = lift.len();
+                    owed.extend(lift.iter().cloned());
                 }
                 Ok(g) => {
                     for p in &lift {
@@ -1078,36 +1282,53 @@ fn unblock_cmd(
                             // kept rather than dropped on the floor.
                             Err(e) => {
                                 println!("wfp: {} is not an address ({e}), record kept", p.ip);
-                                retry.push(p.clone());
+                                missed += 1;
+                                owed.push(p.clone());
                                 continue;
                             }
                         };
-                        match g.unblock_remote(a, p.port, p.proto) {
+                        // `release_pin` rather than `unblock_remote`: this row names one rule, and a
+                        // second blocked domain can hold a narrower rule on the same address, which
+                        // an address-wide release would lift along with it.
+                        match g.release_pin(a, p.port, p.proto) {
                             Ok(x) => removed += x,
                             Err(e) => {
                                 println!(
                                     "wfp: {a}{}: {e}",
                                     p.port.map(|x| format!(":{x}")).unwrap_or_default()
                                 );
-                                retry.push(p.clone());
+                                missed += 1;
+                                owed.push(p.clone());
                             }
                         }
                     }
                 }
             }
         }
-        if !shared.is_empty() {
-            skip = shared.len();
+        let skip = shared.len();
+        if skip > 0 {
             println!(
-                "wfp: left {} endpoint(s) alone — another blocked domain names the same address",
-                skip
+                "wfp: left {skip} endpoint(s) alone — another blocked domain names the same address"
             );
         }
-        if retry.is_empty() {
-            if let Err(e) = guard::forget_host(&d) {
-                println!("state: {e}");
+        // The record only loses the rows whose filter is gone, which is every lifted pin that did
+        // not error out. This is the command's own state write, after the deletions have finished.
+        if !pins.is_empty() {
+            if let Err(e) = guard::with_state(|st| {
+                st.pins
+                    .retain(|p| p.domain != d || owed.iter().any(|q| same_endpoint(p, q)))
+            }) {
+                let left = owed.len();
+                println!(
+                    "state: {e} — {left} pin(s) for {d} are still recorded, re-run to prune them"
+                );
             }
-            if lift.is_empty() && skip == 0 {
+        }
+        if let Err(e) = guard::forget_host(&d) {
+            println!("state: {e}");
+        }
+        if missed == 0 {
+            if pins.is_empty() {
                 println!(
                     "wfp: no address record for {d} — if a port rule was installed by hand, lift it with `unblock --ip <addr>` or `unblock-all`"
                 );
@@ -1115,17 +1336,9 @@ fn unblock_cmd(
                 println!("wfp: {removed} filter(s) removed for {d}");
             }
         } else {
-            let left = retry.len();
-            match guard::restore_pins(&d, &retry) {
-                Err(e) => println!("state: {e} — {left} pin(s) may not be recorded any more"),
-                Ok(()) => println!(
-                    "state: kept {left} pin(s) for {d}; re-run once the engine is reachable"
-                ),
-            }
-            if let Err(e) = guard::forget_host(&d) {
-                println!("state: {e}");
-            }
-            println!("wfp: {removed} filter(s) removed, {left} still owed");
+            let left = owed.len();
+            println!("state: kept {left} pin(s) for {d}; re-run once the engine is reachable");
+            println!("wfp: {removed} filter(s) removed, {missed} still owed");
         }
         return Ok(());
     }
@@ -1582,7 +1795,9 @@ fn probe_cmd(seconds: f64, dump: usize) -> anyhow::Result<()> {
     // kernel capture and its reader thread to measure nothing is the part worth avoiding.
     let seconds = config::checked_interval(seconds)?;
     let mut s = collect::etw::start("probe", true)?;
-    s.pump();
+    // A pump that cannot attach leaves the buffer empty, and a probe that then reports "0 event(s)"
+    // reads like an idle machine rather than a capture that never started.
+    s.pump()?;
     println!("capturing {seconds}s from the TCP/IP provider …");
     std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
     let raw = collect::etw::take_raw();
@@ -1673,7 +1888,13 @@ fn hex(b: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{names_addr, pinnable};
+    use super::{
+        blockable_config, keep_match, names_addr, pinnable, rank_target, recorded_pins,
+        recovery_hint, same_endpoint, split_pins, throttle_row_owed,
+    };
+    use crate::collect::sampler::ProcStat;
+    use crate::enforce::throttle::Target;
+    use crate::guard;
     use std::net::IpAddr;
 
     fn a(s: &str) -> IpAddr {
@@ -1722,5 +1943,170 @@ mod tests {
         assert!(pinnable(a("203.0.113.7")));
         assert!(pinnable(a("2001:db8::1")));
         assert!(!pinnable(a("::1")));
+    }
+
+    /// One window matching `target` as a substring of an unrelated process must not replace the
+    /// exact process an earlier window named: `explain` would then print evidence for somebody
+    /// else. Equal ranks go to the newer window, which is the fresher measurement.
+    #[test]
+    fn the_strongest_explain_match_is_kept() {
+        let mut held: Option<u8> = None;
+        for r in [1u8, 3, 2, 1] {
+            if keep_match(r, held) {
+                held = Some(r);
+            }
+        }
+        assert_eq!(held, Some(3));
+
+        let mut winner = 0u32;
+        held = None;
+        for (i, r) in [(1u32, 2u8), (2, 2), (3, 1)] {
+            if keep_match(r, held) {
+                held = Some(r);
+                winner = i;
+            }
+        }
+        assert_eq!((held, winner), (Some(2), 2));
+
+        // The ranks the windows are scored with, in the order `explain` reads them.
+        let p = ProcStat {
+            pid: 3,
+            name: "python3.exe".into(),
+            ..Default::default()
+        };
+        assert_eq!(rank_target(&p, "3"), 3);
+        assert_eq!(rank_target(&p, "python3.exe"), 2);
+        assert_eq!(rank_target(&p, "python"), 1);
+        assert_eq!(rank_target(&p, "vlc"), 0);
+    }
+
+    /// A config that exists but will not load says nothing about which names the operator exempted.
+    /// Falling back to the built-in allow list there would let `block` sinkhole the one process the
+    /// file protects, so the load error has to stop the command instead.
+    #[test]
+    fn an_unloadable_config_does_not_discard_the_exemptions() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-block-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(&good, r#"{"allow":["meeting-helper.exe"]}"#).unwrap();
+        let cfg = blockable_config(Some(good)).unwrap();
+        assert!(!cfg.may_act("meeting-helper.exe", "D:\\apps\\meeting-helper.exe"));
+        assert!(cfg.may_act("node.exe", "D:\\apps\\node.exe"));
+
+        // No file is the one case defaults stand for.
+        assert!(blockable_config(Some(dir.join("absent.json"))).is_ok());
+        assert!(blockable_config(None).is_ok());
+
+        // A window the file states badly is not a config that will not load: `--interval` repairs it
+        // on the command line, and its exemptions still have to be honoured. Malformed JSON is the
+        // case that says nothing, and that is the one this command may not answer with defaults.
+        let broken = dir.join("broken.json");
+        std::fs::write(&broken, r#"{"allow": ["meeting-helper.exe""#).unwrap();
+        let e = blockable_config(Some(broken)).unwrap_err();
+        assert!(e.to_string().contains("broken.json"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pin is the promise that `unblock --domain` can find the filter again. An address the engine
+    /// refused has no filter to find, and recording it would report a block that was never installed.
+    #[test]
+    fn only_addresses_that_landed_are_pinned() {
+        let addrs = vec![a("203.0.113.1"), a("203.0.113.2"), a("203.0.113.3")];
+        let pin = |ip: &str| guard::Pin {
+            domain: "cdn.example".into(),
+            ip: ip.into(),
+            port: Some(443),
+            proto: Some(6),
+        };
+        assert_eq!(
+            recorded_pins("cdn.example", &addrs, &[0, 4, 2], Some(443), Some(6)),
+            vec![pin("203.0.113.2"), pin("203.0.113.3")]
+        );
+        assert!(recorded_pins("cdn.example", &addrs, &[0, 0, 0], None, None).is_empty());
+        // One filter over the layers is still an installed rule, and a `landed` list that runs out
+        // cannot invent a pin for an address that was never tried.
+        assert_eq!(
+            recorded_pins("cdn.example", &addrs, &[1, 0, 0], None, None).len(),
+            1
+        );
+    }
+
+    fn tgt(pid: u32, priority: u32) -> Target {
+        Target {
+            pid,
+            created: 1,
+            priority,
+            power: false,
+        }
+    }
+
+    /// The release sweep owns only the rows it acted on. Another shell can commit a throttle record
+    /// between the snapshot and this write, and pruning on the stale list (or deleting the file)
+    /// would throw away an undo this command never attempted.
+    #[test]
+    fn a_release_prunes_only_the_rows_it_finished() {
+        let snap = [tgt(10, 0x20), tgt(11, 0x20)];
+        let failed = [11u32];
+        assert!(!throttle_row_owed(&tgt(10, 0x20), &snap, &failed));
+        assert!(throttle_row_owed(&tgt(11, 0x20), &snap, &failed));
+        // Committed after the snapshot: never touched here, so never ours to drop.
+        assert!(throttle_row_owed(&tgt(12, 0x40), &snap, &failed));
+        // Same pid restated in between: the newer record is the one a later release has to honour.
+        assert!(throttle_row_owed(&tgt(10, 0x40), &snap, &failed));
+    }
+
+    /// `--port` narrows the lift and a shared endpoint belongs to the other blocked name. Both stay
+    /// in the record, because their filters are still installed and this command is not the way
+    /// back for them.
+    #[test]
+    fn shared_and_unnamed_port_pins_are_left_in_place() {
+        let pin = |ip: &str, port: Option<u16>, proto: Option<u8>| guard::Pin {
+            domain: "a.example".into(),
+            ip: ip.into(),
+            port,
+            proto,
+        };
+        let mine = vec![
+            pin("203.0.113.1", Some(443), Some(6)),
+            pin("203.0.113.2", Some(80), Some(6)),
+            pin("203.0.113.3", None, None),
+        ];
+        // b.example was blocked on the same any-protocol endpoint.
+        let shared = vec![pin("203.0.113.3", None, None)];
+        let (lift, held) = split_pins(&mine, &shared, None);
+        assert_eq!(lift, vec![mine[0].clone(), mine[1].clone()]);
+        assert_eq!(held, vec![mine[2].clone()]);
+
+        let (lift, held) = split_pins(&mine, &shared, Some(443));
+        assert_eq!(lift, vec![mine[0].clone()]);
+        assert_eq!(held, vec![mine[1].clone(), mine[2].clone()]);
+
+        // An any-protocol rule and a TCP rule on one pair are two filters, so one domain's pin does
+        // not make the other's shared.
+        assert!(!same_endpoint(
+            &pin("203.0.113.4", Some(443), Some(6)),
+            &pin("203.0.113.4", Some(443), None)
+        ));
+        assert!(same_endpoint(
+            &pin("203.0.113.4", Some(443), Some(6)),
+            &pin("203.0.113.4", Some(443), Some(6))
+        ));
+    }
+
+    /// When the ledger refused the record and a rollback failed too, the class the pid came from is
+    /// the operator's only way back. The flag value is printed beside the name because `pri_name`
+    /// has no arm for every class the OS can return.
+    #[test]
+    fn a_lost_record_names_the_class_to_restore() {
+        assert_eq!(
+            recovery_hint(&Target {
+                pid: 7,
+                created: 1,
+                priority: 0x4000,
+                power: true,
+            }),
+            "pid 7 was BELOW_NORMAL (0x4000)"
+        );
+        assert_eq!(recovery_hint(&tgt(9, 0x1234)), "pid 9 was other (0x1234)");
     }
 }

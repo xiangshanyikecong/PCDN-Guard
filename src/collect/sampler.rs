@@ -17,8 +17,6 @@ pub struct ProcStat {
     pub tcp_up: f64,
     pub tcp_down: f64,
     pub tcp_up_local: f64,
-    pub sends: u64,
-    pub recvs: u64,
     pub tcp_est: usize,
     pub tcp_listen: usize,
     pub udp_socks: usize,
@@ -34,6 +32,11 @@ pub struct ProcStat {
     /// The process was gone by the time the socket tables were read: its numbers are real
     /// but the name is not, so nothing may be persisted against this pid.
     pub gone: bool,
+    /// The window's byte counters could not be tied to the process holding this pid now: either
+    /// the pid was first observed in this window, or its creation stamp moved. Those bytes stay in
+    /// the aggregate totals, where they keep the residual honest, and never in a row that an
+    /// action could be taken from.
+    pub unproven: bool,
     pub peers: Vec<(IpAddr, u16)>,
 }
 
@@ -51,10 +54,18 @@ pub struct Snapshot {
     pub nic_up: f64,
     pub nic_down: f64,
     pub tcp_up_total: f64,
+    /// TCP bytes moved by a pid this window could not be tied to one process instance. They are
+    /// inside `tcp_up_total` — dropping them there would hand the same traffic to the residual and
+    /// then to whoever happens to hold a UDP socket.
+    pub unproven_up: f64,
     /// NIC minus attributed TCP: QUIC/UDP, tunnel and frame overhead all hide here.
     pub unattributed_up: f64,
     pub procs: Vec<ProcStat>,
     pub etw_ok: bool,
+    /// Why the kernel trace is not delivering byte counts, when it is not. A pump that never
+    /// attached leaves the run measuring rates from NIC counters alone, and the operator has to
+    /// be able to tell that apart from a quiet link.
+    pub etw_err: Option<String>,
 }
 
 pub struct Sampler {
@@ -65,30 +76,90 @@ pub struct Sampler {
     last: Instant,
 }
 
-/// Pids whose owner changed hands during the window. A `0` creation time on either side means
-/// "unknown", which must not be read as "recycled" — otherwise a process we cannot open
-/// loses every byte it moved.
-fn recycled(
+/// Whether one window's byte counters may be charged to the process holding the pid right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attribution {
+    /// The same creation stamp was observed when the counters started and when they ended.
+    Verified,
+    /// First sighting of the pid, a different stamp, or no readable stamp now: the traffic came
+    /// from an identity this window cannot name.
+    Unproven,
+}
+
+/// Classify every pid that produced traffic or flows this window.
+///
+/// `prev` is the stamp read at the end of the *previous* window — the closest observation of who
+/// owned the pid when this window's bytes started — and `names` is the stamp read before the socket
+/// tables. Both must exist and agree for the bytes to be enforceable evidence. A pid seen for the
+/// first time is `Unproven` even though nothing contradicts it: a sender that exited and had its
+/// pid reused before the first snapshot would otherwise donate its bytes to the replacement, and
+/// the replacement's own stamp is exactly what the next window would then confirm.
+pub fn attribution(
     pids: impl Iterator<Item = u32>,
     prev: &HashMap<u32, u64>,
     names: &HashMap<u32, procs::ProcInfo>,
-) -> HashSet<u32> {
-    pids.filter(
-        |p| match (prev.get(p).copied().unwrap_or(0), names.get(p)) {
-            // Unknown on either side: keep the numbers rather than inventing a recycling.
-            (0, _) | (_, None) => false,
-            (_, Some(cur)) if cur.created == 0 => false,
-            (before, Some(cur)) => before != cur.created,
-        },
-    )
+) -> HashMap<u32, Attribution> {
+    pids.map(|p| {
+        let before = prev.get(&p).copied().unwrap_or(0);
+        let now = names.get(&p).map(|i| i.created).unwrap_or(0);
+        let verdict = if before != 0 && before == now {
+            Attribution::Verified
+        } else {
+            Attribution::Unproven
+        };
+        (p, verdict)
+    })
     .collect()
+}
+
+/// Split one window's byte counters into enforceable rows and the totals they came from.
+///
+/// Returns `(rows, tcp_up_total, unproven_up)`. The total covers *every* pid: dropping an
+/// unproven process from it as well would make its traffic look like unattributed residual and
+/// hand it to whichever process happens to hold idle UDP sockets — the misattribution the identity
+/// check exists to stop, arriving by another route.
+fn attribute(
+    delta: &HashMap<u32, etw::PidBytes>,
+    kind: &HashMap<u32, Attribution>,
+    secs: f64,
+) -> (Vec<ProcStat>, f64, f64) {
+    let mut rows = Vec::new();
+    let mut total = 0.0;
+    let mut unproven = 0.0;
+    for (pid, d) in delta {
+        let bytes = d.up as f64 / secs;
+        total += bytes;
+        if kind.get(pid).copied() != Some(Attribution::Verified) {
+            unproven += bytes;
+            continue;
+        }
+        rows.push(ProcStat {
+            pid: *pid,
+            tcp_up: bytes,
+            tcp_down: d.down as f64 / secs,
+            tcp_up_local: d.up_local as f64 / secs,
+            opens: d.opens,
+            closes: d.closes,
+            ..Default::default()
+        });
+    }
+    (rows, total, unproven)
+}
+
+/// Whether a non-outbound TCP row is a *reachable* listener. A socket bound to loopback has no way
+/// in from the wire, so counting it as a public open is six points of evidence the process never
+/// offered — enough on its own to move a named uploader from throttle to block.
+fn public_listener(local: IpAddr, state: u32) -> bool {
+    state == tables::TCP_LISTEN && !local.is_loopback()
 }
 
 impl Sampler {
     /// Needs elevation: the kernel session that makes TCPIP publish byte counts is admin-only.
+    /// A session that starts but cannot be read is an error for the same reason: every rate this
+    /// sampler reports would come from NIC counters, and the caller has to know that.
     pub fn start() -> anyhow::Result<Self> {
         let mut session = etw::start("sampler", false)?;
-        session.pump();
+        session.pump()?;
         let last_nic = nic::snapshot()?;
         let uplink = nic::primary_uplink(&last_nic);
         Ok(Self {
@@ -146,29 +217,24 @@ impl Sampler {
         let conns = tables::all();
         let names = procs::snapshot();
 
-        // A pid whose creation time moved during the window was recycled: the bytes counted
-        // before the swap belong to a process that no longer exists, and blaming the new
-        // owner fabricates a streak it cannot undo.
-        let swapped = recycled(
-            delta.keys().copied().chain(flows.iter().map(|f| f.pid)),
+        // A pid whose identity this window cannot name: its bytes belong to the aggregate, never
+        // to a process an action could be taken against. The socket tables are read now, so their
+        // rows do describe whoever holds the pid — but they must not absorb the UDP estimate
+        // either, or a replacement inherits the residual its predecessor caused.
+        let kind = attribution(
+            delta
+                .keys()
+                .copied()
+                .chain(flows.iter().map(|f| f.pid))
+                .chain(conns.iter().map(|c| c.pid)),
             &self.gen,
             &names,
         );
 
         let mut stats: HashMap<u32, ProcStat> = HashMap::new();
-        for (pid, d) in &delta {
-            if swapped.contains(pid) {
-                continue;
-            }
-            let e = stats.entry(*pid).or_default();
-            e.pid = *pid;
-            e.tcp_up = d.up as f64 / secs;
-            e.tcp_down = d.down as f64 / secs;
-            e.tcp_up_local = d.up_local as f64 / secs;
-            e.sends = d.sends;
-            e.recvs = d.recvs;
-            e.opens = d.opens;
-            e.closes = d.closes;
+        let (rows, tcp_up_total, unproven_up) = attribute(&delta, &kind, secs);
+        for s in rows {
+            stats.insert(s.pid, s);
         }
         let mut udp_socks: HashMap<u32, HashSet<String>> = HashMap::new();
         let mut tcp_peers: HashMap<u32, HashSet<String>> = HashMap::new();
@@ -195,7 +261,7 @@ impl Sampler {
                         .remote
                         .is_some_and(|r| !r.is_unspecified() && !r.is_loopback());
                     if !outbound {
-                        if c.state == tables::TCP_LISTEN {
+                        if public_listener(c.local, c.state) {
                             s.tcp_listen += 1;
                         }
                         continue;
@@ -213,7 +279,7 @@ impl Sampler {
             }
         }
         for f in &flows {
-            if swapped.contains(&f.pid) {
+            if kind.get(&f.pid).copied() != Some(Attribution::Verified) {
                 continue;
             }
             let Some(ip) = f.remote else { continue };
@@ -229,6 +295,7 @@ impl Sampler {
         for (pid, st) in stats.iter_mut() {
             st.udp_fanout = udp_socks.get(pid).map(|s| s.len()).unwrap_or(0);
             st.tcp_peers = tcp_peers.get(pid).map(|s| s.len()).unwrap_or(0);
+            st.unproven = kind.get(pid).copied() != Some(Attribution::Verified);
             match names.get(pid) {
                 Some(p) => {
                     st.name.clone_from(&p.name);
@@ -239,7 +306,6 @@ impl Sampler {
             }
         }
 
-        let tcp_up_total: f64 = stats.values().map(|s| s.tcp_up).sum();
         let mut unattributed = (nic_up - tcp_up_total).max(0.0);
         // Only trust the residual when the uplink really carried the traffic we counted.
         let residual_sane = tcp_up_total <= nic_up * 1.25;
@@ -248,7 +314,7 @@ impl Sampler {
         }
         let weight: HashMap<u32, f64> = stats
             .iter()
-            .filter(|(_, s)| s.udp_fanout > 0)
+            .filter(|(_, s)| s.udp_fanout > 0 && !s.unproven)
             .map(|(p, s)| (*p, s.udp_fanout as f64 + 0.25 * s.udp_socks as f64))
             .collect();
         let wsum: f64 = weight.values().sum();
@@ -267,6 +333,19 @@ impl Sampler {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
+        // Whatever the kernel queue still holds for a pid this window could not name was written
+        // by whoever owned it before the snapshot, not by the process whose stamp is in `names`.
+        // Adopt the new stamp only after throwing those counts away, otherwise the replacement
+        // opens its first verified window already carrying its predecessor's traffic.
+        let ambiguous: Vec<u32> = kind
+            .iter()
+            .filter(|(_, a)| **a == Attribution::Unproven)
+            .map(|(p, _)| *p)
+            .collect();
+        if !ambiguous.is_empty() {
+            etw::forget_pids(&ambiguous);
+        }
+
         self.gen = names
             .iter()
             .map(|(p, i)| (*p, i.created))
@@ -279,9 +358,11 @@ impl Sampler {
             nic_up,
             nic_down,
             tcp_up_total,
+            unproven_up,
             unattributed_up: unattributed,
             procs,
             etw_ok: !delta.is_empty() || tcp_up_total > 0.0,
+            etw_err: etw::pump_error(),
         }
     }
 }
@@ -310,45 +391,108 @@ mod tests {
         }
     }
 
+    fn pid_bytes(up: u64, down: u64) -> etw::PidBytes {
+        etw::PidBytes {
+            up,
+            down,
+            ..Default::default()
+        }
+    }
+
+    fn proc(pid: u32, created: u64) -> procs::ProcInfo {
+        procs::ProcInfo {
+            pid,
+            created,
+            ..Default::default()
+        }
+    }
+
+    /// The first window a pid appears in has nothing to compare its stamp against, and a sender
+    /// that exited just before the snapshot leaves its bytes on whatever process inherited the
+    /// number. Those bytes are counted, never charged.
     #[test]
-    fn a_recycled_pid_loses_the_window_it_survived() {
-        let prev: HashMap<u32, u64> = [(42, 0x0190u64), (43, 0x0191)].into_iter().collect();
+    fn a_first_sighting_is_not_evidence() {
+        let prev: HashMap<u32, u64> = HashMap::new();
         let mut names: HashMap<u32, procs::ProcInfo> = HashMap::new();
-        names.insert(
-            42,
-            procs::ProcInfo {
-                pid: 42,
-                created: 0x0200,
-                ..Default::default()
-            },
-        );
-        names.insert(
-            43,
-            procs::ProcInfo {
-                pid: 43,
-                created: 0x0191,
-                ..Default::default()
-            },
-        );
-        names.insert(
-            44,
-            procs::ProcInfo {
-                pid: 44,
-                created: 0x0300,
-                ..Default::default()
-            },
-        );
-        let got = recycled([42, 43, 44, 45].into_iter(), &prev, &names);
-        // 42 changed hands; 43 is the same process; 44 was never seen before, so its first
-        // window is trusted; 45 vanished, which is churn rather than recycling.
-        assert_eq!(got, [42u32].into_iter().collect::<HashSet<u32>>());
+        names.insert(42, proc(42, 0x0200));
+        let got = attribution([42u32].into_iter(), &prev, &names);
+        assert_eq!(got[&42], Attribution::Unproven);
     }
 
     #[test]
-    fn a_vanished_process_keeps_its_bytes() {
-        let prev: HashMap<u32, u64> = [(7, 0x0190u64)].into_iter().collect();
-        let names: HashMap<u32, procs::ProcInfo> = HashMap::new();
-        assert!(recycled([7u32].into_iter(), &prev, &names).is_empty());
+    fn the_same_instance_across_the_window_is_verified() {
+        let prev: HashMap<u32, u64> = [(42, 0x0190u64), (43, 0x0191), (44, 0x0192)].into();
+        let mut names: HashMap<u32, procs::ProcInfo> = HashMap::new();
+        names.insert(42, proc(42, 0x0190));
+        names.insert(43, proc(43, 0x0200));
+        // 44 is gone: the bytes are real, the identity that produced them is not.
+        let got = attribution([42, 43, 44, 45].into_iter(), &prev, &names);
+        assert_eq!(got[&42], Attribution::Verified);
+        assert_eq!(got[&43], Attribution::Unproven, "the pid changed hands");
+        assert_eq!(got[&44], Attribution::Unproven, "the owner exited");
+        assert_eq!(got[&45], Attribution::Unproven, "never seen before");
+    }
+
+    /// A process we cannot open has no readable stamp, and an unknown stamp cannot confirm the
+    /// window it is compared against — keeping its bytes out of the aggregate would instead make
+    /// them look like unattributed UDP.
+    #[test]
+    fn an_unreadable_stamp_is_not_a_confirmation() {
+        let prev: HashMap<u32, u64> = [(7, 0x0190u64), (8, 0)].into();
+        let mut names: HashMap<u32, procs::ProcInfo> = HashMap::new();
+        names.insert(7, proc(7, 0));
+        names.insert(8, proc(8, 0));
+        let got = attribution([7u32, 8].into_iter(), &prev, &names);
+        assert_eq!(got[&7], Attribution::Unproven);
+        assert_eq!(got[&8], Attribution::Unproven);
+    }
+
+    #[test]
+    fn unproven_bytes_stay_in_the_total_that_feeds_the_residual() {
+        let delta: HashMap<u32, etw::PidBytes> = [
+            (42u32, pid_bytes(8_000_000, 0)),
+            (43, pid_bytes(2_000_000, 0)),
+        ]
+        .into();
+        let kind: HashMap<u32, Attribution> =
+            [(42, Attribution::Verified), (43, Attribution::Unproven)].into();
+        let (rows, total, unproven) = attribute(&delta, &kind, 2.0);
+        assert_eq!(
+            total, 5_000_000.0,
+            "a dropped pid becomes fake UDP residual"
+        );
+        assert_eq!(unproven, 1_000_000.0);
+        assert_eq!(
+            rows.iter().map(|r| r.pid).collect::<Vec<_>>(),
+            vec![42],
+            "an unproven pid got an enforceable row"
+        );
+        assert_eq!(rows[0].tcp_up, 4_000_000.0);
+    }
+
+    #[test]
+    fn a_loopback_listener_is_not_a_public_socket() {
+        assert!(public_listener(
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            tables::TCP_LISTEN
+        ));
+        assert!(public_listener(
+            "192.168.1.20".parse().unwrap(),
+            tables::TCP_LISTEN
+        ));
+        assert!(!public_listener(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            tables::TCP_LISTEN
+        ));
+        assert!(!public_listener(
+            "192.168.1.20".parse().unwrap(),
+            tables::TCP_ESTABLISHED
+        ));
+        // IPv6 loopback is the same case: nothing outside this host can reach it.
+        assert!(!public_listener(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            tables::TCP_LISTEN
+        ));
     }
 
     #[test]

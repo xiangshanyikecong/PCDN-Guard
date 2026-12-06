@@ -22,13 +22,18 @@ use crate::config::Config;
 use crate::guard::{Engine, Kind, Panel as EnginePanel, ProcRow};
 use crate::i18n::{self, Lang};
 use crate::score::Mode;
-use crate::win::{human_rate, trunc};
+use crate::win::{human_rate, replace_atomic, trunc};
 
 use theme::{action_color, glyph, level_color, palette, Palette};
 
 /// What the window may ask the engine to do.
 pub enum Cmd {
-    Mode(Mode),
+    /// `id` numbers the press: the worker stamps it back when the mode has been applied, so the
+    /// window retires the request it actually made rather than any panel carrying the same mode.
+    Mode {
+        id: u64,
+        mode: Mode,
+    },
     Interval(f64),
     Floor(f64),
     MaxActions(usize),
@@ -38,7 +43,41 @@ pub enum Cmd {
     ReleaseImage(String),
     ReleaseAll,
     CutEndpoints(Vec<String>),
-    SaveConfig(PathBuf),
+    /// `confirmed` is the enforcing mode the operator agreed the next launch would carry, checked
+    /// by the worker against the mode it is about to serialize.
+    SaveConfig {
+        path: PathBuf,
+        confirmed: Option<Mode>,
+    },
+}
+
+/// One command's answer for the window: the line for 时间线, plus anything the worker has to say
+/// about the panel it publishes alongside it.
+struct Reply {
+    kind: Kind,
+    text: String,
+    ack: Option<u64>,
+    refused: Option<Refused>,
+}
+
+impl Reply {
+    fn line(kind: Kind, text: String) -> Self {
+        Reply {
+            kind,
+            text,
+            ack: None,
+            refused: None,
+        }
+    }
+}
+
+/// A save the worker bounced: the run it was asked about is a rehearsal and the mode about to be
+/// written has not been confirmed. `mode` is the live one, which is what the confirmation has to
+/// name — not the one the window happened to be showing.
+#[derive(Clone)]
+struct Refused {
+    path: PathBuf,
+    mode: Mode,
 }
 
 #[derive(Clone)]
@@ -63,10 +102,17 @@ struct Shared {
     hist: VecDeque<Sample>,
     ticks: u64,
     fatal: Option<String>,
+    /// Highest press id the worker has applied.
+    mode_ack: u64,
+    /// The last save the worker refused, counted so a repeat bounce is noticed too.
+    refused: Option<Refused>,
+    bounces: u64,
 }
 
 const LOG_CAP: usize = 500;
 const HIST_CAP: usize = 240;
+/// How long a pressed write confirmation stays valid.
+const CONFIRM_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -89,6 +135,16 @@ struct Drag {
     release: Option<i32>,
 }
 
+/// A save the operator has to confirm: `dry` is a run flag and has no place in the file, so an
+/// enforcing mode written during a rehearsal really does enforce on the next launch. The path and
+/// the mode the warning named — agreeing to 软限速 is not agreement to 硬封断 — plus the moment it
+/// was armed, so a confirmation left standing while the operator walked away expires.
+struct Armed {
+    path: PathBuf,
+    mode: Mode,
+    at: std::time::Instant,
+}
+
 pub struct App {
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Cmd>,
@@ -106,15 +162,14 @@ pub struct App {
     toast: Option<(String, Kind)>,
     drag: Drag,
     waiting: Option<std::time::Instant>,
-    /// The mode a press asked for that the engine has not published yet. `panel` only updates when
-    /// the engine answers, so without this a second click inside that gap compared against a stale
-    /// mode and was dropped: Observe right after HardBlock, the press that matters most, did nothing.
-    mode_req: Option<Mode>,
-    /// A save the operator has to confirm: `dry` is a run flag and has no place in the file, so an
-    /// enforcing mode written during a rehearsal really does enforce on the next launch. The path
-    /// plus the moment it was armed, so a confirmation left standing while the operator walked away
-    /// expires instead of waiting under the same button.
-    confirm_save: Option<(PathBuf, std::time::Instant)>,
+    /// The mode a press asked for that the worker has not applied yet, with the id that press
+    /// carried. `panel` only updates when the engine answers, so without this a second click inside
+    /// that gap compared against a stale mode and was dropped: Observe right after HardBlock, the
+    /// press that matters most, did nothing.
+    mode_req: Option<(u64, Mode)>,
+    mode_seq: u64,
+    confirm_save: Option<Armed>,
+    bounces_seen: u64,
 }
 
 impl App {
@@ -138,14 +193,16 @@ impl App {
             drag: Drag::default(),
             waiting: None,
             mode_req: None,
+            mode_seq: 0,
             confirm_save: None,
+            bounces_seen: 0,
         }
     }
 
-    /// The mode to show as current: the engine's once it has answered, otherwise the one the
-    /// operator last pressed.
+    /// The mode to show as current: the engine's once it has answered this press, otherwise the one
+    /// the operator last pressed.
     fn mode(&self) -> Mode {
-        self.mode_req.unwrap_or(self.panel.mode)
+        self.mode_req.map(|(_, m)| m).unwrap_or(self.panel.mode)
     }
 
     /// Copy the engine's output only when a window or a command has actually landed.
@@ -159,10 +216,27 @@ impl App {
         self.waiting = None;
         self.seen_ticks = g.ticks;
         self.panel = g.panel.clone();
-        // Only a panel that reached the pressed mode retires the request; a press the engine
-        // refused (fatal, or still queued behind a window) stays shown as pressed.
-        if self.mode_req == Some(self.panel.mode) {
-            self.mode_req = None;
+        // Only the worker's acknowledgement of *this* id retires the press. A panel that merely
+        // carries the same mode can be an older publication still on its way, and dropping the
+        // request then leaves a queued mode change invisible in the header.
+        self.mode_req = pending_mode(self.mode_req, g.mode_ack);
+        if g.bounces != self.bounces_seen {
+            self.bounces_seen = g.bounces;
+            if let Some(f) = g.refused.clone() {
+                let going = f.mode.as_label();
+                self.confirm_save = Some(Armed {
+                    path: f.path,
+                    mode: f.mode,
+                    at: std::time::Instant::now(),
+                });
+                self.toast = Some((
+                    t!(
+                        "引擎没有写入 {going} —— 本次运行是演练，再按一次确认写入。",
+                        "the engine did not write {going} — this run is a rehearsal, press again to confirm"
+                    ),
+                    Kind::Fail,
+                ));
+            }
         }
         self.log = g.log.clone();
         self.hist = g.hist.clone();
@@ -175,16 +249,57 @@ impl App {
     /// A command the panel is now waiting on: repaint fast until the engine's answer shows up,
     /// instead of letting a press sit invisible until the next 200 ms poll.
     fn ask(&mut self, cmd: Cmd) {
-        if let Cmd::Mode(m) = &cmd {
-            self.mode_req = Some(*m);
-        }
         self.send(cmd);
         self.waiting = Some(std::time::Instant::now());
+    }
+
+    /// Press a mode, tagging the request so only the answer to this press clears it.
+    fn ask_mode(&mut self, mode: Mode) {
+        self.mode_seq += 1;
+        self.mode_req = Some((self.mode_seq, mode));
+        self.ask(Cmd::Mode {
+            id: self.mode_seq,
+            mode,
+        });
     }
 }
 
 fn lock(s: &Arc<Mutex<Shared>>) -> std::sync::MutexGuard<'_, Shared> {
     s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The press still outstanding: the worker's id retires it, and a request the worker has not
+/// reached yet keeps the header showing what the operator pressed.
+fn pending_mode(req: Option<(u64, Mode)>, ack: u64) -> Option<(u64, Mode)> {
+    req.filter(|(id, _)| *id > ack)
+}
+
+/// What a file written during a rehearsal does to the next launch: it enforces, because the dry
+/// flag is a run option and has no place in it. Observe asks for nothing.
+fn save_needs_confirm(dry: bool, mode: Mode) -> bool {
+    dry && mode != Mode::Observe
+}
+
+/// The worker's side of the confirmation: bounce a save that needs one unless the operator already
+/// pressed for this very mode. A consent armed for another mode is not an answer to this one.
+fn save_bounced(dry: bool, mode: Mode, confirmed: Option<Mode>) -> bool {
+    save_needs_confirm(dry, mode) && confirmed != Some(mode)
+}
+
+/// A standing confirmation covers the path and the mode it was armed with, and only while it is
+/// younger than the expiry.
+fn armed_matches(armed: &Armed, path: &Path, mode: Mode, elapsed: Duration) -> bool {
+    armed.path == path && armed.mode == mode && elapsed < CONFIRM_TTL
+}
+
+/// Neither half of the exit cancels the other: a window that closed cleanly does not mean the
+/// recovery ledger landed, and a ledger that landed does not mean the window ended well.
+fn close_outcome(window: anyhow::Result<()>, closing: anyhow::Result<()>) -> anyhow::Result<()> {
+    match (window, closing) {
+        (Ok(()), c) => c,
+        (w, Ok(())) => w,
+        (Err(w), Err(c)) => Err(anyhow::anyhow!("{w} · {c}")),
+    }
 }
 
 impl eframe::App for App {
@@ -279,23 +394,34 @@ pub fn run(cfg: Config, dry: bool) -> anyhow::Result<()> {
     );
     // `run_native` returns once the App is dropped, and the App owned the command sender, so the
     // engine sees the channel close and writes its recovery ledger on the way out. Joining waits
-    // for that write: exiting while it is still pending loses the original priority class and the
-    // filter list, which is the difference between a block the operator can undo and one only
-    // `wf.msc` can. Joined on the error path too, where the window may have closed after a press.
-    let _ = worker.join();
-    outcome.map_err(|e| anyhow::anyhow!("gui: {e}"))
+    // for that write and carries its result back: exiting while it is still pending loses the
+    // original priority class and the filter list, which is the difference between a block the
+    // operator can undo and one only `wf.msc` can. Joined on the error path too, where the window
+    // may have closed after a press.
+    let closing = worker.join().unwrap_or_else(|_| {
+        Err(anyhow::anyhow!(t!(
+            "引擎线程未能正常结束",
+            "the engine thread did not finish cleanly"
+        )))
+    });
+    close_outcome(outcome.map_err(|e| anyhow::anyhow!("gui: {e}")), closing)
 }
 
-fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
+fn engine_loop(
+    cfg: Config,
+    dry: bool,
+    rx: Receiver<Cmd>,
+    shared: Arc<Mutex<Shared>>,
+) -> anyhow::Result<()> {
     let mut eng = match Engine::start(cfg, dry) {
         Ok(e) => e,
         Err(e) => {
             let mut g = lock(&shared);
             g.fatal = Some(e.to_string());
-            return;
+            return Ok(());
         }
     };
-    publish(&shared, &eng, Kind::Info, eng.header());
+    publish(&shared, &eng, Reply::line(Kind::Info, eng.header()));
 
     loop {
         // Wait out the window in short slices instead of one sleep. A press has to reach the
@@ -312,17 +438,23 @@ fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shar
         loop {
             match rx.try_recv() {
                 Ok(cmd) => {
-                    if let Some((kind, msg)) = command(&mut eng, cmd) {
-                        publish(&shared, &eng, kind, msg);
+                    if let Some(r) = command(&mut eng, cmd) {
+                        publish(&shared, &eng, r);
                     }
                     // A command that let the engine write its own line — the language switch —
                     // would otherwise sit in that queue until the next window closed.
                     flush_lines(&shared, &mut eng);
                 }
-                // The window closed: the App that owned the sender is gone.
+                // The window closed: the App that owned the sender is gone, and with it the only
+                // reader of a queued line. The closing write therefore leaves through the thread's
+                // result, where `run` can fail the process on it.
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    eng.report_state(eng.flush_state());
-                    return;
+                    return eng.flush_state().map_err(|e| {
+                        anyhow::anyhow!(t!(
+                            "退出时的处置记录未写入 state.json：{e}",
+                            "the closing recovery record was not written to state.json: {e}"
+                        ))
+                    });
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     let now = std::time::Instant::now();
@@ -367,17 +499,22 @@ fn engine_loop(cfg: Config, dry: bool, rx: Receiver<Cmd>, shared: Arc<Mutex<Shar
 
 /// Apply one operator command and say what happened. `None` means the command already spoke for
 /// itself inside the engine, so publishing a copy here would show the sentence twice in 时间线.
-fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
+fn command(eng: &mut Engine, cmd: Cmd) -> Option<Reply> {
     Some(match cmd {
-        Cmd::Mode(m) => {
-            eng.set_mode(m);
-            let mode = m.as_label();
-            (Kind::Info, t!("模式已切换为{mode}", "mode → {mode}"))
+        Cmd::Mode { id, mode } => {
+            eng.set_mode(mode);
+            let label = mode.as_label();
+            Reply {
+                kind: Kind::Info,
+                text: t!("模式已切换为{label}", "mode → {label}"),
+                ack: Some(id),
+                refused: None,
+            }
         }
         Cmd::Interval(v) => {
             eng.set_interval(v);
             let secs = eng.cfg().interval_secs;
-            (
+            Reply::line(
                 Kind::Info,
                 t!("采样窗口改为 {secs:.1} 秒", "window → {secs:.1}s"),
             )
@@ -385,7 +522,7 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
         Cmd::Floor(v) => {
             eng.set_floor(v);
             let floor = human_rate(eng.cfg().min_up_bps);
-            (
+            Reply::line(
                 Kind::Info,
                 t!("起量阈值改为 {floor}", "floor → {floor} upload"),
             )
@@ -393,7 +530,7 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
         Cmd::MaxActions(n) => {
             eng.set_max_actions(n);
             let cap = eng.cfg().max_actions;
-            (
+            Reply::line(
                 Kind::Info,
                 t!("同时处置上限改为 {cap}", "action cap → {cap}"),
             )
@@ -401,7 +538,7 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
         Cmd::ReleaseWindows(n) => {
             eng.set_release_windows(n);
             let wins = eng.cfg().release_windows;
-            (
+            Reply::line(
                 Kind::Info,
                 t!(
                     "连续 {wins} 个安静窗口后自动解除软限速",
@@ -409,28 +546,48 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
                 ),
             )
         }
-        Cmd::Dry(d) => (
-            Kind::Info,
-            if d {
-                eng.set_dry(true);
-                t!("已开启演练 — 只报告，不处置", "dry run on — reporting only")
-            } else {
-                eng.set_dry(false);
-                t!("已关闭演练 — 开始执行处置", "dry run off — enforcing")
-            },
-        ),
+        Cmd::Dry(d) => {
+            eng.set_dry(d);
+            Reply::line(
+                Kind::Info,
+                if d {
+                    t!(
+                        "已开启演练 — 引擎只报告、不自行处置，但手动恢复仍会真的生效",
+                        "dry run on — the engine reports instead of acting, but Release still takes effect"
+                    )
+                } else {
+                    t!("已关闭演练 — 开始执行处置", "dry run off — enforcing")
+                },
+            )
+        }
         Cmd::Lang(l) => {
             // `set_lang` puts its own confirmation in the engine's queue.
             eng.set_lang(l);
             return None;
         }
-        Cmd::ReleaseImage(i) => (Kind::Release, eng.release_image(&i)),
-        Cmd::ReleaseAll => (Kind::Release, eng.release_all().join(" · ")),
-        Cmd::CutEndpoints(d) => (Kind::Sink, eng.cut_endpoints(&d)),
-        Cmd::SaveConfig(path) => {
+        Cmd::ReleaseImage(i) => Reply::line(Kind::Release, eng.release_image(&i)),
+        Cmd::ReleaseAll => Reply::line(Kind::Release, eng.release_all().join(" · ")),
+        Cmd::CutEndpoints(d) => Reply::line(Kind::Sink, eng.cut_endpoints(&d)),
+        Cmd::SaveConfig { path, confirmed } => {
             let p = path.display().to_string();
+            // The file is written from the live run, so the live run decides whether the press needs
+            // a confirmation: the panel the window is painting can be a frame behind a `Dry` or a
+            // mode request that is already sitting in this same queue.
+            let (mode, dry) = (eng.cfg().mode, eng.panel().dry);
+            if save_bounced(dry, mode, confirmed) {
+                let going = mode.as_label();
+                return Some(Reply {
+                    kind: Kind::Fail,
+                    text: t!(
+                        "{going} 未写入 {p} —— 本次运行是演练，确认后才写",
+                        "{going} not written to {p} — this run is a rehearsal, confirm first"
+                    ),
+                    ack: None,
+                    refused: Some(Refused { path, mode }),
+                });
+            }
             let json = eng.config_json(&path);
-            (
+            Reply::line(
                 Kind::Info,
                 match write_config(&path, &json) {
                     Ok(_) => t!("配置已写入 {p}", "config written to {p}"),
@@ -445,23 +602,35 @@ fn command(eng: &mut Engine, cmd: Cmd) -> Option<(Kind, String)> {
 
 /// Write the engine's config, creating the directory a first save needs. `%LOCALAPPDATA%` exists,
 /// but `--config` and a hand-typed path can point at a folder nobody made yet, and a bare
-/// `File::create` error would then read as a permissions problem.
+/// `File::create` error would then read as a permissions problem. The bytes land through a staged
+/// rename beside the target, so a write that dies halfway — a full disk is the usual one — leaves
+/// the previous file intact and parseable instead of truncated. The engine thread is the only
+/// caller, so the staging name is never raced inside a run.
 fn write_config(path: &Path, json: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, json)
+    replace_atomic(path, json.as_bytes())
 }
 
 /// Append one line the UI triggered, outside of a measurement window, and hand the panel back in
 /// its new shape. Republishing the panel is what makes a press read as done: the engine applied
-/// the change the moment the command arrived, and only the window was still asleep.
-fn publish(shared: &Arc<Mutex<Shared>>, eng: &Engine, kind: Kind, text: String) {
+/// the change the moment the command arrived, and only the window was still asleep. The press id and
+/// any bounced save travel in the same lock section, so the window never sees an answer stamped on a
+/// panel that has not moved yet.
+fn publish(shared: &Arc<Mutex<Shared>>, eng: &Engine, r: Reply) {
     let mut g = lock(shared);
+    if let Some(id) = r.ack {
+        g.mode_ack = g.mode_ack.max(id);
+    }
+    if let Some(f) = r.refused {
+        g.bounces += 1;
+        g.refused = Some(f);
+    }
     g.log.push_back(Entry {
         t: eng.t(),
-        kind,
-        text,
+        kind: r.kind,
+        text: r.text,
     });
     while g.log.len() > LOG_CAP {
         g.log.pop_front();
@@ -502,30 +671,39 @@ fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
     // than the 1000 px minimum window, and the chips were the first thing to fall off the edge.
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("\u{EA18}").size(20.0).color(p.accent));
-        ui.label(RichText::new("PCDN-Guard").size(19.0).strong().color(p.text));
+        ui.label(
+            RichText::new("PCDN-Guard")
+                .size(19.0)
+                .strong()
+                .color(p.text),
+        );
         ui.add_space(14.0);
         for m in [Mode::Observe, Mode::SoftLimit, Mode::HardBlock] {
-            let r = ui.add_sized([104.0, 30.0], Button::selectable(mode == m, RichText::new(m.as_label()).size(13.0)));
+            let r = ui.add_sized(
+                [104.0, 30.0],
+                Button::selectable(mode == m, RichText::new(m.as_label()).size(13.0)),
+            );
             if r.clicked() && mode != m && !fatal {
-                a.ask(Cmd::Mode(m));
+                a.ask_mode(m);
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             // 140 px has to hold the English label, which is the wider pair here.
             let undo = t!("全部恢复", "Restore all");
             if ui
-                .add_sized([140.0, 30.0], Button::new(format!("{}  {undo}", glyph::UNDO)))
-                .on_hover_text(t!(
-                    "解除本引擎加上的全部软限速、过滤器与域名截断；被解除的进程在当前模式内不会再被自动处置，换模式或它自己安静下来后才会恢复判定",
-                    "lift every throttle, filter and endpoint cut this engine can reach. what came fully \
-                     off stays released for this mode — it is judged but not re-actioned until the mode \
-                     changes or its own verdict goes quiet"
-                ))
+                .add_sized(
+                    [140.0, 30.0],
+                    Button::new(format!("{}  {undo}", glyph::UNDO)),
+                )
+                .on_hover_text(restore_all_hint())
                 .clicked()
             {
                 a.ask(Cmd::ReleaseAll);
                 a.toast = Some((
-                    t!("正在请求引擎撤销全部处置", "asking the engine to undo everything"),
+                    t!(
+                        "正在请求引擎撤销全部处置",
+                        "asking the engine to undo everything"
+                    ),
                     Kind::Release,
                 ));
             }
@@ -542,8 +720,20 @@ fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
                 &t!("过滤器引擎", "filter engine"),
                 &t!("过滤器引擎需要管理员", "filter engine needs admin"),
             );
-            chip(ui, p, etw, &t!("TCP 计数", "tcp counts"), &t!("无 TCP 计数", "no tcp counts"));
-            chip(ui, p, !dry, &t!("执行中", "enforcing"), &t!("演练模式", "dry run"));
+            chip(
+                ui,
+                p,
+                etw,
+                &t!("TCP 计数", "tcp counts"),
+                &t!("无 TCP 计数", "no tcp counts"),
+            );
+            chip(
+                ui,
+                p,
+                !dry,
+                &t!("执行中", "enforcing"),
+                &t!("演练模式", "dry run"),
+            );
         });
     });
     if mode == Mode::HardBlock && !wfp {
@@ -557,6 +747,22 @@ fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
             .color(p.caution),
         );
     }
+}
+
+/// What 全部恢复 actually promises. Both halves of the hold are the engine's own bookkeeping: the
+/// release list is keyed by image, and the endpoints it took out of hosts are remembered the same
+/// way, so neither comes back on its own until the mode changes or the verdict that caused it stops.
+/// What no hold covers is a rule the operator has since changed — and a domain another program
+/// sinks on its own is never this command's to promise anything about.
+fn restore_all_hint() -> String {
+    t!(
+        "解除本引擎加上的全部软限速、过滤器与域名截断。完整解除的进程在本模式内保持已恢复 —— 换模式、或它自己安静下来后才会重新判定。被清掉的域名同样保持：本引擎记住它自己清除的端点，只要不换模式、该家族也不再安静，下一窗口不会把它们再灌回去。",
+        "lift every throttle, filter and endpoint cut this engine can reach. a process that came fully \
+         off stays released for this mode — judged again only when the mode changes or its own verdict \
+         goes quiet. the domains this command cleared out of hosts stay cleared the same way: the \
+         engine remembers the endpoints it removed, so the next window cannot sinkhole them back until \
+         the mode changes or that family stops being judged on its own."
+    )
 }
 
 fn chip(ui: &mut Ui, p: &Palette, ok: bool, on: &str, off: &str) {
@@ -1014,8 +1220,8 @@ fn acted(ui: &mut Ui, p: &Palette, a: &mut App, panel: &EnginePanel) {
     if panel.acted.is_empty() {
         let idle = if panel.dry {
             t!(
-                "演练模式 —— 不会执行任何处置",
-                "dry run — nothing is being enforced"
+                "演练模式 —— 引擎不会自行处置；手动恢复仍然生效",
+                "dry run — the engine acts on nothing by itself; Release still acts"
             )
         } else {
             t!("当前没有进程被处置", "nothing is being enforced right now")
@@ -1519,7 +1725,7 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
             );
             for m in [Mode::Observe, Mode::SoftLimit, Mode::HardBlock] {
                 if ui.selectable_label(mode == m, m.as_label()).clicked() && mode != m {
-                    a.ask(Cmd::Mode(m));
+                    a.ask_mode(m);
                 }
             }
             ui.add_space(18.0);
@@ -1675,16 +1881,20 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
         );
         // The rehearsal flag is not a config field, so nothing in the written file says the next
         // launch only reports: saving `hard-block` from a dry run arms it. The first press says so
-        // and a second one on the same path, within a minute, is what writes.
+        // and names the mode it armed; a second one on that same path and mode, within a minute, is
+        // what writes. The worker checks the live run either way, because the panel below it can be
+        // a frame behind a rehearsal or a mode press still in the queue.
         let armed = a
             .confirm_save
             .as_ref()
-            .is_some_and(|(p, t)| *p == path && t.elapsed() < Duration::from_secs(60));
-        let warns = panel.dry && mode != Mode::Observe;
+            .is_some_and(|x| armed_matches(x, &path, mode, x.at.elapsed()));
+        let warns = save_needs_confirm(panel.dry, mode);
         let going = mode.as_label();
         ui.horizontal(|ui| {
             let label = if warns && !armed {
                 t!("写入当前设置", "Write current settings")
+            } else if warns {
+                t!("确认写入 {going}", "Confirm {going}")
             } else {
                 t!("确认写入设置", "Confirm write")
             };
@@ -1698,7 +1908,11 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
             {
                 let p = path.display().to_string();
                 if warns && !armed {
-                    a.confirm_save = Some((path.clone(), std::time::Instant::now()));
+                    a.confirm_save = Some(Armed {
+                        path: path.clone(),
+                        mode,
+                        at: std::time::Instant::now(),
+                    });
                     a.toast = Some((
                         t!(
                             "当前处于演练：这个文件保存后，下次启动会直接执行 {going}。再按一次确认写入。",
@@ -1708,7 +1922,10 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
                     ));
                 } else {
                     a.confirm_save = None;
-                    a.ask(Cmd::SaveConfig(path.clone()));
+                    a.ask(Cmd::SaveConfig {
+                        path: path.clone(),
+                        confirmed: warns.then_some(mode),
+                    });
                     a.toast = Some((
                         t!("已请求引擎保存到 {p}", "asked the engine to save {p}"),
                         Kind::Info,
@@ -1727,8 +1944,8 @@ fn settings(ui: &mut Ui, p: &Palette, a: &mut App) {
         if warns {
             ui.label(
                 RichText::new(t!(
-                    "注意：演练状态不会写入配置 —— 保存的模式在下次启动时即生效。",
-                    "note: the dry-run flag is not saved — the mode in this file takes effect at the next start."
+                    "注意：演练状态不会写入配置 —— 这份文件里的 {going} 在下次启动时即生效。",
+                    "note: the dry-run flag is not saved — this file starts the next run in {going}."
                 ))
                 .size(11.5)
                 .color(p.caution),
@@ -1843,4 +2060,265 @@ fn toast(ctx: &egui::Context, p: &Palette, msg: String, kind: Kind) {
                     ui.label(RichText::new(msg).size(12.5).color(p.text));
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        armed_matches, close_outcome, lock, pending_mode, restore_all_hint, save_bounced,
+        save_needs_confirm, write_config, App, Armed, Cmd, Refused, Shared, CONFIRM_TTL,
+    };
+    use crate::i18n::{with_lang, Lang};
+    use crate::score::Mode;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc::channel;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// One directory per test: they run in parallel, and a shared folder is a race that looks like
+    /// a broken module.
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("pcdn-guard-gui-{}-{name}", std::process::id()))
+    }
+
+    fn armed(mode: Mode, path: &str) -> Armed {
+        Armed {
+            path: PathBuf::from(path),
+            mode,
+            at: Instant::now(),
+        }
+    }
+
+    /// The header keeps showing the mode a press asked for until the worker says it applied *that*
+    /// press. Any panel carrying the same mode answers instead — an earlier publication still on its
+    /// way retires the request, the queued mode then lands, and the next press on the mode the
+    /// operator can see is swallowed as a no-op.
+    #[test]
+    fn only_the_matching_ack_retires_a_mode_press() {
+        let pressed = Some((7u64, Mode::Observe));
+        assert_eq!(pending_mode(pressed, 7), None);
+        assert_eq!(pending_mode(pressed, 6), pressed);
+        // An id the worker has already passed can only mean the press was overtaken, so it is
+        // answered either way.
+        assert_eq!(pending_mode(Some((4, Mode::HardBlock)), 9), None);
+        assert_eq!(pending_mode(None, 0), None);
+    }
+
+    /// The same rule walked through the panel's own state: 硬封断 then 观察 pressed back to back,
+    /// with the worker still emptying the queue. 观察 has to stay the mode on screen until the
+    /// worker says it applied press 2, whichever panel arrived in between.
+    #[test]
+    fn a_stale_panel_does_not_answer_a_queued_mode_press() {
+        let (tx, rx) = channel::<Cmd>();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut a = App::new(shared.clone(), tx);
+        a.ask_mode(Mode::HardBlock);
+        a.ask_mode(Mode::Observe);
+        assert_eq!(a.mode(), Mode::Observe);
+        // Each press carries its own id, in order.
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::Mode {
+                id: 1,
+                mode: Mode::HardBlock
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::Mode {
+                id: 2,
+                mode: Mode::Observe
+            })
+        ));
+
+        let mut g = lock(&shared);
+        g.panel.mode = Mode::Observe;
+        g.ticks += 1;
+        drop(g);
+        a.sync();
+        // Nothing applied yet: press 2 is still the outstanding one.
+        assert_eq!(a.mode_req, Some((2, Mode::Observe)));
+
+        // The worker applies press 1: 观察 is queued behind it, so the header must not move.
+        let mut g = lock(&shared);
+        g.panel.mode = Mode::HardBlock;
+        g.mode_ack = 1;
+        g.ticks += 1;
+        drop(g);
+        a.sync();
+        assert_eq!(a.mode_req, Some((2, Mode::Observe)));
+        assert_eq!(a.mode(), Mode::Observe);
+
+        // Press 2 lands, so the pressed mode is retired and a fresh 硬封断 goes out as its own press.
+        let mut g = lock(&shared);
+        g.panel.mode = Mode::Observe;
+        g.mode_ack = 2;
+        g.ticks += 1;
+        drop(g);
+        a.sync();
+        assert_eq!(a.mode_req, None);
+        assert_eq!(a.mode(), Mode::Observe);
+        a.ask_mode(Mode::HardBlock);
+        assert_eq!(a.mode_req, Some((3, Mode::HardBlock)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Cmd::Mode {
+                id: 3,
+                mode: Mode::HardBlock
+            })
+        ));
+    }
+
+    /// A save the worker bounced reaches Settings: the confirmation is armed for the mode the
+    /// engine was about to write, which is the only one the operator has now been shown.
+    #[test]
+    fn a_bounced_save_arms_the_confirmation_for_the_live_mode() {
+        let (tx, _rx) = channel::<Cmd>();
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let mut a = App::new(shared.clone(), tx);
+        let path = PathBuf::from("c:/users/op/config.json");
+        {
+            let mut g = lock(&shared);
+            g.panel.mode = Mode::HardBlock;
+            g.panel.dry = true;
+            g.bounces = 1;
+            g.refused = Some(Refused {
+                path: path.clone(),
+                mode: Mode::HardBlock,
+            });
+            g.ticks += 1;
+        }
+        a.sync();
+        let armed = a.confirm_save.as_ref().expect("a bounce arms the write");
+        assert_eq!(armed.path, path);
+        assert_eq!(armed.mode, Mode::HardBlock);
+        assert!(
+            a.toast.is_some(),
+            "the operator is told why nothing was saved"
+        );
+        // A press for the same path and mode is the confirmation the worker asked for; the same
+        // press under the mode the warning never named is not.
+        assert!(armed_matches(armed, &path, Mode::HardBlock, Duration::ZERO));
+        assert!(!armed_matches(
+            armed,
+            &path,
+            Mode::SoftLimit,
+            Duration::ZERO
+        ));
+    }
+
+    /// A confirmation is consent to one mode. Arming it under 软限速 and pressing again once the
+    /// header moved to 硬封断 must not write the harsher mode on the older answer.
+    #[test]
+    fn a_confirmation_covers_the_mode_and_path_it_was_armed_for() {
+        let p = Path::new("c:/users/op/config.json");
+        let a = armed(Mode::SoftLimit, "c:/users/op/config.json");
+        let young = Duration::from_secs(5);
+        assert!(armed_matches(&a, p, Mode::SoftLimit, young));
+        assert!(!armed_matches(&a, p, Mode::HardBlock, young));
+        assert!(!armed_matches(
+            &a,
+            Path::new("c:/other/config.json"),
+            Mode::SoftLimit,
+            young
+        ));
+        // Walked away from the panel: the standing confirmation is not an open licence.
+        assert!(!armed_matches(
+            &a,
+            p,
+            Mode::SoftLimit,
+            CONFIRM_TTL + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn only_an_enforcing_mode_needs_confirming_in_a_rehearsal() {
+        assert!(!save_needs_confirm(false, Mode::HardBlock));
+        assert!(!save_needs_confirm(false, Mode::SoftLimit));
+        assert!(!save_needs_confirm(true, Mode::Observe));
+        assert!(save_needs_confirm(true, Mode::SoftLimit));
+        assert!(save_needs_confirm(true, Mode::HardBlock));
+    }
+
+    /// The write is decided by the run the engine is in, not by the panel the window is painting:
+    /// a 演练 command queued just ahead of the save has already changed what the file will do on the
+    /// next launch.
+    #[test]
+    fn the_worker_bounces_a_save_it_was_not_shown_consent_for() {
+        assert!(save_bounced(true, Mode::HardBlock, None));
+        assert!(save_bounced(true, Mode::HardBlock, Some(Mode::SoftLimit)));
+        assert!(!save_bounced(true, Mode::HardBlock, Some(Mode::HardBlock)));
+        assert!(!save_bounced(false, Mode::HardBlock, None));
+        assert!(!save_bounced(true, Mode::Observe, None));
+    }
+
+    /// A window that closed cleanly says nothing about the recovery ledger, and a ledger that
+    /// landed says nothing about the window. Losing either half turns an unrecoverable block into an
+    /// exit code of zero.
+    #[test]
+    fn the_exit_reports_both_halves_of_the_close() {
+        let win = |s: &str| Err(anyhow::anyhow!(s.to_owned()));
+        assert!(close_outcome(Ok(()), Ok(())).is_ok());
+        assert_eq!(
+            close_outcome(Ok(()), win("ledger"))
+                .unwrap_err()
+                .to_string(),
+            "ledger"
+        );
+        assert_eq!(
+            close_outcome(win("gui: window"), Ok(()))
+                .unwrap_err()
+                .to_string(),
+            "gui: window"
+        );
+        assert_eq!(
+            close_outcome(win("gui: window"), win("ledger"))
+                .unwrap_err()
+                .to_string(),
+            "gui: window · ledger"
+        );
+    }
+
+    /// `std::fs::write` truncates the target before it fills it, so a save that fails halfway leaves
+    /// the next launch with a file it cannot parse. Staging next to the target and renaming keeps
+    /// the config the operator had.
+    #[test]
+    fn a_failed_save_keeps_the_config_that_was_there() {
+        let dir = tmp("atomic");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.json");
+        let prev = r#"{"mode":"observe"}"#;
+        std::fs::write(&f, prev).unwrap();
+        // The staging file `replace_atomic` uses, sitting there as a directory: the write fails and
+        // the only way it can fail without touching the target is if the target is replaced whole.
+        let stage = dir.join("config.json.pcdn-guard.new");
+        std::fs::create_dir_all(&stage).unwrap();
+        assert!(write_config(&f, r#"{"mode":"hard-block"}"#).is_err());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), prev);
+        std::fs::remove_dir_all(&stage).unwrap();
+        write_config(&f, r#"{"mode":"hard-block"}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            r#"{"mode":"hard-block"}"#
+        );
+        assert!(!stage.exists(), "the staging file outlived the rename");
+        // A first save to a hand-typed path whose parent nobody made still lands.
+        let nested = dir.join("deep").join("deeper").join("config.json");
+        write_config(&nested, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&nested).unwrap(), "{}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Both halves of "Restore all" hold, and the hint says so without promising more than the
+    /// engine can keep: a domain this command never wrote is not covered by its memory.
+    #[test]
+    fn the_restore_hint_covers_processes_and_endpoints_alike() {
+        let en = with_lang(Lang::En, restore_all_hint);
+        assert!(en.contains("stays released"), "{en}");
+        assert!(en.contains("endpoints it removed"), "{en}");
+        assert!(!en.contains("no such hold"), "{en}");
+        let zh = with_lang(Lang::Zh, restore_all_hint);
+        assert!(zh.contains("域名同样保持"), "{zh}");
+        assert_ne!(en, zh);
+    }
 }

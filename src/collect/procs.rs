@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -36,11 +36,20 @@ pub fn snapshot() -> HashMap<u32, ProcInfo> {
     while more {
         let pid = entry.th32ProcessID;
         let (image, created) = describe(pid);
+        // The name comes from the image this row's stamp came from. Toolhelp listed the process
+        // that held `pid` when the snapshot was taken; the handle was opened after it. If the first
+        // process exited in between and a second reused the number, the two describe different
+        // instances, and a row that scores bytes for `xunlei.exe` while stamped as whatever replaced
+        // it is worse than a row with no name at all.
+        let name = match file_name(&image) {
+            Some(n) => n.to_string(),
+            None => utf16_arr(&entry.szExeFile),
+        };
         map.insert(
             pid,
             ProcInfo {
                 pid,
-                name: utf16_arr(&entry.szExeFile),
+                name,
                 image,
                 created,
             },
@@ -53,6 +62,14 @@ pub fn snapshot() -> HashMap<u32, ProcInfo> {
     map
 }
 
+/// The last path component of an image path, `\` or `/` both accepted because the Win32 path APIs
+/// take either while `QueryFullProcessImageNameW` always answers with backslashes.
+fn file_name(image: &str) -> Option<&str> {
+    let sep = image.rfind(['\\', '/'])?;
+    let tail = &image[sep + 1..];
+    (!tail.is_empty()).then_some(tail)
+}
+
 fn utf16_arr(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
@@ -62,12 +79,18 @@ fn utf16_arr(buf: &[u16]) -> String {
 /// the box, so opening twice per pid would double the handle churn for nothing. `created` is
 /// 0 when the process could not be opened — treat it as "unknown", not as a shared identity.
 fn describe(pid: u32) -> (String, u64) {
-    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return (String::new(), 0);
+    let (stamp, image) = identity(pid);
+    let created = match stamp {
+        Stamp::At(c) => c,
+        _ => 0,
     };
+    (image, created)
+}
+
+fn image_of(h: HANDLE) -> String {
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
-    let image = if unsafe {
+    if unsafe {
         QueryFullProcessImageNameW(
             h,
             EXE_NAME_FORMAT,
@@ -80,13 +103,7 @@ fn describe(pid: u32) -> (String, u64) {
         utf16_arr(&buf[..len as usize])
     } else {
         String::new()
-    };
-
-    let created = created_of(h);
-    unsafe {
-        let _ = CloseHandle(h);
     }
-    (image, created)
 }
 
 /// The creation stamp of a handle that is already open, in the same FILETIME packing as
@@ -107,12 +124,61 @@ pub fn created_of(h: HANDLE) -> u64 {
 }
 
 pub fn image_path(pid: u32) -> Option<String> {
-    let (image, _) = describe(pid);
+    let image = identity(pid).1;
     (!image.is_empty()).then_some(image)
 }
 
+/// What the OS says about a pid right now, without collapsing the two very different ways a read
+/// can come back empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    /// The process is there and we read its creation stamp, in the same packing as
+    /// [`ProcInfo::created`].
+    At(u64),
+    /// No such process: the pid is free, or waiting to be recycled.
+    Exited,
+    /// The pid may well be alive and we are simply not allowed to say whose: a protected process
+    /// rejects `OpenProcess`, and a handle to a process that is exiting opens but will not answer
+    /// `GetProcessTimes`.
+    Unknown,
+}
+
+/// The identity state of a pid and its image path, read from one handle. Two opens can describe two
+/// processes; a caller that needs both — is this the instance I recorded, and is it still the binary
+/// I blocked? — must ask them together.
+pub fn identity(pid: u32) -> (Stamp, String) {
+    let h = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) if !h.is_invalid() => h,
+        Ok(h) => {
+            let _ = unsafe { CloseHandle(h) };
+            return (Stamp::Unknown, String::new());
+        }
+        // Only this code is the OS asserting that no such process exists. Every other failure —
+        // above all access denied on a protected process — is about our rights, not about whether
+        // the pid is in use.
+        Err(e) if is_win32(&e, ERROR_INVALID_PARAMETER.0) => return (Stamp::Exited, String::new()),
+        Err(_) => return (Stamp::Unknown, String::new()),
+    };
+    let s = created_of(h);
+    let image = image_of(h);
+    let _ = unsafe { CloseHandle(h) };
+    (if s == 0 { Stamp::Unknown } else { Stamp::At(s) }, image)
+}
+
+/// The identity state of a pid. A caller that has to decide whether a record still describes its
+/// process must not read a refusal as an exit: forgetting the ledger of a protected process that is
+/// still throttled loses the only note about how to put it back.
+pub fn stamp(pid: u32) -> Stamp {
+    identity(pid).0
+}
+
+fn is_win32(e: &windows::core::Error, code: u32) -> bool {
+    e.code().0 == windows::core::HRESULT::from_win32(code).0
+}
+
 /// Creation time of the process, used to tell two owners of the same pid apart. A `0` means
-/// the process was already gone or could not be opened.
+/// the process was already gone, could not be opened, or would not say: see [`stamp`] when the
+/// difference matters.
 pub fn created(pid: u32) -> u64 {
     describe(pid).1
 }
@@ -121,4 +187,71 @@ pub fn name_of(map: &HashMap<u32, ProcInfo>, pid: u32) -> String {
     map.get(&pid)
         .map(|p| p.name.clone())
         .unwrap_or_else(|| format!("<pid {pid}>"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn our_own_process_answers_with_a_stamp() {
+        let me = std::process::id();
+        let s = stamp(me);
+        match s {
+            Stamp::At(c) => assert_eq!(c, created(me), "one process answers with one stamp"),
+            other => panic!("the runner must describe itself: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pid_the_os_denies_reads_as_unknown_not_as_gone() {
+        // PID 0 is the "unknown" pseudo-identity and System (4) is protected from a non-admin
+        // session; neither is a process we could ever have stamped, and the point of the tri-state
+        // is that a refusal is not an exit.
+        let s = stamp(4);
+        assert!(
+            matches!(s, Stamp::Unknown | Stamp::At(_)),
+            "a live-but-refused pid must not read as Exited: {s:?}"
+        );
+        // Two owners of one number answer with different stamps, which is the whole reason a ledger
+        // carries one: `throttle::instance` turns this inequality into "leave it alone".
+        if let Stamp::At(c) = s {
+            assert_ne!(c, c + 1, "a recycled pid is a different stamp");
+        }
+    }
+
+    /// The one answer that lets a record be dropped. An exited child is not a reliable probe for it:
+    /// the process object stays openable, with its stamp intact, for as long as any handle to it is
+    /// alive elsewhere, so "I waited for it" does not mean "the pid is free". Pids are multiples of
+    /// four, so 0xFFFF can never be one at all.
+    #[test]
+    fn a_pid_with_no_process_object_reads_as_exited() {
+        assert_eq!(stamp(u16::MAX as u32), Stamp::Exited);
+        assert_eq!(
+            created(u16::MAX as u32),
+            0,
+            "nothing to stamp a record with"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_process_has_no_stamp_to_trust() {
+        let me = std::process::id();
+        assert_ne!(created(me), 0, "the runner can always read itself");
+        assert_eq!(
+            stamp(u16::MAX as u32),
+            Stamp::Exited,
+            "0 is what `created` answers when it cannot say, and that must not be read as a shared identity"
+        );
+    }
+
+    #[test]
+    fn the_name_is_the_last_component_of_the_image() {
+        assert_eq!(file_name(r"C:\Apps\XunLei\xunlei.exe"), Some("xunlei.exe"));
+        assert_eq!(file_name("C:/Apps/node.exe"), Some("node.exe"));
+        // An unreadable image must not invent a name: the caller falls back to what Toolhelp saw.
+        assert_eq!(file_name(""), None);
+        assert_eq!(file_name("C:\\"), None);
+        assert_eq!(file_name("xunlei.exe"), None);
+    }
 }

@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2, GetIpForwardTable2, MIB_IF_TABLE2, MIB_IPFORWARD_TABLE2,
+    FreeMibTable, GetIfTable2, GetIpForwardTable2, GetIpInterfaceTable, MIB_IF_TABLE2,
+    MIB_IPFORWARD_TABLE2, MIB_IPINTERFACE_TABLE,
 };
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 
@@ -21,8 +22,13 @@ pub struct Iface {
     pub flags: u8,
 }
 
-const FLAG_HARDWARE: u8 = 5;
-const FLAG_FILTER: u8 = 6;
+/// Bit positions inside `MIB_IF_ROW2.InterfaceAndOperStatusFlags`. The union is documented as
+/// `HardwareInterface : 1, FilterInterface : 1, Reserved : 1, Internal : 1, Wireless : 1,
+/// Paused : 1, LowPower : 1`, so the two flags this file cares about are the *low* bits.
+/// Reading them one nibble higher silently turns every paused or low-power adapter into a filter
+/// binding — and every real binding into an adapter whose mirrored counters get added again.
+const FLAG_HARDWARE: u8 = 0;
+const FLAG_FILTER: u8 = 1;
 
 const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
 const IF_TYPE_TUNNEL: u32 = 131;
@@ -86,10 +92,16 @@ pub fn snapshot() -> anyhow::Result<Vec<Iface>> {
     Ok(out)
 }
 
-/// Interfaces carrying a default route, lowest metric first. This is what the OS itself
+/// Interfaces carrying a default route, lowest effective cost first. This is what the OS itself
 /// calls the uplink, so it does not care how much traffic an idle adapter moved last month.
 pub fn default_route_indexes() -> Vec<u32> {
-    let mut hits: Vec<(u32, u32)> = Vec::new();
+    order_routes(&route_rows())
+}
+
+/// A default route as `(route metric offset, interface index, interface metric)`.
+fn route_rows() -> Vec<(u32, u32, u32)> {
+    let metrics = interface_metrics();
+    let mut hits: Vec<(u32, u32, u32)> = Vec::new();
     for family in [AF_INET, AF_INET6] {
         let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
         let code = unsafe { GetIpForwardTable2(family, &mut table) };
@@ -112,12 +124,49 @@ pub fn default_route_indexes() -> Vec<u32> {
                     && !r.Loopback
                     && r.InterfaceIndex != 0
                 {
-                    hits.push((r.Metric, r.InterfaceIndex));
+                    hits.push((
+                        r.Metric,
+                        r.InterfaceIndex,
+                        metrics.get(&r.InterfaceIndex).copied().unwrap_or(0),
+                    ));
                 }
             }
             FreeMibTable(table as *const core::ffi::c_void);
         }
     }
+    hits
+}
+
+/// `MIB_IPINTERFACE_ROW.Metric` per interface, the half of the route cost that lives on the
+/// adapter rather than the route. Missing rows cost nothing: the route offset still orders them.
+fn interface_metrics() -> HashMap<u32, u32> {
+    let mut out: HashMap<u32, u32> = HashMap::new();
+    for family in [AF_INET, AF_INET6] {
+        let mut table: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+        if unsafe { GetIpInterfaceTable(family, &mut table) } != WIN32_ERROR(0) || table.is_null() {
+            continue;
+        }
+        unsafe {
+            let hdr = &*table;
+            let rows = std::slice::from_raw_parts(hdr.Table.as_ptr(), hdr.NumEntries as usize);
+            for r in rows {
+                out.entry(r.InterfaceIndex).or_insert(r.Metric);
+            }
+            FreeMibTable(table as *const core::ffi::c_void);
+        }
+    }
+    out
+}
+
+/// `MIB_IPFORWARD_ROW2.Metric` is documented as an *offset* added to the interface's own metric,
+/// and Windows picks the default route by that sum. Sorting on the route half alone keeps a
+/// low-metric route on a high-metric adapter in front of the link actually in use — the interface
+/// Windows assigns automatic metrics to, and the one the guard must read counters from.
+fn order_routes(rows: &[(u32, u32, u32)]) -> Vec<u32> {
+    let mut hits: Vec<(u32, u32)> = rows
+        .iter()
+        .map(|&(route, index, iface)| (route.saturating_add(iface), index))
+        .collect();
     hits.sort();
     let mut seen = Vec::new();
     for (_, idx) in hits {
@@ -278,5 +327,45 @@ mod tests {
         assert!(plain.is_hardware() && !plain.is_filter_binding());
         let bound = iface(21, 6, 0, 1 << FLAG_FILTER);
         assert!(!bound.is_hardware() && bound.is_filter_binding());
+    }
+
+    /// The union's layout is fixed by the header, not by this file, so the bit positions are
+    /// written out literally here: a shift of one nibble makes every paused adapter look like a
+    /// filter binding (and every real binding look like plain hardware).
+    #[test]
+    fn the_documented_bits_are_the_ones_read() {
+        let hw = iface(22, 6, 0, 0x01);
+        assert!(hw.is_hardware());
+        assert!(!hw.is_filter_binding());
+        let filter = iface(23, 6, 0, 0x03);
+        assert!(filter.is_hardware());
+        assert!(filter.is_filter_binding());
+        assert!(!filter.counts_as_uplink());
+        // Paused (bit 5) and LowPower (bit 6) are the neighbours a wrong offset would hit.
+        for flags in [0x20u8, 0x40, 0x60] {
+            let s = iface(24, 6, 0, flags);
+            assert!(
+                !s.is_filter_binding() && !s.is_hardware(),
+                "{flags:#04x} read as a hardware or filter flag"
+            );
+            assert!(s.counts_as_uplink());
+        }
+    }
+
+    #[test]
+    fn a_default_route_costs_its_route_plus_its_interface() {
+        // Equal route offsets on adapters with different interface metrics: only the interface
+        // half separates them, which is what the Windows comparison uses.
+        assert_eq!(order_routes(&[(10, 7, 500), (10, 3, 25)]), vec![3, 7]);
+        // A small offset on an expensive interface still loses to the sum.
+        assert_eq!(order_routes(&[(0, 7, 1_000), (200, 3, 5)]), vec![3, 7]);
+        // The same interface published by both address families appears once.
+        assert_eq!(order_routes(&[(5, 3, 1), (1, 3, 1)]), vec![3]);
+        // Two families disagree about the route offset: the cheaper total wins, and a saturated
+        // sum cannot reorder the rest.
+        assert_eq!(
+            order_routes(&[(u32::MAX, 9, u32::MAX), (700, 8, 0), (0, 8, 800)]),
+            vec![8, 9]
+        );
     }
 }

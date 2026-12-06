@@ -22,7 +22,29 @@ use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 
 /// Fixed identities so a sweep can find every filter this tool ever installed.
 pub const PROVIDER: GUID = GUID::from_u128(0xf2a1b3c4_d5e6_4788_9aab_cc0d1e2f3042);
+/// The top sublayer: independent blocks (`block_app`, `block_remote`) only. Sublayer weight orders
+/// whole sublayers for the classifier, so sitting here is what makes a block win over the
+/// exemptions and the datagram cut below it, whatever filter weights those carry.
 pub const SUBLAYER: GUID = GUID::from_u128(0x0b1c2d3e_4f50_4162_8394_a5b6c7d8e910);
+/// Where the datagram cut's keep-DNS/keep-loopback permits live: below the independent blocks, so
+/// a permit installed for image A can never open a flow a `block --ip` was meant to stop, but
+/// above the cut, so it still outranks the deny the same call wrote.
+pub const SUBLAYER_EXEMPT: GUID = GUID::from_u128(0x9e3a5c71_2b4d_4f60_a1c3_5d7e9f0b2c41);
+/// The bottom sublayer: the per-image datagram cut. Its denies have to lose to the exemptions
+/// above them — that is the only reason the exemptions are effective at all.
+pub const SUBLAYER_CUT: GUID = GUID::from_u128(0x2f4b6d80_1a3c_4e5f_9b0d_6e8f0a2c4d53);
+// Sublayer weights, higher evaluated first. The three groups of rules we install are separated by
+// sublayer, not by filter weight, because filter weight orders filters *within* one sublayer only:
+// measured reasoning from the round where `KEEP_WEIGHT` failed to beat platform permits that live
+// in another sublayer. Blocks top, exemptions middle, cut bottom.
+const BLOCK_SUB_WEIGHT: u16 = u16::MAX;
+const EXEMPT_SUB_WEIGHT: u16 = u16::MAX - 1;
+const CUT_SUB_WEIGHT: u16 = u16::MAX - 2;
+/// The precedence the whole design rests on, checked where the constants are written rather than in
+/// a test: an exemption that outranked a block would reopen flows the operator closed, and a cut
+/// above its own exemptions would starve the blocked app of DNS.
+const _: () = assert!(BLOCK_SUB_WEIGHT > EXEMPT_SUB_WEIGHT);
+const _: () = assert!(EXEMPT_SUB_WEIGHT > CUT_SUB_WEIGHT);
 const PROVIDER_NAME: &str = "PCDN-Guard";
 /// Let the RPC layer pick the authn level: RPC_C_AUTHN_WINNT with no identity
 /// makes FwpmEngineOpen0 fail with ERROR_NOT_SUPPORTED.
@@ -35,10 +57,10 @@ const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
 /// Just under Windows' own top-priority permits: high enough to outrank the
 /// firewall's ALLOW filters, low enough not to stomp loopback rules at MAX.
 const FILTER_WEIGHT: u64 = 0xFFFF_FFFF_FFFF_FFFE;
-/// Above the cut, inside this sublayer only. Weights order filters *within* a sublayer, so this
-/// does not outrank the operating system's own maximum-weight permits — those sit in a different
-/// sublayer and are reached by sublayer precedence, not by this number. Its whole job is to make
-/// an exemption win over the deny installed by the same call.
+/// The maximum inside the exemption sublayer. Filter weights order filters *within* one sublayer,
+/// so this number is not what protects an independent remote block from the cut's permits — the
+/// sublayer ordering above is. Its whole job is to make the exemption win over anything else
+/// installed in its own sublayer, including a permit re-added by an older build.
 const KEEP_WEIGHT: u64 = 0xFFFF_FFFF_FFFF_FFFF;
 const IPPROTO_TCP: u8 = 6;
 const IPPROTO_UDP: u8 = 17;
@@ -115,13 +137,85 @@ fn blob_of(path: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The identity text a release has to name its own keys with, falling back to the path as given.
+/// The identity tail a release looks for when the device mapping is gone: the drive-relative part
+/// of the path, lowercased and backslashed — exactly what `device_path` appends to the volume term.
+/// A release on any machine can compute this without `QueryDosDeviceW`.
+fn image_tail(image: &str) -> String {
+    let b = image.as_bytes();
+    let rest = if b.len() >= 3 && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') {
+        &image[2..]
+    } else {
+        image
+    };
+    rest.replace('/', "\\").to_lowercase()
+}
+
+/// Name prefixes shared by the installers and the release-side matcher: if the label and the
+/// prefix ever disagree, an enumerated release silently matches nothing.
+const APP_PREFIX: &str = "pcdn-guard: block ";
+const UDP_PREFIX: &str = "pcdn-guard: cut-udp ";
+/// The endpoint-rule prefix. The label sweep hashes from it and the condition sweep matches
+/// enumerated names against it, so an app-block name can never answer to an endpoint release.
+const REMOTE_PREFIX: &str = "pcdn-guard: block remote ";
+
+/// The tag strings the layer functions append after the identity, longest families first so a
+/// suffix cannot be peeled into a fragment that then matches the wrong tag.
+const LAYER_TAGS: &[&str] = &[
+    " v4-udp-connect",
+    " v4-udp-accept",
+    " v6-udp-connect",
+    " v6-udp-accept",
+    " v4-connect",
+    " v6-connect",
+    " v4-accept",
+    " v6-accept",
+    " v4-dg",
+    " v6-dg",
+];
+/// The exemption middle tags, present only on the cut's permits.
+const KEEP_TAGS: &[&str] = &[" keep-dns", " keep-loop"];
+
+/// The identity a filter name carried: prefix stripped, then the layer tag and (for a permit) the
+/// keep tag taken off the back. A path may contain spaces (`Program Files`), which is why the tags
+/// are peeled from a known finite set instead of the name being split on whitespace.
+fn name_identity<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut s = name.strip_prefix(prefix)?;
+    if let Some(t) = LAYER_TAGS.iter().find(|t| s.ends_with(**t)) {
+        s = &s[..s.len() - t.len()];
+    }
+    if let Some(k) = KEEP_TAGS.iter().find(|k| s.ends_with(**k)) {
+        s = &s[..s.len() - k.len()];
+    }
+    Some(s)
+}
+
+/// Whether a stored identity names this image: the basename-only spelling an older build hashed
+/// (case-insensitive — Windows paths are), or a canonical `\device\<volume>` + this image's tail.
 ///
-/// `QueryDosDeviceW` can fail for a mapped drive that is currently disconnected. A release must
-/// still be able to derive the keys it wrote, and a lowered, backslashed path is what the install
-/// would have produced on any run where the mapping worked.
-fn identity_of(image: &str) -> String {
-    ale_app_path(image).unwrap_or_else(|| image.replace('/', "\\").to_lowercase())
+/// The volume term must be a single path segment. Without the live mapping there is no way to
+/// split `\device\harddiskvolume3\tools\node.exe` into device and tail, and a bare
+/// `ends_with("\\node.exe")` would let releasing `C:\node.exe` delete the block on
+/// `D:\tools\node.exe` — lifting one image must never unblock a different one.
+fn identity_names(stored: &str, tail: &str, base: &str) -> bool {
+    if stored.eq_ignore_ascii_case(base) {
+        return true;
+    }
+    let s = stored.to_lowercase();
+    match s
+        .strip_suffix(tail)
+        .and_then(|d| d.strip_prefix("\\device\\"))
+    {
+        Some(volume) => !volume.is_empty() && !volume.contains('\\'),
+        None => false,
+    }
+}
+
+/// A name whose tail matches but whose device term is not confirmable as a single volume: an
+/// image installed through a multi-segment network device with the drive now disconnected, or a
+/// foreign path that merely ends the same way. Not safe to delete; only safe to warn about.
+fn identity_vague(stored: &str, tail: &str) -> bool {
+    let s = stored.to_lowercase();
+    s.starts_with("\\device\\") && s.len() > tail.len() + "\\device\\".len() && s.ends_with(tail)
 }
 
 pub struct Guard {
@@ -135,13 +229,13 @@ pub struct Guard {
 /// block on the first, and lifting either one drops both. The basename is display shorthand that
 /// costs nothing to lose here: the path *is* the useful part of the name in `wf.msc` and `status`.
 fn app_label(path: &str) -> String {
-    format!("pcdn-guard: block {path}")
+    format!("{APP_PREFIX}{path}")
 }
 
 /// Prefix for a datagram cut, kept distinct from [`app_label`] so lifting one kind never
 /// disturbs the other, and so `status` reads as two kinds of rule.
 fn udp_label(path: &str) -> String {
-    format!("pcdn-guard: cut-udp {path}")
+    format!("{UDP_PREFIX}{path}")
 }
 
 /// One name for one endpoint rule, shared by the installer and the lifter: the filter keys are
@@ -162,7 +256,7 @@ fn remote_label(ip: IpAddr, port: Option<u16>, proto: Option<u8>) -> String {
         Some(p) => format!("proto-{p}"),
         None => "any-proto".to_string(),
     };
-    format!("pcdn-guard: block remote [{ip}]{port} {proto}")
+    format!("{REMOTE_PREFIX}[{ip}]{port} {proto}")
 }
 
 /// Every layer an app-wide block needs, both families and both directions.
@@ -238,9 +332,10 @@ fn remote_layers(ip: IpAddr, label: &str) -> Vec<(String, GUID)> {
 /// Every seed the datagram cut family can carry for one identity — the deny, both permits, both
 /// address families, plus the per-datagram layer an earlier build wrote to.
 ///
-/// The cut's permits are the heavier-weight filters in this sublayer, so a copy left behind after
-/// escalation keeps traffic through while `status` reports a block. Releasing by name-hash means
-/// a rule we stop installing still gets deleted.
+/// The permits are the heaviest filters of their own (middle) sublayer, so nothing inside the cut
+/// can outvote them; a copy the first build left in the top sublayer would outrank even an app
+/// block written there, keeping traffic through while `status` reports a block. Releasing by
+/// name-hash means a rule we stop installing still gets deleted.
 fn udp_seeds(path: &str) -> Vec<(String, GUID)> {
     let label = udp_label(path);
     let mut seeds = Vec::new();
@@ -258,12 +353,25 @@ fn udp_seeds(path: &str) -> Vec<(String, GUID)> {
 }
 
 /// Seeds from before keys carried the full identity (basename only, in both cases the old code
-/// could have written). Keys are hashes of the labels, so anything not swept here keeps shaping
-/// traffic after the operator believes the rule is gone.
+/// could have written), plus the exemption names the first build hung off that basename. Keys are
+/// hashes of the labels, so anything not swept here keeps shaping traffic after the operator
+/// believes the rule is gone — and the escalation path in `block_app` deletes by these keys alone,
+/// with no name enumeration to catch what they miss.
 fn legacy_seeds(image: &str, prefix: &str) -> Vec<(String, GUID)> {
     let base = image.rsplit(['\\', '/']).next().unwrap_or(image);
+    let mut names = vec![base.to_string(), base.to_lowercase()];
+    if prefix == "cut-udp" {
+        // The first build's DNS/loopback permits were named off the basename and landed in the
+        // top sublayer at KEEP_WEIGHT — above what a full app block writes there. A copy that
+        // survives the escalation keeps punching holes in the block `status` reports as total.
+        for name in [base.to_string(), base.to_lowercase()] {
+            for tag in KEEP_TAGS {
+                names.push(format!("{name}{tag}"));
+            }
+        }
+    }
     let mut out = Vec::new();
-    for name in [base.to_string(), base.to_lowercase()] {
+    for name in names {
         let label = format!("pcdn-guard: {prefix} {name}");
         for v6 in [false, true] {
             out.extend(dg_layers(&label, v6));
@@ -275,9 +383,10 @@ fn legacy_seeds(image: &str, prefix: &str) -> Vec<(String, GUID)> {
 }
 
 /// Seeds that could name one endpoint rule: the requested protocol, every protocol when none was
-/// asked for, and the spelling an older build wrote (bare address, no protocol field). Keys are
-/// hashes of the labels, so anything not swept here keeps shaping traffic after the operator
-/// believes the rule is gone.
+/// asked for, and — v4 only — the spelling an older build wrote (bare address, no protocol
+/// field). Keys are hashes of the labels, so anything not swept here keeps shaping traffic after
+/// the operator believes the rule is gone; what a label hash cannot name, `drop_remote_by_sight`
+/// reaches through the conditions the engine actually holds.
 fn remote_seeds(ip: IpAddr, port: Option<u16>, proto: Option<u8>) -> Vec<(String, GUID)> {
     let protos: Vec<Option<u8>> = match proto {
         Some(p) => vec![Some(p)],
@@ -287,15 +396,114 @@ fn remote_seeds(ip: IpAddr, port: Option<u16>, proto: Option<u8>) -> Vec<(String
     for p in protos {
         seeds.extend(remote_layers(ip, &remote_label(ip, port, p)));
     }
-    let tail = match port {
-        Some(p) => format!(":{p}"),
-        None => String::new(),
-    };
-    seeds.extend(remote_layers(
-        ip,
-        &format!("pcdn-guard: block remote {ip}{tail}"),
-    ));
+    // The bare legacy spelling may only be hashed blind for v4, where `1.2.3.4:80` can never be
+    // some other address's Display. Rust compresses IPv6 zero runs, so `2001:db8::1` with port 443
+    // and the distinct address `2001:db8::1:443` with no port both print `2001:db8::1:443`: one
+    // legacy string, one key, and a blind delete would lift whichever endpoint the operator did
+    // not name. v6 rules written under that spelling are released by reading their stored
+    // conditions back instead.
+    if ip.is_ipv4() {
+        let tail = match port {
+            Some(p) => format!(":{p}"),
+            None => String::new(),
+        };
+        seeds.extend(remote_layers(ip, &format!("{REMOTE_PREFIX}{ip}{tail}")));
+    }
     seeds
+}
+
+/// What one stored endpoint rule actually pins, read back from its filter conditions instead of
+/// reconstructed from a label. `proto: None` is the any-protocol shape both installers write when
+/// no protocol was asked for — and the only shape the first build ever wrote.
+#[derive(Debug, Clone, PartialEq)]
+struct RemoteFields {
+    addr: IpAddr,
+    port: Option<u16>,
+    proto: Option<u8>,
+}
+
+/// Re-derive an endpoint rule's identity from what the engine holds. `None` means "not a plain
+/// endpoint block we may delete on sight": not ours by name, not a BLOCK, or a condition shape
+/// (`NOT_EQUAL`, a range, a subnet mask, an extra field) whose intent cannot be read back — that
+/// one stays with the key sweep, which only ever deletes a key this build can prove it wrote.
+fn remote_fields(
+    name: &str,
+    blocked: bool,
+    conds: &[FWPM_FILTER_CONDITION0],
+) -> Option<RemoteFields> {
+    if !blocked || !name.starts_with(REMOTE_PREFIX) {
+        return None;
+    }
+    let (mut addr, mut port, mut proto) = (None, None, None);
+    for c in conds {
+        let v = &c.conditionValue;
+        if c.matchType != FWP_MATCH_EQUAL {
+            return None;
+        }
+        if c.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS {
+            if addr.is_some() {
+                return None;
+            }
+            // Both builds store the address as an address-and-mask pair (v4) or the bare 16
+            // bytes (v6). A mask short of /32 is a subnet rule — wider than one endpoint and
+            // not ours to lift because an unblock names one address.
+            if v.r#type == FWP_V4_ADDR_MASK {
+                let m = unsafe { v.Anonymous.v4AddrMask.as_ref() }?;
+                if m.mask != u32::MAX {
+                    return None;
+                }
+                // The stored u32 is the octets in network order, and `Ipv4Addr::from(u32)` reads
+                // exactly that back — roundtripped against the installer, not assumed.
+                addr = Some(IpAddr::V4(std::net::Ipv4Addr::from(m.addr)));
+            } else if v.r#type == FWP_BYTE_ARRAY16_TYPE {
+                let b = unsafe { v.Anonymous.byteArray16.as_ref() }?;
+                addr = Some(IpAddr::V6(std::net::Ipv6Addr::from(b.byteArray16)));
+            } else {
+                return None;
+            }
+        } else if c.fieldKey == FWPM_CONDITION_IP_REMOTE_PORT {
+            if port.is_some() || v.r#type != FWP_UINT16 {
+                return None;
+            }
+            port = Some(unsafe { v.Anonymous.uint16 });
+        } else if c.fieldKey == FWPM_CONDITION_IP_PROTOCOL {
+            if proto.is_some() || v.r#type != FWP_UINT8 {
+                return None;
+            }
+            proto = Some(unsafe { v.Anonymous.uint8 });
+        } else {
+            // An app-id condition or anything else means this is not the endpoint rule
+            // `block_remote` writes, whatever its name says.
+            return None;
+        }
+    }
+    Some(RemoteFields {
+        addr: addr?,
+        port,
+        proto,
+    })
+}
+
+/// Whether a stored endpoint rule answers a release request. The address must be the exact one the
+/// operator named — that is the whole point of reading conditions instead of hashing names: an
+/// ambiguous legacy label can belong to a different endpoint. An absent port in the request stands
+/// for every rule on that address ("stop blocking this peer" should not require knowing which
+/// spellings were used); an absent protocol also stands for rules that pinned one, because the
+/// first build pinned none and seeded legacy-label releases have always swept them. A whole-address
+/// rule never falls to a port-scoped request: lifting it would silently open every other port.
+fn endpoint_release_matches(req: &RemoteFields, stored: &RemoteFields) -> bool {
+    stored.addr == req.addr
+        && req.port.is_none_or(|p| stored.port == Some(p))
+        && req
+            .proto
+            .is_none_or(|q| stored.proto.is_none() || stored.proto == Some(q))
+}
+
+/// The ledger's stricter question: does this stored rule *be* the one row that was recorded? Every
+/// field has to agree, `None` included, because the record is the only thing tying a filter to a
+/// domain and a wider answer would unblock a rule the ledger still owes to somebody else.
+fn endpoint_pin_matches(req: &RemoteFields, stored: &RemoteFields) -> bool {
+    stored == req
 }
 
 #[derive(Debug)]
@@ -327,34 +535,47 @@ impl Guard {
     fn ensure_objects(&self) -> anyhow::Result<()> {
         let name = wide(PROVIDER_NAME);
         let desc = wide("PCDN-Guard: blocks bandwidth-revenue node clients and video P2P upload");
-        let mut provider = FWPM_PROVIDER0::default();
-        provider.providerKey = PROVIDER;
         // A persistent filter needs a persistent provider and sublayer, or the engine
         // rejects it with FWP_E_LIFETIME_MISMATCH.
-        provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
-        provider.displayData = FWPM_DISPLAY_DATA0 {
-            name: PWSTR(name.as_ptr() as *mut u16),
-            description: PWSTR(desc.as_ptr() as *mut u16),
+        let provider = FWPM_PROVIDER0 {
+            providerKey: PROVIDER,
+            flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+            displayData: FWPM_DISPLAY_DATA0 {
+                name: PWSTR(name.as_ptr() as *mut u16),
+                description: PWSTR(desc.as_ptr() as *mut u16),
+            },
+            ..Default::default()
         };
         let code = unsafe { FwpmProviderAdd0(self.engine, &provider, None) };
         if code != 0 && code != FWP_E_ALREADY_EXISTS {
             check(code, "FwpmProviderAdd0")?;
         }
 
-        let sname = wide("PCDN-Guard sublayer");
-        let mut sub = FWPM_SUBLAYER0::default();
-        sub.subLayerKey = SUBLAYER;
-        sub.providerKey = &PROVIDER as *const GUID as *mut GUID;
-        sub.flags = FWPM_SUBLAYER_FLAG_PERSISTENT;
-        sub.displayData = FWPM_DISPLAY_DATA0 {
-            name: PWSTR(sname.as_ptr() as *mut u16),
-            description: PWSTR(desc.as_ptr() as *mut u16),
-        };
-        // Highest weight: evaluated after every permit the platform has, so BLOCK lands.
-        sub.weight = u16::MAX;
-        let code = unsafe { FwpmSubLayerAdd0(self.engine, &sub, None) };
-        if code != 0 && code != FWP_E_ALREADY_EXISTS {
-            check(code, "FwpmSubLayerAdd0")?;
+        // One sublayer per precedence tier, weights apart by a hair so nothing else that could be
+        // squeezed in ever reorders them. The blocks sublayer keeps its original GUID and weight:
+        // every filter already installed sits there, and changing its identity would orphan them.
+        for (key, sname, weight) in [
+            (SUBLAYER, "PCDN-Guard sublayer", BLOCK_SUB_WEIGHT),
+            (SUBLAYER_EXEMPT, "PCDN-Guard exemptions", EXEMPT_SUB_WEIGHT),
+            (SUBLAYER_CUT, "PCDN-Guard datagram cut", CUT_SUB_WEIGHT),
+        ] {
+            let sname = wide(sname);
+            let mut sub = FWPM_SUBLAYER0 {
+                subLayerKey: key,
+                providerKey: &PROVIDER as *const GUID as *mut GUID,
+                flags: FWPM_SUBLAYER_FLAG_PERSISTENT,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(sname.as_ptr() as *mut u16),
+                    description: PWSTR(desc.as_ptr() as *mut u16),
+                },
+                ..Default::default()
+            };
+            // Highest weight: reached before every permit the platform has, so BLOCK lands.
+            sub.weight = weight;
+            let code = unsafe { FwpmSubLayerAdd0(self.engine, &sub, None) };
+            if code != 0 && code != FWP_E_ALREADY_EXISTS {
+                check(code, "FwpmSubLayerAdd0")?;
+            }
         }
         Ok(())
     }
@@ -393,9 +614,10 @@ impl Guard {
 
     /// Stop a process from talking to the network at all (both directions, both families).
     ///
-    /// Escalating over a datagram cut is one transition. The cut's DNS and loopback permits carry
-    /// `KEEP_WEIGHT`, above this block and in the same sublayer, so leaving them installed would
-    /// keep exactly the flows they name permitted while the guard reports `Block`.
+    /// Escalating over a datagram cut is one transition. The cut's permits sit in a lower-weight
+    /// sublayer than this block, so they can no longer outvote it — but leaving them installed
+    /// would keep `status` reporting a datagram policy the machine no longer obeys, so they are
+    /// dropped here in the same transaction as the cut's denies.
     pub fn block_app(&self, image: &str) -> anyhow::Result<usize> {
         let path = ale_app_path(image)
             .ok_or_else(|| anyhow::anyhow!("cannot map image path to a device path: {image}"))?;
@@ -415,12 +637,16 @@ impl Guard {
     }
 
     /// Lift the block for one image. The filter keys are hashes of the labels we chose,
-    /// so this works in a fresh process with no memory of installing them.
+    /// so this works in a fresh process with no memory of installing them — and when the device
+    /// mapping that fed those labels is gone, [`Guard::release`] finds the filters by what the
+    /// engine actually holds instead of by a path it cannot rebuild.
     pub fn unblock_app(&self, image: &str) -> anyhow::Result<usize> {
-        let path = identity_of(image);
-        let mut seeds = app_layers(&app_label(&path));
+        let mut seeds = Vec::new();
+        if let Some(path) = ale_app_path(image) {
+            seeds.extend(app_layers(&app_label(&path)));
+        }
         seeds.extend(legacy_seeds(image, "block"));
-        self.transact(|| self.drop_keys(&seeds))
+        self.release(image, APP_PREFIX, seeds)
     }
 
     /// Stop one process from sending or receiving *datagrams* and leave TCP alone. This is the
@@ -435,11 +661,16 @@ impl Guard {
     /// 223.5.5.5:53 timed out behind `remote port != 53` in either byte order, so the clause looked
     /// like an exemption and was not one.
     ///
-    /// Those permits are part of this cut and exist nowhere else: they are heavier than every deny
-    /// in the sublayer, so a rule that survived on its own would outrank an independent
-    /// `block --ip` on the same port. [`Guard::block_app`] removes them when it escalates, and
-    /// [`Guard::unblock_udp`] sweeps all of their names, so the exemptions live and die with the
-    /// datagram policy they belong to.
+    /// Those permits are part of this cut and exist nowhere else. They live in their own sublayer:
+    /// below the independent blocks, so a permit installed for image A can never open a flow that
+    /// a separately installed `block --ip` was meant to stop — on one shared sublayer it would:
+    /// filter weight orders filters *within* a sublayer, so the heavier keep permit is consulted
+    /// before an endpoint block on the same layer, and a flow to a blocked peer on port 53 from a
+    /// cut app matched both. Sublayer precedence is the lever that separates them, and this build
+    /// therefore splits them. Above the cut's own sublayer, DNS and loopback still survive it.
+    /// [`Guard::block_app`] removes the permits when it escalates, and [`Guard::unblock_udp`]
+    /// sweeps all of their names, so the exemptions live and die with the datagram policy they
+    /// belong to.
     ///
     /// The cut sits on the ALE authorization layers because that is the only place a *process* is
     /// known to the classifier; `dg_layers` records why the per-packet layer cannot do this job. It
@@ -509,14 +740,25 @@ impl Guard {
                     },
                 };
                 // The cut: this process's datagrams in both directions, on the two authorization
-                // layers, with no exception clauses of its own.
-                added += self.add(&label, &[app, udp], |seed| udp_layers(seed, v6))?;
-                // The exceptions, weighted above the cut so within this sublayer they are consulted
-                // first: name resolution and local control channels stay open for a blocked app.
+                // layers, with no exception clauses of its own — and in the bottom sublayer, so
+                // the exemptions below (middle sublayer) and every independent block (top
+                // sublayer) are consulted before it.
+                added += self.add_as(
+                    &label,
+                    &[app, udp],
+                    |seed| udp_layers(seed, v6),
+                    SUBLAYER_CUT,
+                    FWP_ACTION_BLOCK,
+                    FILTER_WEIGHT,
+                )?;
+                // The exceptions, in their own sublayer under the independent blocks and above
+                // the cut: name resolution and local control channels stay open for a blocked
+                // app, and nothing else's rule can be silenced by them.
                 added += self.add_as(
                     &format!("{label} keep-dns"),
                     &[app, udp, port53],
                     |seed| udp_layers(seed, v6),
+                    SUBLAYER_EXEMPT,
                     FWP_ACTION_PERMIT,
                     KEEP_WEIGHT,
                 )?;
@@ -524,6 +766,7 @@ impl Guard {
                     &format!("{label} keep-loop"),
                     &[app, udp, loopback],
                     |seed| udp_layers(seed, v6),
+                    SUBLAYER_EXEMPT,
                     FWP_ACTION_PERMIT,
                     KEEP_WEIGHT,
                 )?;
@@ -533,23 +776,81 @@ impl Guard {
     }
 
     /// Lift the datagram cut for one image, leaving a full app block in place if there is one.
+    /// Sweep every name the cut family has ever used, not just the ones this build installs: the
+    /// keys are hashes of the names, so a permit or an ALE-layer deny left behind by an earlier
+    /// build would keep shaping traffic after the operator believes the cut is lifted.
     pub fn unblock_udp(&self, image: &str) -> anyhow::Result<usize> {
-        let path = identity_of(image);
-        // Sweep every name the cut family has ever used, not just the ones this build installs: the
-        // keys are hashes of the names, so a permit or an ALE-layer deny left behind by an earlier
-        // build would keep shaping traffic after the operator believes the cut is lifted.
-        let mut seeds = udp_seeds(&path);
+        let mut seeds = Vec::new();
+        if let Some(path) = ale_app_path(image) {
+            seeds.extend(udp_seeds(&path));
+        }
         seeds.extend(legacy_seeds(image, "cut-udp"));
-        self.transact(|| self.drop_keys(&seeds))
+        self.release(image, UDP_PREFIX, seeds)
+    }
+
+    /// Delete one image's filters: the seeded keys when the mapping still derives them, plus every
+    /// installed filter whose *stored name* carries this image's identity.
+    ///
+    /// The seeds alone are not enough. A release on a machine where `QueryDosDeviceW` now fails
+    /// (disconnected mapped drive — the exact state that strands a block) cannot rebuild the
+    /// device path the keys were hashed from, and the old fallback of guessing the path made the
+    /// release delete nothing and report success. The filters carry their own identity, so match
+    /// on that. Only when the mapping is dead, nothing matched, and *ambiguous* candidates exist
+    /// — a tail that fits this image under a device term we cannot confirm — does this refuse to
+    /// guess: it says the release could not be located instead of claiming a clean sweep. With no
+    /// candidates at all, 0 is the truth: `block_app`/`block_udp` only ever install when the
+    /// mapping works, so a filter we own for this image can only be named `\device\<volume>` +
+    /// tail or the basename, and both forms are matched above.
+    fn release(
+        &self,
+        image: &str,
+        prefix: &str,
+        seeds: Vec<(String, GUID)>,
+    ) -> anyhow::Result<usize> {
+        let tail = image_tail(image);
+        let base = image.rsplit(['\\', '/']).next().unwrap_or(image);
+        let mapped = ale_app_path(image).is_some();
+        self.transact(|| {
+            let mut keys: Vec<GUID> = seeds.iter().map(|(s, _)| key_of(s)).collect();
+            let mut vague = 0usize;
+            for f in self.list()? {
+                let Some(id) = name_identity(&f.name, prefix) else {
+                    continue;
+                };
+                if identity_names(id, &tail, base) {
+                    keys.push(f.key);
+                } else if identity_vague(id, &tail) {
+                    vague += 1;
+                }
+            }
+            let removed = self.delete_keys(&keys)?;
+            if removed == 0 && vague > 0 && !mapped {
+                anyhow::bail!(
+                    "{}",
+                    t!(
+                        "未能定位 {image} 的过滤器：该盘符当前无法解析为设备路径，存储的规则无法安全确认；请接回该磁盘后重试，或用 unblock-all",
+                        "could not locate the filters for {image}: its drive does not resolve to a device path right now, so the stored rules cannot be confirmed safely. Reconnect the drive and release again, or use unblock-all"
+                    )
+                );
+            }
+            Ok(removed)
+        })
     }
 
     /// Delete the filters whose keys hash from these label seeds. A filter that was never
     /// installed is not an error, so `release` can always try both kinds.
     fn drop_keys(&self, seeds: &[(String, GUID)]) -> anyhow::Result<usize> {
+        let keys: Vec<GUID> = seeds.iter().map(|(s, _)| key_of(s)).collect();
+        self.delete_keys(&keys)
+    }
+
+    /// Delete by key. Duplicate keys (a seed and the enumerated filter it wrote) cost one
+    /// `FWP_E_NOT_FOUND` each and no count: only real removals are reported, which is what makes
+    /// the number callers print mean *filters deleted* rather than *names tried*.
+    fn delete_keys(&self, keys: &[GUID]) -> anyhow::Result<usize> {
         let mut removed = 0usize;
-        for (seed, _) in seeds {
-            let key = key_of(seed);
-            let code = unsafe { FwpmFilterDeleteByKey0(self.engine, &key) };
+        for key in keys {
+            let code = unsafe { FwpmFilterDeleteByKey0(self.engine, key) };
             if code == 0 {
                 removed += 1;
             } else if code != FWP_E_NOT_FOUND && code != FWP_E_FILTER_NOT_FOUND {
@@ -652,7 +953,10 @@ impl Guard {
     ///
     /// A protocol lifts exactly that rule; no protocol lifts every rule written for the endpoint,
     /// because an operator who says "stop blocking 1.2.3.4" should not have to know which
-    /// spellings were used.
+    /// spellings were used. That includes protocols this build can no longer name: the seed sweep
+    /// hashes TCP, UDP, any-proto and the legacy bare form, so a rule written for proto 47 — and
+    /// any v6 rule whose legacy label this build refuses to hash blind — is found by reading the
+    /// conditions back off the engine instead.
     pub fn unblock_remote(
         &self,
         ip: IpAddr,
@@ -660,22 +964,104 @@ impl Guard {
         proto: Option<u8>,
     ) -> anyhow::Result<usize> {
         let seeds = remote_seeds(ip, port, proto);
-        self.transact(|| self.drop_keys(&seeds))
+        self.transact(|| {
+            let removed = self.drop_keys(&seeds)?;
+            // After the seeded keys, in the same transaction: the enumeration sees them gone, so
+            // a rule can never be counted twice, and a delete that lost that race costs one
+            // tolerated `FWP_E_NOT_FOUND`.
+            Ok(removed + self.drop_remote_by_sight(ip, port, proto, false)?)
+        })
     }
 
-    /// Insert one BLOCK filter per (label suffix, layer) pair.
+    /// Lift exactly the one rule a ledger row names, and nothing beside it.
+    ///
+    /// The address-only release is written for an operator standing at a command line saying "stop
+    /// blocking this peer", and widening is right there. A ledger row is different: it records one
+    /// rule installed for one domain, and the same address can be pinned a second time for a second
+    /// domain with a narrower protocol. `unblock --domain a` must remove a's rule only — lifting the
+    /// any-protocol row would take b's TCP rule with it and leave b's record claiming a block that
+    /// is gone. So an omitted protocol here means *the rule that pinned no protocol*, which is what
+    /// every build of this tool wrote when no protocol was given.
+    pub fn release_pin(
+        &self,
+        ip: IpAddr,
+        port: Option<u16>,
+        proto: Option<u8>,
+    ) -> anyhow::Result<usize> {
+        let seeds = remote_layers(ip, &remote_label(ip, port, proto));
+        self.transact(|| {
+            Ok(self.drop_keys(&seeds)? + self.drop_remote_by_sight(ip, port, proto, true)?)
+        })
+    }
+
+    /// Delete our endpoint rules by sight. A label this build stopped generating has no key this
+    /// build can rehash, but the engine still knows every rule it holds and each one carries the
+    /// conditions it was written with — the only ground truth left for a legacy IPv6 name whose
+    /// compressed spelling belongs to two different endpoints.
+    ///
+    /// `exact` is the ledger's question rather than an operator's: match the rule that was recorded,
+    /// protocol for protocol, so releasing one domain cannot lift another domain's narrower rule.
+    fn drop_remote_by_sight(
+        &self,
+        ip: IpAddr,
+        port: Option<u16>,
+        proto: Option<u8>,
+        exact: bool,
+    ) -> anyhow::Result<usize> {
+        let req = RemoteFields {
+            addr: ip,
+            port,
+            proto,
+        };
+        let keys = self.enum_owned(|f| {
+            let name = from_pwstr(f.displayData.name);
+            // `remote_fields` re-checks both gates, on terms the tests can reach without an
+            // engine; this only keeps the string copy off every foreign filter.
+            if !name.starts_with(REMOTE_PREFIX) || f.action.r#type != FWP_ACTION_BLOCK {
+                return None;
+            }
+            if f.filterCondition.is_null() {
+                return None;
+            }
+            // Engine-owned memory that outlives this callback; `remote_fields` copies every
+            // value out of the slice before returning.
+            let conds = unsafe {
+                std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize)
+            };
+            let then = if exact {
+                endpoint_pin_matches
+            } else {
+                endpoint_release_matches
+            };
+            remote_fields(&name, true, conds)
+                .filter(|stored| then(&req, stored))
+                .map(|_| f.filterKey)
+        })?;
+        self.delete_keys(&keys)
+    }
+
+    /// Insert one BLOCK filter per (label suffix, layer) pair, in the blocks sublayer.
     fn add(
         &self,
         label: &str,
         conds: &[FWPM_FILTER_CONDITION0],
         layers: impl FnOnce(&str) -> Vec<(String, GUID)>,
     ) -> anyhow::Result<usize> {
-        self.add_as(label, conds, layers, FWP_ACTION_BLOCK, FILTER_WEIGHT)
+        self.add_as(
+            label,
+            conds,
+            layers,
+            SUBLAYER,
+            FWP_ACTION_BLOCK,
+            FILTER_WEIGHT,
+        )
     }
 
-    /// Insert one filter per (label suffix, layer) pair with an explicit action and weight. The
-    /// datagram cut needs both: a deny for the peer path and a heavier-weight permit for the paths
-    /// that must survive it. A `NOT_EQUAL` clause inside the deny cannot play that role — measured,
+    /// Insert one filter per (label suffix, layer) pair, in a chosen sublayer, with an explicit
+    /// action and weight. The datagram cut needs all three: a deny for the peer path in the bottom
+    /// sublayer and a permit for the paths that must survive it in the middle one — sublayer
+    /// precedence, not filter weight, is what keeps those permits from ever outranking an
+    /// independent block. A `NOT_EQUAL` clause inside the deny cannot play that role — measured,
     /// a DNS query to 223.5.5.5:53 still timed out behind `remote port != 53` in either byte order,
     /// because the ALE authorization layers classify the path without consulting the destination
     /// port. An explicit permit at the per-datagram layer, where the port is known, is the form of
@@ -688,6 +1074,7 @@ impl Guard {
         label: &str,
         conds: &[FWPM_FILTER_CONDITION0],
         layers: impl FnOnce(&str) -> Vec<(String, GUID)>,
+        sublayer: GUID,
         action: FWP_ACTION_TYPE,
         weight: u64,
     ) -> anyhow::Result<usize> {
@@ -698,16 +1085,18 @@ impl Guard {
         let mut added = 0usize;
         for (i, (seed, layer)) in pairs.iter().enumerate() {
             let key = key_of(seed);
-            let mut filter = FWPM_FILTER0::default();
-            filter.filterKey = key;
-            filter.displayData = FWPM_DISPLAY_DATA0 {
-                name: PWSTR(placed[i].as_ptr() as *mut u16),
-                description: PWSTR(desc.as_ptr() as *mut u16),
+            let mut filter = FWPM_FILTER0 {
+                filterKey: key,
+                displayData: FWPM_DISPLAY_DATA0 {
+                    name: PWSTR(placed[i].as_ptr() as *mut u16),
+                    description: PWSTR(desc.as_ptr() as *mut u16),
+                },
+                ..Default::default()
             };
             filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
             filter.providerKey = &PROVIDER as *const GUID as *mut GUID;
             filter.layerKey = *layer;
-            filter.subLayerKey = SUBLAYER;
+            filter.subLayerKey = sublayer;
             // An empty weight lands in the sublayer's low band and loses to mpssvc permits.
             let mut weight = weight;
             filter.weight = FWP_VALUE0 {
@@ -749,14 +1138,18 @@ impl Guard {
     /// same handle to be called again for the rest, so this is a page size, not a limit.
     const ENUM_PAGE: u32 = 512;
 
-    /// Every filter carrying our provider key. The engine rejects a provider-scoped
-    /// enum template (FWP_E_NEVER_MATCH), so we walk all filters and match the key here.
+    /// Walk every filter carrying our provider key and keep what `parse` accepts. The engine
+    /// rejects a provider-scoped enum template (FWP_E_NEVER_MATCH), so ownership is matched here.
     /// The returned array is a list of pointers to FWPM_FILTER0, not a struct array.
     ///
     /// Paged: reading one page and stopping means every owned filter past entry `ENUM_PAGE` is
-    /// invisible to the kill switch, which then reports a clean sweep while a persistent deny
-    /// keeps dropping traffic.
-    pub fn list(&self) -> anyhow::Result<Vec<FilterInfo>> {
+    /// invisible to the sweep, which then reports a clean result while a persistent deny keeps
+    /// dropping traffic. Each page is its own allocation and has to be returned before the next
+    /// call.
+    fn enum_owned<T>(
+        &self,
+        mut parse: impl FnMut(&FWPM_FILTER0) -> Option<T>,
+    ) -> anyhow::Result<Vec<T>> {
         let mut out = Vec::new();
         let mut eh = HANDLE::default();
         check(
@@ -789,14 +1182,11 @@ impl Guard {
                             .map(|p| *p == PROVIDER)
                             .unwrap_or(false);
                         if owned {
-                            out.push(FilterInfo {
-                                key: f.filterKey,
-                                name: from_pwstr(f.displayData.name),
-                                layer: f.layerKey,
-                            });
+                            if let Some(v) = parse(f) {
+                                out.push(v);
+                            }
                         }
                     }
-                    // Each page is its own allocation and has to be returned before the next call.
                     let mut p = arr as *mut core::ffi::c_void;
                     FwpmFreeMemory0(&mut p);
                 }
@@ -812,6 +1202,18 @@ impl Guard {
             None => Ok(out),
             Some(e) => Err(e),
         }
+    }
+
+    /// Every filter we own, as far as `status`, the enumerated release and the kill switch need
+    /// them.
+    pub fn list(&self) -> anyhow::Result<Vec<FilterInfo>> {
+        self.enum_owned(|f| {
+            Some(FilterInfo {
+                key: f.filterKey,
+                name: from_pwstr(f.displayData.name),
+                layer: f.layerKey,
+            })
+        })
     }
 
     /// The kill-switch: delete everything we own, nothing else.
@@ -903,6 +1305,7 @@ fn tracing(code: u32, what: &str, ctx: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
 
     /// Two installs that used to collide: the same exe under different roots must not share a
     /// single filter key, or blocking one replaces the block on the other.
@@ -973,8 +1376,9 @@ mod tests {
         );
     }
 
-    /// A release must be able to derive the keys it wrote even when the device mapping fails, and
-    /// both paths have to agree when it does not.
+    /// A release must find its filters without re-deriving the device path. The install path and
+    /// the tail it appends have to agree, and separators or case must not split one image across
+    /// two identities.
     #[test]
     fn identity_is_stable_across_separators_and_case() {
         // The drive letter is *replaced*, not kept: an ALE app id is the NT object path of the
@@ -988,15 +1392,136 @@ mod tests {
             device_path("\\device\\harddiskvolume3", "C:/Apps/Node.exe"),
             "a slash and a backslash cannot name two different filters"
         );
+        // The tail is exactly what `device_path` appends, so an enumerated identity ends with it.
         assert_eq!(
-            identity_of("not-a-path"),
+            image_tail("C:/Apps/Node.exe"),
+            "\\apps\\node.exe",
+            "{}",
+            device_path("\\device\\harddiskvolume3", "C:/Apps/Node.exe")
+        );
+        assert_eq!(
+            image_tail("not-a-path"),
             "not-a-path",
             "an unmappable path still has one identity"
         );
-        let real = identity_of(&std::env::current_exe().unwrap().to_string_lossy());
+        let real = ale_app_path(&std::env::current_exe().unwrap().to_string_lossy()).unwrap();
         assert!(real.starts_with("\\device\\"), "{real}");
-        assert_eq!(real, real.to_lowercase());
-        assert!(!real.contains('/'), "{real} kept a forward slash");
+        assert!(real.ends_with(&image_tail(
+            &std::env::current_exe().unwrap().to_string_lossy()
+        )));
+    }
+
+    /// The release-side matcher reads names the installers wrote, so the peel must round-trip for
+    /// every name shape: plain block, both exemptions, the datagram layer, and the legacy
+    /// basename spelling.
+    #[test]
+    fn names_peel_back_to_the_identity_they_carry() {
+        let path = "\\device\\harddiskvolume3\\program files\\node.exe";
+        let tail = "\\program files\\node.exe";
+        let base = "node.exe";
+        for (name, prefix) in [
+            (format!("{} v4-connect", app_label(path)), APP_PREFIX),
+            (format!("{} v6-accept", app_label(path)), APP_PREFIX),
+            (
+                format!("{} keep-dns v4-udp-connect", udp_label(path)),
+                UDP_PREFIX,
+            ),
+            (
+                format!("{} keep-loop v6-udp-accept", udp_label(path)),
+                UDP_PREFIX,
+            ),
+            (format!("{} v4-dg", udp_label(path)), UDP_PREFIX),
+            (
+                format!("pcdn-guard: block {base} v4-udp-connect"),
+                APP_PREFIX,
+            ),
+            ("pcdn-guard: cut-udp Node.exe v6-dg".to_string(), UDP_PREFIX),
+        ] {
+            let id = name_identity(&name, prefix).unwrap_or_else(|| panic!("no peel: {name}"));
+            assert!(
+                identity_names(id, tail, base),
+                "{name} -> {id} did not name the image"
+            );
+        }
+        // An endpoint rule must never answer to an app release, and vice versa.
+        let remote = "pcdn-guard: block remote [203.0.113.7]:443 tcp connect";
+        assert!(!identity_names(
+            name_identity(remote, APP_PREFIX).unwrap(),
+            tail,
+            base
+        ));
+    }
+
+    /// The boundary rules that keep a release from deleting the wrong filter: a tail may only
+    /// start at a volume-term edge, and an unconfirmable device never justifies a silent claim.
+    #[test]
+    fn release_matching_cannot_eat_a_different_image() {
+        let tail = "\\node.exe";
+        // Two volumes' distinct paths that end the same way: only the exact one is ours.
+        assert!(identity_names(
+            "\\device\\harddiskvolume3\\node.exe",
+            tail,
+            "node.exe"
+        ));
+        assert!(
+            !identity_names(
+                "\\device\\harddiskvolume3\\tools\\node.exe",
+                tail,
+                "node.exe"
+            ),
+            "a one-segment tail would also match a deeper path"
+        );
+        // A deeper tail matches its own image anywhere under a volume, and only vague under a
+        // multi-segment (network) device the release cannot confirm.
+        let deep = "\\apps\\node.exe";
+        assert!(identity_names(
+            "\\device\\harddiskvolume3\\apps\\node.exe",
+            deep,
+            "node.exe"
+        ));
+        assert!(!identity_names(
+            "\\device\\mup\\server\\share\\apps\\node.exe",
+            deep,
+            "x.exe"
+        ));
+        assert!(identity_vague(
+            "\\device\\mup\\server\\share\\apps\\node.exe",
+            deep
+        ));
+        assert!(!identity_vague(
+            "\\device\\harddiskvolume3\\xnode.exe",
+            tail
+        ));
+        // Legacy basename names, either case.
+        assert!(identity_names("Node.exe", deep, "node.exe"));
+    }
+
+    /// A UDP exemption must not outrank an independent remote block: the ordering lever between
+    /// sublayers is the sublayer weight, so the tiers must stay blocks > exemptions > cut.
+    #[test]
+    fn exemption_sublayers_cannot_outrank_the_block_sublayer() {
+        // Distinct GUIDs, or two tiers would collapse into one sublayer and weight-order again.
+        assert_ne!(SUBLAYER, SUBLAYER_EXEMPT);
+        assert_ne!(SUBLAYER, SUBLAYER_CUT);
+        assert_ne!(SUBLAYER_EXEMPT, SUBLAYER_CUT);
+    }
+
+    /// `--proto` values outside 6/17 are rules of their own: a named release must name the
+    /// spelling the installer wrote, or an ICMP pin survives its own `unblock`.
+    #[test]
+    fn a_non_tcp_udp_proto_is_its_own_rule_and_its_own_release() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let one = remote_label(ip, Some(5678), Some(1));
+        let tcp = remote_label(ip, Some(5678), Some(IPPROTO_TCP));
+        assert!(one.contains(" proto-1"), "{one}");
+        assert_ne!(key_of(&one), key_of(&tcp));
+        let seeds = remote_seeds(ip, Some(5678), Some(1));
+        assert!(
+            seeds
+                .iter()
+                .any(|(s, _)| s.contains(" proto-1 ") || s.contains(" proto-1 connect")),
+            "the release sweep never names proto 1: {seeds:?}"
+        );
     }
 
     /// The blob has to carry its UTF-16 terminator: `FWP_MATCH_EQUAL` compares exact bytes, and a
@@ -1042,5 +1567,313 @@ mod tests {
         assert_ne!(a, key_of("pcdn-guard: block y"));
         // Version-4 and variant bits, so WFP treats it as an ordinary GUID.
         assert_eq!(a.data4[0] & 0xC0, 0x80);
+    }
+
+    /// The first build hung the exemption permits off the *basename* and wrote them into the top
+    /// sublayer at KEEP_WEIGHT — where a full app block also lands. `block_app` escalates by
+    /// deleting hashed keys alone, with no enumeration to catch what a seed misses, so those
+    /// exact strings must be in the sweep or the escalated block keeps leaking UDP.
+    #[test]
+    fn legacy_sweep_reaches_the_first_builds_permits() {
+        let seeds = legacy_seeds("C:\\Tools\\Node.exe", "cut-udp");
+        let names: Vec<String> = seeds.iter().map(|(s, _)| s.clone()).collect();
+        for base in ["Node.exe", "node.exe"] {
+            for keep in KEEP_TAGS {
+                for tag in ["v4-udp-connect", "v6-udp-accept", "v4-dg", "v6-dg"] {
+                    let want = format!("pcdn-guard: cut-udp {base}{keep} {tag}");
+                    assert!(names.contains(&want), "missing {want} in {names:?}");
+                }
+            }
+        }
+        assert_eq!(seeds.len(), 60, "6 legacy names x the layers a cut touched");
+        // An app release must not invent exemption names it never installed: guessing spellings
+        // is how one release eats a different policy's filters.
+        let app = legacy_seeds("C:\\Tools\\Node.exe", "block");
+        assert_eq!(app.len(), 20);
+        assert!(app.iter().all(|(s, _)| !s.contains("keep-")));
+    }
+
+    /// The premise of the v4-only legacy gate: Rust's IPv6 Display swallows zero runs, so the old
+    /// bracket-free label for `2001:db8::1` port 443 is byte-identical to the one for the distinct
+    /// address `2001:db8::1:443` with no port. Hashing either request blind would delete the other
+    /// endpoint's rule; only the stored conditions can tell them apart.
+    #[test]
+    fn v6_legacy_names_are_never_hashed_blind() {
+        let with_port: IpAddr = "2001:db8::1".parse().unwrap();
+        let embedded: IpAddr = "2001:db8::1:443".parse().unwrap();
+        assert_ne!(with_port, embedded);
+        assert_eq!(
+            format!("{REMOTE_PREFIX}{with_port}:443"),
+            format!("{REMOTE_PREFIX}{embedded}")
+        );
+        for seeds in [
+            remote_seeds(with_port, Some(443), None),
+            remote_seeds(embedded, None, None),
+        ] {
+            assert!(
+                !seeds
+                    .iter()
+                    .any(|(s, _)| s.starts_with(REMOTE_PREFIX) && !s.contains('[')),
+                "a v6 seed hashed the bracket-free legacy form: {seeds:?}"
+            );
+        }
+        // v4 keeps the blind sweep: a dotted-decimal plus a port tail can never be another
+        // address's Display, so the legacy string can only ever name the requested endpoint.
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        assert!(remote_seeds(v4, Some(80), None)
+            .iter()
+            .any(|(s, _)| s == "pcdn-guard: block remote 203.0.113.7:80 connect"));
+    }
+
+    /// Build conditions exactly the way `block_remote` does. The address values are pointers at
+    /// locals, so the callback sees them while that storage is still alive on the same frame.
+    fn with_remote_conds(
+        ip: IpAddr,
+        port: Option<u16>,
+        proto: Option<u8>,
+        then: impl FnOnce(&mut Vec<FWPM_FILTER_CONDITION0>),
+    ) {
+        let mut v4 =
+            ip.to_string()
+                .parse::<std::net::Ipv4Addr>()
+                .ok()
+                .map(|a| FWP_V4_ADDR_AND_MASK {
+                    addr: u32::from_be_bytes(a.octets()),
+                    mask: u32::MAX,
+                });
+        let mut v6 =
+            ip.to_string()
+                .parse::<std::net::Ipv6Addr>()
+                .ok()
+                .map(|a| FWP_V6_ADDR_AND_MASK {
+                    addr: a.octets(),
+                    prefixLength: 128,
+                });
+        let mut conds: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
+        if let Some(a) = v4.as_mut() {
+            conds.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_V4_ADDR_MASK,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        v4AddrMask: a as *const FWP_V4_ADDR_AND_MASK as *mut FWP_V4_ADDR_AND_MASK,
+                    },
+                },
+            });
+        }
+        if let Some(a) = v6.as_mut() {
+            conds.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_BYTE_ARRAY16_TYPE,
+                    Anonymous: FWP_CONDITION_VALUE0_0 {
+                        byteArray16: &mut a.addr as *mut [u8; 16] as *mut FWP_BYTE_ARRAY16,
+                    },
+                },
+            });
+        }
+        if let Some(p) = port {
+            conds.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT16,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint16: p },
+                },
+            });
+        }
+        if let Some(q) = proto {
+            conds.push(FWPM_FILTER_CONDITION0 {
+                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+                matchType: FWP_MATCH_EQUAL,
+                conditionValue: FWP_CONDITION_VALUE0 {
+                    r#type: FWP_UINT8,
+                    Anonymous: FWP_CONDITION_VALUE0_0 { uint8: q },
+                },
+            });
+        }
+        then(&mut conds);
+    }
+
+    /// The sight path is the only release that can reach a rule this build cannot name, so it has
+    /// to read the installed condition shapes back exactly — and stay silent on every shape whose
+    /// intent it cannot prove.
+    #[test]
+    fn stored_conditions_read_back_the_endpoint_they_pin() {
+        let v4: IpAddr = "203.0.113.7".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        let name = remote_label(v4, Some(5678), Some(47));
+        with_remote_conds(v4, Some(5678), Some(47), |c| {
+            assert_eq!(
+                remote_fields(&name, true, c),
+                Some(RemoteFields {
+                    addr: v4,
+                    port: Some(5678),
+                    proto: Some(47),
+                })
+            );
+            // Same conditions, wrong verdict for a release that named TCP: the sight path reads
+            // what is there, not what the caller hopes is there.
+            assert!(!endpoint_release_matches(
+                &RemoteFields {
+                    addr: v4,
+                    port: Some(5678),
+                    proto: Some(IPPROTO_TCP),
+                },
+                &remote_fields(&name, true, c).unwrap(),
+            ));
+        });
+        let n6 = remote_label(v6, None, None);
+        with_remote_conds(v6, None, None, |c| {
+            assert_eq!(
+                remote_fields(&n6, true, c),
+                Some(RemoteFields {
+                    addr: v6,
+                    port: None,
+                    proto: None,
+                })
+            );
+        });
+        // Not ours to delete on sight: a foreign name, a permit, a NOT_EQUAL exemption clause, an
+        // app-id condition no endpoint rule carries.
+        assert!(remote_fields("something else", true, &[]).is_none());
+        with_remote_conds(v4, Some(5678), Some(47), |c| {
+            assert!(remote_fields(&name, false, c).is_none());
+            c[0].matchType = FWP_MATCH_NOT_EQUAL;
+            assert!(remote_fields(&name, true, c).is_none());
+        });
+        // A /24 is a wider rule than the one address an unblock names; it must not fall to it.
+        let mut wide = FWP_V4_ADDR_AND_MASK {
+            addr: u32::from_be_bytes([203, 0, 113, 0]),
+            mask: u32::from_be_bytes([255, 255, 255, 0]),
+        };
+        let subnet = [FWPM_FILTER_CONDITION0 {
+            fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
+            matchType: FWP_MATCH_EQUAL,
+            conditionValue: FWP_CONDITION_VALUE0 {
+                r#type: FWP_V4_ADDR_MASK,
+                Anonymous: FWP_CONDITION_VALUE0_0 {
+                    v4AddrMask: &mut wide as *mut FWP_V4_ADDR_AND_MASK,
+                },
+            },
+        }];
+        assert!(remote_fields(&name, true, &subnet).is_none());
+        let blob = blob_of("\\device\\x\\a.exe");
+        let mut bb = blob_ref(&blob);
+        with_remote_conds(v4, None, None, |c| {
+            // An app-id condition alongside the endpoint ones: not the rule `block_remote`
+            // writes, so the sight path must not claim it. (`FWPM_FILTER_CONDITION0` is Copy.)
+            let with_app = [c[0], app_cond(&mut bb)];
+            assert!(remote_fields(&name, true, &with_app).is_none());
+        });
+    }
+
+    /// Which stored rules answer a release request. The asymmetry is deliberate: omissions in the
+    /// request widen it for protocol (the first build pinned none, and "stop blocking this peer"
+    /// means every rule), never for address or for a whole-address rule facing a port-scoped call.
+    #[test]
+    fn a_partial_release_matches_whatever_the_operator_left_out() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let pin47 = RemoteFields {
+            addr: ip,
+            port: Some(5678),
+            proto: Some(47),
+        };
+        // The finding's exact miss: no seed hash of an IP-only release names proto 47, so only
+        // the sight path can lift it.
+        assert!(!remote_seeds(ip, None, None)
+            .iter()
+            .any(|(s, _)| s.contains("proto-47")));
+        assert!(endpoint_release_matches(
+            &RemoteFields {
+                addr: ip,
+                port: None,
+                proto: None,
+            },
+            &pin47
+        ));
+        // A named protocol lifts that pin and the first build's any-proto pin for the same
+        // endpoint, and nothing else.
+        let tcp = RemoteFields {
+            addr: ip,
+            port: Some(5678),
+            proto: Some(IPPROTO_TCP),
+        };
+        assert!(!endpoint_release_matches(&tcp, &pin47));
+        assert!(endpoint_release_matches(
+            &tcp,
+            &RemoteFields {
+                addr: ip,
+                port: Some(5678),
+                proto: None,
+            }
+        ));
+        // A port-scoped request never lifts the whole-address rule: that would silently reopen
+        // every other port the operator never mentioned.
+        assert!(!endpoint_release_matches(
+            &tcp,
+            &RemoteFields {
+                addr: ip,
+                port: None,
+                proto: Some(IPPROTO_TCP),
+            }
+        ));
+        // Never a neighbour's address either, however the legacy label once printed: the rule for
+        // `2001:db8::1` port 443 stays put when the request names the *address* `2001:db8::1:443`.
+        assert!(!endpoint_release_matches(
+            &RemoteFields {
+                addr: "2001:db8::1:443".parse().unwrap(),
+                port: None,
+                proto: None,
+            },
+            &RemoteFields {
+                addr: "2001:db8::1".parse().unwrap(),
+                port: Some(443),
+                proto: None,
+            }
+        ));
+    }
+
+    /// The ledger's release must not widen. Two domains can pin one address with different shapes,
+    /// and the record only ever proves the row it holds — lifting the neighbour's rule would leave
+    /// that domain's record claiming a block the engine no longer has.
+    #[test]
+    fn a_recorded_pin_lifts_only_the_rule_that_row_names() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let any = RemoteFields {
+            addr: ip,
+            port: None,
+            proto: None,
+        };
+        let tcp = RemoteFields {
+            addr: ip,
+            port: None,
+            proto: Some(IPPROTO_TCP),
+        };
+        let scoped = RemoteFields {
+            addr: ip,
+            port: Some(443),
+            proto: Some(IPPROTO_TCP),
+        };
+        // The row says "no protocol condition", so only that rule is theirs.
+        assert!(endpoint_pin_matches(&any, &any));
+        assert!(!endpoint_pin_matches(&any, &tcp));
+        assert!(!endpoint_pin_matches(&any, &scoped));
+        // And a narrow row does not reach the wide rule either, which the widening release would.
+        assert!(!endpoint_pin_matches(&scoped, &any));
+        assert!(endpoint_pin_matches(&scoped, &scoped));
+        assert!(!endpoint_pin_matches(
+            &scoped,
+            &RemoteFields {
+                port: Some(444),
+                ..scoped.clone()
+            }
+        ));
+        // The request that does name a protocol still only matches rules naming it — including the
+        // legacy rule that named none, which is what the widening release exists for.
+        assert!(endpoint_release_matches(&tcp, &any));
+        assert!(!endpoint_pin_matches(&tcp, &any));
     }
 }

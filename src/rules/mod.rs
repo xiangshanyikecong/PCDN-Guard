@@ -57,6 +57,9 @@ pub struct Rule {
     pub note: String,
 }
 
+/// One built-in family entry. Ten fields, and every one of them is a column of the table the
+/// registry is made of — a struct argument would only rename them at the call sites.
+#[allow(clippy::too_many_arguments)]
 fn rule(
     id: &str,
     family: &str,

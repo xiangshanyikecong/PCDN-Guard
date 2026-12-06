@@ -134,27 +134,6 @@ impl Drop for ConsoleUtf8 {
     }
 }
 
-/// Whether a pid still names a running process.
-///
-/// Lock files and persisted undo records both name a pid, and a pid outlives its process, so
-/// "is the holder still there" has to be asked of the OS rather than assumed from the record.
-pub fn pid_alive(pid: u32) -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    const STILL_ACTIVE: u32 = 259;
-    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
-        return false;
-    };
-    let mut code = 0u32;
-    let ok = unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE;
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    ok
-}
-
 /// Whether this process runs with an elevated token.
 ///
 /// Distinct from "can read the interface counters" and from "can open the filter engine": UAC can be
@@ -190,88 +169,126 @@ pub fn elevated() -> Option<bool> {
     }
 }
 
-/// A cooperative cross-process lock: one sidecar file per protected file, containing the holder's
-/// pid.
+/// A cooperative cross-process lock: an exclusively-held handle on a sidecar file, one per
+/// protected file.
 ///
 /// Written files here are read-modify-write over a whole document (hosts, `state.json`), which no
 /// std API makes atomic across processes: two `block --domain` commands can both read the old
 /// bytes and the second write silently drops the first domain. The lock serialises our own
-/// writers; the pid inside makes a lock left by a killed run reclaimable instead of a permanent
-/// refusal to touch the file. It is not advisory-safe against third parties — nothing on a plain
-/// file is — so the writers also re-read before committing.
+/// writers; it is not advisory-safe against third parties — nothing on a plain file is — so the
+/// writers also re-read before committing.
+///
+/// The *handle* is the lock, not the file: the sidecar is opened with write access denied to every
+/// other opener, so ownership ends the moment the holder's process ends, whether it exits cleanly,
+/// is killed, or dies between creating the file and publishing anything in it. A pid file cannot
+/// make that promise — a killed run strands its sidecar until somebody notices the pid is dead,
+/// the pid can be handed to a new process that never took the lock, and testing-then-deleting a
+/// stale file races the very reclaim it performs. The pid written inside is only ever a name for
+/// the error message.
+///
+/// The sidecar is deliberately left on disk when the lock is released: deleting it is what reopens
+/// the race the handle closes. An empty sentinel no process holds is inert.
 pub struct FileLock {
+    handle: windows::Win32::Foundation::HANDLE,
     path: std::path::PathBuf,
+}
+
+/// Why a lock could not be taken.
+#[derive(Debug)]
+pub enum LockBusy {
+    /// This process already holds it: another thread, or a nested edit of the same file. Waiting
+    /// would only burn the timeout, because a held handle never frees itself.
+    Reentrant,
+    /// Another process holds it. The pid is read from the sidecar for the message and is not used
+    /// to decide anything: it names whoever *last* took the lock, not who holds it now.
+    Held(Option<u32>),
+    /// The sidecar could not be opened for reasons that waiting will not fix.
+    Io(std::io::Error),
+}
+
+/// Handles this process holds, so a second request for the same file is answered immediately
+/// instead of waiting out the deadline for a sharing violation that only we can clear.
+fn held() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    static HELD: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    HELD.get_or_init(Default::default)
+}
+
+/// `ERROR_SHARING_VIOLATION`, as the HRESULT `CreateFileW` reports it through `windows_core`.
+const E_SHARING: i32 = -2147024864;
+
+fn with_held<T>(f: impl FnOnce(&mut std::collections::HashSet<std::path::PathBuf>) -> T) -> T {
+    let mut guard = held().lock().unwrap_or_else(|p| p.into_inner());
+    f(&mut guard)
 }
 
 impl FileLock {
     /// Take the lock that guards `target`, waiting up to `wait` for a live holder.
-    pub fn acquire(
+    pub fn try_acquire(
         target: &std::path::Path,
         wait: std::time::Duration,
-    ) -> anyhow::Result<FileLock> {
-        use std::io::Write as _;
+    ) -> Result<FileLock, LockBusy> {
         use std::time::Instant;
         let path = Self::path(target);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let deadline = Instant::now() + wait;
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut f) => {
-                    let _ = f.write_all(std::process::id().to_string().as_bytes());
-                    let _ = f.sync_all();
-                    return Ok(FileLock { path });
+            if with_held(|h| h.contains(&path)) {
+                return Err(LockBusy::Reentrant);
+            }
+            match open_locked(&path) {
+                Ok(handle) => {
+                    write_holder(&handle);
+                    with_held(|h| h.insert(path.clone()));
+                    return Ok(FileLock { handle, path });
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let holder = std::fs::read_to_string(&path)
-                        .ok()
-                        .and_then(|t| t.trim().parse::<u32>().ok());
-                    match holder {
-                        Some(pid) if pid == std::process::id() => {
-                            // Same process, second thread: the OS cannot tell that from a live
-                            // foreign holder, and waiting would only burn the timeout.
-                            anyhow::bail!(
-                                "{}: {}",
-                                target.display(),
-                                t!(
-                                    "本进程已在编辑该文件，请串行执行",
-                                    "this process is already editing it; one writer at a time"
-                                )
-                            )
-                        }
-                        // A lock from a killed or crashed run: its pid is gone, so the file is
-                        // ours to take rather than stranded.
-                        Some(pid) if !pid_alive(pid) => {
-                            let _ = std::fs::remove_file(&path);
-                        }
-                        _ => {
-                            if Instant::now() >= deadline {
-                                let who = match holder {
-                                    Some(pid) => t!("进程 {pid}", "process {pid}"),
-                                    None => t!("另一个进程", "another process"),
-                                };
-                                anyhow::bail!(
-                                    "{}: {}",
-                                    target.display(),
-                                    t!(
-                                        "{who} 正在编辑该文件，请等待其完成后重试",
-                                        "{who} is editing it; wait for it to finish and re-run"
-                                    )
-                                );
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
+                Err(busy) => {
+                    if Instant::now() >= deadline {
+                        return Err(busy);
                     }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                Err(e) => anyhow::bail!("{}: {e}", path.display()),
             }
         }
     }
 
+    /// Take the lock, or fail with a message that says who is in the way.
+    pub fn acquire(
+        target: &std::path::Path,
+        wait: std::time::Duration,
+    ) -> anyhow::Result<FileLock> {
+        Self::try_acquire(target, wait).map_err(|e| match e {
+            LockBusy::Reentrant => anyhow::anyhow!(
+                "{}: {}",
+                target.display(),
+                t!(
+                    "本进程已在编辑该文件，请串行执行",
+                    "this process is already editing it; one writer at a time"
+                )
+            ),
+            LockBusy::Held(pid) => {
+                let who = match pid {
+                    Some(pid) => t!("进程 {pid}", "process {pid}"),
+                    None => t!("另一个进程", "another process"),
+                };
+                anyhow::anyhow!(
+                    "{}: {}",
+                    target.display(),
+                    t!(
+                        "{who} 正在编辑该文件，请等待其完成后重试",
+                        "{who} is editing it; wait for it to finish and re-run"
+                    )
+                )
+            }
+            LockBusy::Io(e) => anyhow::anyhow!("{}: {e}", target.display()),
+        })
+    }
+
     /// The sidecar that stands in for a lock on `target`. Only the tests need to reach it — to
-    /// forge a holder that never existed — so it stays out of the shipped binary.
+    /// forge a sentinel left by a run that never existed — so it stays out of the shipped binary.
     #[cfg(test)]
     pub fn sidecar(target: &std::path::Path) -> std::path::PathBuf {
         Self::path(target)
@@ -287,9 +304,64 @@ impl FileLock {
     }
 }
 
+/// Open the sidecar so that no other process can take write access to it.
+fn open_locked(path: &std::path::Path) -> Result<windows::Win32::Foundation::HANDLE, LockBusy> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, OPEN_ALWAYS,
+    };
+    let wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the call, and the handle it
+    // returns is owned by the caller from here on.
+    let r = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_ALWAYS,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    };
+    // Read share only: contenders are refused, and their error message can still ask the file
+    // which pid last held it.
+    r.map_err(|e| {
+        let code = e.code().0;
+        if code == E_SHARING {
+            let pid = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|t| t.trim().parse::<u32>().ok());
+            LockBusy::Held(pid)
+        } else {
+            LockBusy::Io(std::io::Error::from_raw_os_error(code & 0xFFFF))
+        }
+    })
+}
+
+/// Best effort: name this process in the sidecar so a contender can say who it is waiting for.
+/// Ownership never depends on this text, so a failed write is not a failed lock.
+fn write_holder(handle: &windows::Win32::Foundation::HANDLE) {
+    use windows::Win32::Storage::FileSystem::WriteFile;
+    let text = std::process::id().to_string();
+    let mut written = 0u32;
+    let _ = unsafe { WriteFile(*handle, Some(text.as_bytes()), Some(&mut written), None) };
+}
+
 impl Drop for FileLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        use windows::Win32::Foundation::CloseHandle;
+        if let Ok(mut guard) = held().lock() {
+            guard.remove(&self.path);
+        }
+        // Closing is the release. The file stays: deleting it here is how a holder would end up
+        // removing the lock its successor just took.
+        let _ = unsafe { CloseHandle(self.handle) };
     }
 }
 
@@ -319,6 +391,13 @@ pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result
         let _ = std::fs::remove_file(&tmp);
     }
     wrote
+}
+
+/// The calling thread's last Win32 error, named. APIs that report failure through a sentinel
+/// return value rather than a code (ETW's `OpenTraceW`) need this to say anything useful.
+pub fn last_error() -> String {
+    let code = unsafe { windows::Win32::Foundation::GetLastError() }.0;
+    win_err(code)
 }
 
 pub fn win_err(code: u32) -> String {
@@ -354,7 +433,68 @@ pub fn win_err(code: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_rate, str_cols, trunc};
+    use super::{human_rate, str_cols, trunc, with_held, FileLock, LockBusy};
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn tmp(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("pcdn-guard-{}-{name}", std::process::id()))
+    }
+
+    /// The handle is the lock, so ownership cannot outlive the holder: no pid bookkeeping is
+    /// consulted, and nothing has to notice that a writer died.
+    #[test]
+    fn a_lock_is_held_once_and_released_with_the_owner() {
+        let f = tmp("lock-target");
+        std::fs::write(&f, b"body").unwrap();
+        let sidecar = FileLock::sidecar(&f);
+        let held = FileLock::try_acquire(&f, Duration::ZERO).unwrap();
+        assert!(matches!(
+            FileLock::try_acquire(&f, Duration::ZERO),
+            Err(LockBusy::Reentrant)
+        ));
+        // Releasing is not a delete: the sentinel stays, and it is inert without its handle.
+        drop(held);
+        assert!(sidecar.exists(), "the sentinel vanished with its holder");
+        assert!(FileLock::try_acquire(&f, Duration::ZERO).is_ok());
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    /// A pid in the sidecar is a name for the message, nothing more. Written by a process that has
+    /// since exited, that number can already belong to *us*, and treating it as ownership would
+    /// strand the file — which is exactly how the pid-file lock used to fail.
+    #[test]
+    fn a_sidecar_naming_this_pid_is_not_this_pid() {
+        let f = tmp("lock-recycled");
+        std::fs::write(&f, b"body").unwrap();
+        let sidecar = FileLock::sidecar(&f);
+        std::fs::write(&sidecar, std::process::id().to_string()).unwrap();
+        let got = FileLock::try_acquire(&f, Duration::ZERO);
+        assert!(got.is_ok(), "a reused pid was read as the lock owner");
+        drop(got);
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&sidecar);
+    }
+
+    /// Every refusal and every release has to leave the claim registry consistent, or a later edit
+    /// of the same file is told this process is still holding it.
+    #[test]
+    fn a_refused_lock_leaves_no_claim_behind() {
+        let f = tmp("lock-clean");
+        std::fs::write(&f, b"body").unwrap();
+        let sidecar = FileLock::sidecar(&f);
+        let first = FileLock::try_acquire(&f, Duration::ZERO).unwrap();
+        assert!(FileLock::try_acquire(&f, Duration::ZERO).is_err());
+        assert!(with_held(|h| h.contains(&sidecar)));
+        drop(first);
+        assert!(
+            !with_held(|h| h.contains(&sidecar)),
+            "the claim outlived its handle"
+        );
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_file(&sidecar);
+    }
 
     #[test]
     fn cjk_counts_two_columns() {

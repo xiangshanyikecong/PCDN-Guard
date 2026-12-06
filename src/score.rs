@@ -340,13 +340,16 @@ impl Judge {
             0
         };
         if pts > 0 {
-            let peers = p.udp_fanout;
+            // `udp_fanout` counts UDP sockets bound to a non-loopback address: the endpoint table
+            // has no remote column, so nothing here knows who is on the far side of one. Calling
+            // them "outward peers" would promise a measurement the kernel does not offer.
+            let bound = p.udp_fanout;
             push(
                 pts,
                 // "P2P" stays in both arms, for the same reason as "%" above.
                 t!(
-                    "{peers} 个对外 UDP 端点（P2P 发散）",
-                    "{peers} outward UDP endpoints (P2P fan-out)"
+                    "{bound} 个已绑定的非回环 UDP 端点（P2P 发散）",
+                    "{bound} bound non-loopback UDP endpoints (P2P fan-out)"
                 ),
                 &mut score,
                 &mut evidence,
@@ -409,21 +412,30 @@ impl Judge {
             );
         }
 
+        // Whether this window's TCP byte counts describe *this* process. The sampler keeps an
+        // unproven pid's bytes in `tcp_up_total` and out of its row, and with no ETW events nothing
+        // was counted per process at all. Either way the only upload figure left is the apportioned
+        // NIC residual — and that apportionment is weighted by the socket count below, so without
+        // this gate a process would be convicted on a number it manufactured by holding sockets.
+        let attributed = snap.etw_ok && !p.unproven;
         // Where the upload actually lives. A node client pushes datagrams, and the TCP provider
         // never reports those, so the endpoint count and the apportioned residual have to be
-        // read together. Two shapes earn the flag: many outward endpoints (a node talking to
-        // dozens of peers, one socket each) or few endpoints moving megabytes (a node that
-        // multiplexes peers over one bound port). A game holding two quiet sockets is neither.
-        let udp_heavy = p.udp_fanout >= 24
-            || (p.udp_fanout >= 8 && p.udp_est_up >= 1_000_000.0)
-            || (p.udp_fanout >= 1 && p.udp_est_up >= 6_000_000.0);
+        // read together. Two shapes earn the flag: many bound sockets (a node talking to dozens
+        // of peers, one socket each) or a handful of sockets moving megabytes (a node that
+        // multiplexes peers over few bound ports). A game holding two quiet sockets is neither,
+        // and one socket is not a signature: every DNS client, voice app and game owns one, and a
+        // lone socket would take the whole residual on the strength of its weight alone.
+        let udp_heavy = attributed
+            && (p.udp_fanout >= 24
+                || (p.udp_fanout >= 8 && p.udp_est_up >= 1_000_000.0)
+                || (p.udp_fanout >= 3 && p.udp_est_up >= 6_000_000.0));
         if udp_heavy && p.udp_est_up >= 2_000_000.0 {
-            let (est, peers) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
+            let (est, bound) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
             push(
                 12,
                 t!(
-                    "约 {est:.1} Mbps 落在 TCP 之外，分摊到它的 {peers} 个 UDP 端点上 — 这正是限速碰不到的部分",
-                    "{est:.1} Mbps sits outside TCP, apportioned over its {peers} UDP endpoints — the part a priority cap cannot touch"
+                    "约 {est:.1} Mbps 落在 TCP 之外，按它的 {bound} 个已绑定 UDP 端点分摊 — 这正是限速碰不到的部分",
+                    "{est:.1} Mbps sits outside TCP, apportioned over its {bound} bound UDP endpoints — the part a priority cap cannot touch"
                 ),
                 &mut score,
                 &mut evidence,
@@ -460,13 +472,17 @@ impl Judge {
         // split, and that split is shared with every other UDP-heavy pid. Only a fan-out large
         // enough to be the signature on its own may carry an action from there.
         let measured = p.tcp_up >= 64.0 * KB;
+        // The block is the lever that reaches TCP bytes, so only measured TCP bytes may earn one.
+        // 256 KB/s is the rate the volume ladder already treats as a real upload; below it the rest
+        // of the case is apportioned residual, and an estimate answers with a cut at most.
+        let measured_up = p.tcp_up >= 256.0 * KB;
         let named = rule.map(|r| r.weight > 0).unwrap_or(false);
         if !measured && !named && p.udp_est_up >= 128.0 * KB {
-            let (est, peers) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
+            let (est, bound) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
             if udp_heavy && p.udp_est_up >= 2_000_000.0 {
                 evidence.push(t!(
-                    "?   TCP 侧几乎看不到它（约 {est:.1} Mbps 在未归因里），但 {peers} 个 UDP 对端的发散本身就成立",
-                    "almost nothing on TCP ({est:.1} Mbps of the unattributed side), but {peers} UDP peers is a signature by itself"
+                    "?   TCP 侧几乎看不到它（约 {est:.1} Mbps 在未归因里），但 {bound} 个已绑定 UDP 端点的发散本身就成立",
+                    "?   almost nothing on TCP ({est:.1} Mbps of the unattributed side), but {bound} bound UDP endpoints is a signature by itself"
                 ));
             } else {
                 evidence.push(t!(
@@ -476,10 +492,38 @@ impl Judge {
                 score = score.min(40);
             }
         }
+        // A case built only on the residual may be reported but never acted on, so it gets the same
+        // 40 the apportioned-estimate hatch uses: under `Suspect`, hence under every rung of
+        // `decide`. The reason goes into the line too, because a dead pump and a quiet link look
+        // identical in the rates and only the pump error says which one this window was.
         if !snap.etw_ok {
+            let why = match snap.etw_err.as_deref() {
+                Some(e) => t!("（{e}）", " ({e})"),
+                None => String::new(),
+            };
             evidence.push(t!(
-                "??  本窗口没有 ETW 字节事件：TCP 归因是盲的",
-                "??  no ETW byte events this window: TCP attribution is blind"
+                "??  本窗口没有 ETW 字节事件{why}：TCP 归因是盲的，上行只剩分摊的残余 — 只报告，不予处置",
+                "??  no ETW byte events this window{why}: TCP attribution is blind, so the upload is only an apportioned residual — reported, not actioned"
+            ));
+            score = score.min(40);
+        } else if p.unproven {
+            // The sampler keeps an unproven pid's bytes in the totals and out of its row, so a row
+            // that reaches here carrying upload is carrying a figure this window cannot attribute.
+            let mine = p.up() * 8.0 / 1e6;
+            evidence.push(t!(
+                "??  记在这个 pid 名下的 {mine:.1} Mbps 没能确认归属 — 只报告，不予处置",
+                "??  {mine:.1} Mbps charged to this pid was never tied to it — reported, not actioned"
+            ));
+            score = score.min(40);
+        }
+        if snap.etw_ok && snap.unproven_up > 256.0 * KB {
+            // Not this row's doing and not this row's evidence either: those bytes sit inside
+            // `tcp_up_total`, so they hold the residual — and with it every UDP estimate graded
+            // above — down by their size.
+            let unproven = snap.unproven_up * 8.0 / 1e6;
+            evidence.push(t!(
+                "?   窗口内有 {unproven:.1} Mbps 来自身份未确认的 pid：计入总量，不计入任何进程",
+                "?   {unproven:.1} Mbps came from a pid this window could not name: in the total, never in a row"
             ));
         }
         if snap.unattributed_up > 256.0 * KB {
@@ -503,23 +547,43 @@ impl Judge {
             Level::Clean
         };
         let tier = rule.map(|r| r.tier).unwrap_or(Tier::Observe);
-        let action = decide(level, rule.map(|r| r.tier), mode, is_proxy, udp_heavy);
+        let action = decide(
+            level,
+            rule.map(|r| r.tier),
+            mode,
+            is_proxy,
+            udp_heavy,
+            measured_up,
+        );
         if action == Action::None
             && rule.map(|r| r.tier) == Some(Tier::Observe)
             && level >= Level::Suspect
         {
+            // The judge scores, it does not enforce. What a report-only verdict may claim is that
+            // the rule holds the *process* back — nothing more. The old line promised the family's
+            // endpoints were cut instead, which is unconfirmed here in three ways: `Mode::Observe`
+            // cuts nothing, a custom report-only rule can ship no domains at all, and the domain
+            // layer is `guard`'s decision, logged by `guard` when it actually applies one.
             let fam = rule.map(|r| r.family.clone()).unwrap_or_default();
-            evidence.push(t!(
-                "-  {fam} 是仅报告家族：P2P 跑在播放器进程内，改为切断它的节点域名",
-                "-  {fam} is report-only: its P2P runs inside the player, so the endpoints are cut instead"
-            ));
+            let endpoints = rule.map(|r| r.domains.len()).unwrap_or(0);
+            if endpoints > 0 {
+                evidence.push(t!(
+                    "-  {fam} 标为仅报告：上面的 P2P 证据仍然成立，但本判定不处置进程本身；规则带 {endpoints} 个端点，是否切断由引擎决定",
+                    "-  {fam} is marked report-only: the P2P evidence above stands, but this verdict leaves the process alone; {endpoints} endpoints ride with the rule and the engine decides about them"
+                ));
+            } else {
+                evidence.push(t!(
+                    "-  {fam} 标为仅报告：上面的 P2P 证据仍然成立，但本判定不处置进程本身，而且该规则没有附带任何端点",
+                    "-  {fam} is marked report-only: the P2P evidence above stands, but this verdict leaves the process alone and the rule names no endpoints either"
+                ));
+            }
         }
         if evidence.is_empty() {
             let kbps = up / KB;
             let (udp, est) = (p.udp_fanout, p.tcp_est);
             evidence.push(t!(
-                "上行 {kbps:.0} KB/s · UDP 对端 {udp} · 已建立 TCP {est}",
-                "up {kbps:.0} KB/s, {udp} UDP peers, {est} TCP est"
+                "上行 {kbps:.0} KB/s · 已绑定 UDP 端点 {udp} · 已建立 TCP {est}",
+                "up {kbps:.0} KB/s, {udp} bound UDP endpoints, {est} TCP est"
             ));
         }
         Verdict {
@@ -541,8 +605,16 @@ impl Judge {
 ///
 /// `udp_heavy` decides *which* strong action, because the two do different damage to different
 /// traffic: a throttle only moves scheduling, so on a datagram upload it changes nothing the
-/// operator can see. Once the fan-out says the bytes are off TCP, the ladder jumps to the cut
-/// and leaves TCP — and therefore DNS, the control plane and any CDN fallback — intact.
+/// operator can see. Once the bound-socket shape says the bytes are off TCP, the ladder jumps to
+/// the cut and leaves TCP — and therefore DNS, the control plane and any CDN fallback — intact.
+/// The flag is computed with the window's attribution state in it, so a cut never arrives from
+/// sockets alone: with no ETW byte counts, or a row whose bytes were never tied to the pid, the
+/// only upload figure is the apportioned residual.
+///
+/// `measured_up` is the other half of that: the bytes the kernel counted on *this* process. A block
+/// stops a TCP upload and nothing else does, so a TCP upload is what has to be on the table to
+/// warrant stopping the process outright. Where the volume is an apportionment of what TCP did not
+/// name, the strongest claim the judge owns is the cut.
 ///
 /// The tier is what decides whether a cut is available at all. `Tier::SoftLimit` means "cap this
 /// app, do not cut it", and `--mode hard-block` is a ceiling on the *run*, not a licence to rewrite
@@ -555,6 +627,7 @@ fn decide(
     mode: Mode,
     is_proxy: bool,
     udp_heavy: bool,
+    measured_up: bool,
 ) -> Action {
     if is_proxy || level < Level::Suspect {
         return Action::None;
@@ -574,7 +647,7 @@ fn decide(
         // changes nothing the operator can measure on that path. `guard` escalates to a block when
         // bytes keep moving after the cut.
         Some(Tier::HardBlock) if udp_heavy => Action::CutUdp,
-        Some(Tier::HardBlock) if level >= Level::Likely => Action::Block,
+        Some(Tier::HardBlock) if level >= Level::Likely && measured_up => Action::Block,
         Some(Tier::HardBlock) => Action::Throttle,
     };
     match mode {
@@ -598,9 +671,11 @@ mod tests {
             nic_up,
             nic_down: 0.0,
             tcp_up_total: nic_up,
+            unproven_up: 0.0,
             unattributed_up: 0.0,
             procs: vec![p],
             etw_ok: true,
+            etw_err: None,
         }
     }
 
@@ -613,6 +688,28 @@ mod tests {
             tcp_up: 4_000_000.0,
             ..Default::default()
         }
+    }
+
+    /// The same window with the trace dead: no per-process TCP bytes at all, so every upload figure
+    /// in it is a share of the NIC counter. `etw_err` is what tells a blind run from a quiet link.
+    fn blind_snap(nic_up: f64, mut p: ProcStat) -> Snapshot {
+        p.tcp_up = 0.0;
+        p.tcp_down = 0.0;
+        let mut s = snap(nic_up, p);
+        s.tcp_up_total = 0.0;
+        s.etw_ok = false;
+        s.etw_err = Some("pump attach refused".into());
+        s
+    }
+
+    /// A row the collector would mark unproven: the pid was first seen this window, so the bytes are
+    /// in the totals while the identity is not. The sampler leaves such a row empty; the judge must
+    /// not act on one either way.
+    fn unproven_snap(nic_up: f64, mut p: ProcStat) -> Snapshot {
+        p.unproven = true;
+        let mut s = snap(nic_up, p);
+        s.unproven_up = s.tcp_up_total;
+        s
     }
 
     /// The streak is what carries a sustained uploader past Likely. Zeroing it per window
@@ -719,9 +816,11 @@ mod tests {
             nic_up: 4_200_000.0,
             nic_down: 0.0,
             tcp_up_total: 42_000_000.0,
+            unproven_up: 0.0,
             unattributed_up: 0.0,
             procs: vec![p],
             etw_ok: true,
+            etw_err: None,
         };
         let v = j.evaluate(&sn, Mode::Observe).pop().unwrap();
         assert!(
@@ -893,6 +992,10 @@ mod tests {
     /// `soft-limit`, so even in hard-block mode its components get a throttle: switching the run to
     /// the strongest mode must not rewrite a rule's judgement about that particular program. The
     /// operator who wants the datagram path closed raises the tier in the registry.
+    ///
+    /// The assertion names `Throttle` rather than `<= Throttle` because a ceiling test that passes
+    /// on `Action::None` cannot tell a held-back cut from a disabled throttle, and the second
+    /// failure is the one that silently stops protecting the uplink.
     #[test]
     fn a_soft_limit_tier_stays_a_ceiling_in_hard_block_mode() {
         let reg = std::sync::Arc::new(Registry::builtin());
@@ -915,10 +1018,13 @@ mod tests {
         for _ in 0..8 {
             let sn = snap(3_600_000.0, xs());
             let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
-            assert!(
-                v.action <= Action::Throttle,
-                "a soft-limit rule escalated past a throttle: {:?}",
-                v.action
+            assert!(v.score >= 45, "the fixture stopped being actionable: {v:?}");
+            assert_eq!(
+                v.action,
+                Action::Throttle,
+                "a soft-limit rule gave {:?} instead of the throttle it allows: {:?}",
+                v.action,
+                v.evidence
             );
         }
     }
@@ -1029,7 +1135,221 @@ mod tests {
             Action::None,
             "an unmatched TCP case actioned: {best:?}"
         );
-        assert!(decide(Level::Act, None, Mode::HardBlock, false, false) == Action::Throttle);
-        assert!(decide(Level::Act, None, Mode::HardBlock, false, true) == Action::CutUdp);
+        assert!(decide(Level::Act, None, Mode::HardBlock, false, false, true) == Action::Throttle);
+        assert!(decide(Level::Act, None, Mode::HardBlock, false, true, false) == Action::CutUdp);
+    }
+
+    /// With the trace dead there is no TCP attribution to disagree with: a row's whole upload is the
+    /// residual, and the residual is split by the socket count the score then credits. Such a window
+    /// may name a suspect and it may say why it is blind — it may not hand out a lever.
+    #[test]
+    fn a_blind_window_reports_the_case_and_acts_on_nothing() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let node = || ProcStat {
+            pid: 5252,
+            name: "wxk_pcdn_node.exe".into(),
+            image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
+            udp_est_up: 3_800_000.0,
+            udp_fanout: 40,
+            ..Default::default()
+        };
+        let mut best = (0u16, Action::None);
+        for _ in 0..10 {
+            let sn = blind_snap(3_800_000.0, node());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert!(
+                v.score <= 40,
+                "an unattributed window scored {v:?}: {:?}",
+                v.evidence
+            );
+            assert!(
+                // "ETW" survives in both arms, so this checks the line in whichever language runs.
+                v.evidence.iter().any(|e| e.contains("ETW")),
+                "the blind window went unexplained: {:?}",
+                v.evidence
+            );
+            assert!(
+                v.evidence.iter().any(|e| e.contains("pump attach refused")),
+                "the pump error never reached the operator: {:?}",
+                v.evidence
+            );
+            best = (
+                v.score.max(best.0),
+                if v.action > best.1 { v.action } else { best.1 },
+            );
+        }
+        assert_eq!(
+            best.1,
+            Action::None,
+            "a window with no byte attribution actioned: {best:?}"
+        );
+    }
+
+    /// The identity rule lives in the collector, not here: an unproven pid's bytes stay in the
+    /// totals and off its row. Should a row ever arrive carrying them, the judge still may not turn
+    /// traffic it cannot attribute into an action.
+    #[test]
+    fn an_unproven_row_is_reported_not_actioned() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let mut best = (0u16, Action::None);
+        for _ in 0..10 {
+            let sn = unproven_snap(4_200_000.0, uploader());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert!(
+                v.score <= 40,
+                "an unproven row scored {v:?}: {:?}",
+                v.evidence
+            );
+            assert!(
+                // "pid" is in both arms of the line the cap comes with.
+                v.evidence.iter().any(|e| e.contains("pid")),
+                "nothing said why this row was not enforceable: {:?}",
+                v.evidence
+            );
+            best = (
+                v.score.max(best.0),
+                if v.action > best.1 { v.action } else { best.1 },
+            );
+        }
+        assert_eq!(
+            best.1,
+            Action::None,
+            "bytes that were never tied to a process carried an action: {best:?}"
+        );
+    }
+
+    /// One bound UDP socket is what a DNS client, a voice app and a game all hold. Combined with a
+    /// residual apportioned onto that same socket, it used to be enough to call the upload a
+    /// datagram upload. The block needs measured TCP bytes, so an estimate now reaches a throttle.
+    #[test]
+    fn one_bound_socket_and_an_estimate_do_not_make_a_datagram_case() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let lone = || ProcStat {
+            pid: 5353,
+            name: "wxk_pcdn_node.exe".into(),
+            image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
+            tcp_up: 90_000.0,
+            udp_est_up: 7_000_000.0,
+            udp_fanout: 1,
+            ..Default::default()
+        };
+        let mut last = (0u16, Action::None, Vec::new());
+        for _ in 0..10 {
+            let sn = snap(7_200_000.0, lone());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap();
+            last = (v.1.score, v.1.action, v.1.evidence.clone());
+        }
+        let (score, action, evidence) = last;
+        assert!(score >= 45, "the fixture went ignored: {evidence:?}");
+        assert!(
+            action <= Action::Throttle,
+            "one bound socket earned a {action:?}: {evidence:?}"
+        );
+    }
+
+    /// The same ceiling read straight off the ladder, so a change to `one()`'s thresholds cannot
+    /// hide the fact that `decide` stopped distinguishing the two cases.
+    #[test]
+    fn the_block_needs_measured_bytes_and_the_cut_needs_the_fanout() {
+        let hard = |udp_heavy: bool, measured: bool| {
+            decide(
+                Level::Act,
+                Some(Tier::HardBlock),
+                Mode::HardBlock,
+                false,
+                udp_heavy,
+                measured,
+            )
+        };
+        assert_eq!(hard(true, true), Action::CutUdp);
+        assert_eq!(hard(false, true), Action::Block);
+        assert_eq!(hard(false, false), Action::Throttle);
+        assert_eq!(hard(true, false), Action::CutUdp);
+        // An unnamed process keeps its ceiling whatever the bytes say.
+        assert_eq!(
+            decide(Level::Act, None, Mode::HardBlock, false, false, true),
+            Action::Throttle
+        );
+    }
+
+    /// What the report-only line may promise is that *this verdict* holds the process back. Whether
+    /// the family's endpoints are cut is the engine's decision, and it does not even exist for a
+    /// custom rule that ships no domains — the old wording asserted the cut in both cases, and in
+    /// observe mode where nothing is cut at all.
+    #[test]
+    fn a_report_only_line_describes_the_rule_not_the_enforcement() {
+        let player = || ProcStat {
+            pid: 7777,
+            name: "QQLive.exe".into(),
+            image: "c:\\program files\\tencent\\qqlive\\qqlive.exe".into(),
+            tcp_up: 4_000_000.0,
+            udp_fanout: 40,
+            tcp_listen: 1,
+            ..Default::default()
+        };
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        for _ in 0..8 {
+            let sn = snap(4_200_000.0, player());
+            let v = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                j.evaluate(&sn, Mode::Observe).pop().unwrap().1
+            });
+            let line = v
+                .evidence
+                .iter()
+                .find(|e| e.contains("report-only"))
+                .expect("the report-only restraint went unexplained");
+            assert!(
+                !line.contains("are cut") && !line.contains("cut instead"),
+                "a verdict claimed the endpoint layer's action: {line}"
+            );
+            assert!(
+                line.contains("P2P") && line.contains("endpoints"),
+                "the line stopped saying what it knows: {line}"
+            );
+        }
+        // A report-only rule that names no endpoints has nothing left to promise about.
+        let quiet = Registry {
+            rules: vec![crate::rules::Rule {
+                id: "quiet-node".into(),
+                family: "Quiet node".into(),
+                kind: Kind::NodeClient,
+                exe: vec!["quiet_node.exe".into()],
+                path: vec![],
+                domains: vec![],
+                tier: Tier::Observe,
+                weight: 30,
+                note: String::new(),
+            }],
+        };
+        let mut j = Judge::new(std::sync::Arc::new(quiet));
+        for _ in 0..8 {
+            let sn = snap(
+                4_200_000.0,
+                ProcStat {
+                    pid: 7778,
+                    name: "quiet_node.exe".into(),
+                    image: "d:\\tools\\quiet_node.exe".into(),
+                    tcp_up: 4_000_000.0,
+                    udp_fanout: 40,
+                    ..Default::default()
+                },
+            );
+            let v = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+                j.evaluate(&sn, Mode::Observe).pop().unwrap().1
+            });
+            let line = v
+                .evidence
+                .iter()
+                .find(|e| e.contains("report-only"))
+                .expect("the report-only restraint went unexplained");
+            assert!(
+                line.contains("no endpoints"),
+                "a domain-less rule was described as having an endpoint layer: {line}"
+            );
+        }
     }
 }

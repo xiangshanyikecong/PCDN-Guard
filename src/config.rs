@@ -114,6 +114,26 @@ pub fn checked_interval(secs: f64) -> anyhow::Result<f64> {
     Ok(secs)
 }
 
+/// Why the window stored in this file cannot be measured with, phrased as a repair instruction, or
+/// `None` when the file is sound.
+///
+/// Reported instead of returned: a stale `interval_secs` must not decide the run before the
+/// overrides have been merged, but silence would leave the operator typing `--interval` forever and
+/// never learn which file is broken. Written to stderr because `guard` and the GUI paint their own
+/// output over it, and a run that goes on to fail says the same thing louder through [`Config::check`].
+///
+/// `t!` reads the process global, which `apply_language` only moves after the merge, so this line is
+/// in the shipped default whatever `--lang` asks for — the alternative is not reporting a broken
+/// file at all until a run that trusts it stops.
+fn stored_window_issue(path: &Path, secs: f64) -> Option<String> {
+    let e = checked_interval(secs).err()?;
+    let p = path.display();
+    Some(t!(
+        "配置 {p} 里的窗口长度无效：{e}；本次运行可用 --interval 覆盖，之后请修正文件",
+        "invalid window in {p}: {e}; override it for this run with --interval and fix the file"
+    ))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -160,6 +180,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Read a file into a config and resolve its relative paths. The measurement window is
+    /// deliberately *not* judged here: `check` runs on the config a front end ends up with, after
+    /// `--interval` and the GUI slider have had their say, because a file value is only one of the
+    /// three ways to reach the same broken window. Validating here instead would let a stale
+    /// `interval_secs` in the file hold every run hostage to an override that would have fixed it.
+    /// An unusable stored value is still said out loud, so repairing it does not require reading
+    /// the file first.
+    ///
+    /// A caller that only *displays* a file must call `check` itself, or it reports an unusable
+    /// window as if it were the one a run would use.
     pub fn load(path: &PathBuf) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
@@ -167,13 +197,17 @@ impl Config {
             serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         cfg.expand_paths(&base);
-        cfg.check()?;
+        // Kept apart from `load` because the verdict is text and the print is not, and only the
+        // first is worth testing.
+        if let Some(warning) = stored_window_issue(path, cfg.interval_secs) {
+            eprintln!("{warning}");
+        }
         Ok(cfg)
     }
 
     /// Reject the numbers a run cannot be measured with, before anything starts sleeping on them.
-    /// Called on every front end's *final* config, because a file, a `--interval` and the GUI slider
-    /// are three ways to reach the same broken window.
+    /// Called on every front end's *final* config: this is the only place the window is judged, so
+    /// an override and a file value get the same answer.
     pub fn check(&mut self) -> anyhow::Result<()> {
         self.interval_secs = checked_interval(self.interval_secs)?;
         Ok(())
@@ -220,9 +254,22 @@ impl Config {
 
     /// Why a process is off limits, so `guard` can say which policy spared it instead of
     /// reporting a bare count. `None` means it is fair game.
+    ///
+    /// The directory floors are answered on [`resolved_image`], not on the text handed to us: a
+    /// `..` spelling is the one way to walk a system binary out of the directory the floor stands
+    /// in, and the same text is what the filter is keyed to. A path that will not fold spares the
+    /// process — nothing is acted on with an unknown target — and an *absent* path (a process the
+    /// sampler could not open) is still judged on its name alone, as it was before.
     pub fn leave_alone_reason(&self, name: &str, image: &str) -> Option<&'static str> {
         let name = name.to_lowercase();
-        let image = image.to_lowercase();
+        let image = if image.trim().is_empty() {
+            String::new()
+        } else {
+            match resolved_image(image) {
+                Ok(p) => p.to_lowercase(),
+                Err(_) => return Some("unresolvable path"),
+            }
+        };
         if CRITICAL.iter().any(|c| name == *c) {
             return Some("system process");
         }
@@ -243,6 +290,143 @@ impl Config {
     }
 }
 
+/// The image path every directory decision is made on: separators unified, `.` and `..` folded,
+/// and a relative path taken against the current directory.
+///
+/// Neither consumer downstream resolves anything for itself. `under` compares the string it is
+/// handed with %WINDIR%, and `wfp::ale_app_path` turns the same string into the NT device path a
+/// filter matches byte for byte — so `block --image C:\Tools\..\Windows\System32\curl.exe` cleared
+/// the eligibility gate on a spelling of a system binary, then installed a filter no process ever
+/// matches, and reported `blocked … 1 filter(s)`. Folding here means the gate judges the file the
+/// filter would hit, whichever front end forgets to normalise first.
+///
+/// Nothing touches the disk: the sampler calls this for every process it reports, `--image` is
+/// documented for an executable that is not running yet, and a fold that agrees with the OS on the
+/// text is all either consumer needs. A path that cannot be named is an error rather than a guess —
+/// the operator hears about it, and no filter goes out on an unverified target.
+pub fn resolved_image(image: &str) -> anyhow::Result<String> {
+    let raw = image.trim();
+    if raw.is_empty() {
+        anyhow::bail!(t!(
+            "镜像路径为空：需要一个指向可执行文件的完整路径",
+            "empty image path: a full path to an executable is required"
+        ));
+    }
+    if raw.contains('\0') {
+        anyhow::bail!(t!(
+            "镜像路径含有 NUL 字符",
+            "image path contains a NUL character"
+        ));
+    }
+    let unified = raw.replace('/', "\\");
+    // The verbatim and device namespaces (`\\?\`, `\\??\`, `\\.\`) go to the kernel exactly as
+    // written — Windows folds nothing in them — so no care taken here can make such a string the
+    // one the classifier reports. `?` is not a legal file-name character, so a leading `\?` cannot
+    // be a real path either, which catches the `/??/` MS-DOS spelling once slashes are unified.
+    if unified.starts_with(r"\?") || unified.starts_with(r"\\?") || unified.starts_with(r"\\.\") {
+        anyhow::bail!(t!(
+            "不支持 \\?\\ 、\\??\\ 与 \\.\\ 形式的设备路径：请给出普通的盘符路径",
+            "verbatim and device paths name the namespace, not a file: pass a plain drive-letter path instead of {raw}"
+        ));
+    }
+    // `*` and `?` are illegal in a Windows file name and a `:` past the drive letter names an
+    // alternate data stream of the file, not the file. The classifier reports neither, so both
+    // spellings install a filter that blocks nothing while `block` prints the number of filters it
+    // added — the failure mode the fold above exists to remove, reached by a different spelling.
+    if unified.contains(['*', '?']) || unified.char_indices().any(|(i, c)| c == ':' && i != 1) {
+        anyhow::bail!(t!(
+            "镜像路径 {raw} 含通配符或备用数据流：封断只能落在一个具体可执行文件上",
+            "image path {raw} holds a wildcard or an alternate data stream: a block names one concrete executable"
+        ));
+    }
+    let (root, rest) = split_root(&unified)?;
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        match seg {
+            "" | "." => {}
+            // At or above a root there is nowhere left to go, which is what the OS does with it.
+            ".." => {
+                parts.pop();
+            }
+            // The Win32 namespace strips trailing dots and spaces off every component, so the name
+            // the classifier reports for `node.exe.` is `node.exe`. Keeping the spelling would key
+            // the filter on text no process ever reports.
+            s => {
+                let s = s.trim_end_matches(['.', ' ']);
+                if !s.is_empty() {
+                    parts.push(s);
+                }
+            }
+        }
+    }
+    // `root` always ends in a separator, so a path that folds down to nothing is still its root —
+    // and that is not a target. `wfp::ale_app_path` would key the filter on the bare volume
+    // (`\device\harddiskvolumeN`, i.e. `image[2..]` of an empty remainder) and `legacy_seeds` would
+    // take the basename of it, which is the empty string: every such path shares one identity, so
+    // releasing one sweeps the rules another installed.
+    if parts.is_empty() {
+        anyhow::bail!(t!(
+            "镜像路径 {raw} 化简后只剩 {root}，那是一个卷或共享而不是一个可执行文件",
+            "image path {raw} folds to nothing but {root}, which is a volume or a share rather than one executable"
+        ));
+    }
+    Ok(format!("{root}{}", parts.join("\\")))
+}
+
+/// The absolute root a path belongs to, separator included, and the remainder to fold. Windows
+/// anchors a name in four different places depending on how it was spelled; a drive-relative one
+/// (`D:tool.exe`) needs that drive's own working directory, which no call here can read, so it is
+/// refused rather than guessed at from the wrong drive.
+fn split_root(unified: &str) -> anyhow::Result<(String, &str)> {
+    let b = unified.as_bytes();
+    if b.len() >= 3 && b[1] == b':' && b[2] == b'\\' {
+        let (root, rest) = unified.split_at(3);
+        return Ok((root.to_owned(), rest));
+    }
+    if b.len() >= 2 && b[1] == b':' {
+        anyhow::bail!(t!(
+            "盘符相对路径 {unified} 落在该盘自己的工作目录里，无法判定；请给出完整路径",
+            "the drive-relative path {unified} is anchored in that drive's own working directory, which this tool cannot read; pass a full path"
+        ));
+    }
+    if let Some(unc) = unified.strip_prefix("\\\\") {
+        // `\\server\share\…`: server plus share are the root a `..` cannot leave.
+        let mut it = unc.splitn(3, '\\');
+        let server = it.next().unwrap_or_default();
+        let share = it.next().unwrap_or_default();
+        if server.is_empty() || share.is_empty() {
+            anyhow::bail!(t!(
+                "UNC 路径至少要给出服务器和共享名：{unified}",
+                "a UNC path has to name at least a server and a share: {unified}"
+            ));
+        }
+        let end = 2 + server.len() + 1 + share.len();
+        return Ok((format!("{}\\", &unified[..end]), &unified[end..]));
+    }
+    // Everything left is relative, so the command line's own directory is the only base it has.
+    let cwd = std::env::current_dir()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{}: {e}",
+                t!("无法取得当前目录", "cannot read the current directory")
+            )
+        })?
+        .to_string_lossy()
+        .replace('/', "\\");
+    let cb = cwd.as_bytes();
+    if cb.len() < 3 || cb[1] != b':' || cb[2] != b'\\' {
+        anyhow::bail!(t!(
+            "当前目录不是盘符路径，无法补全 {unified}",
+            "cannot anchor {unified}: the current directory is not a drive-letter path"
+        ));
+    }
+    if let Some(rel) = unified.strip_prefix('\\') {
+        // A leading separator means the current drive's root, not the current directory.
+        return Ok((cwd[..3].to_owned(), rel));
+    }
+    Ok((format!("{}\\", cwd.trim_end_matches('\\')), unified))
+}
+
 /// Whether `image` sits inside `dir`, compared case-insensitively and by path component.
 ///
 /// Both inputs are already lowercased by the caller. A plain prefix test exempts
@@ -259,10 +443,20 @@ fn under(image: &str, dir: &str) -> bool {
     }
 }
 
+/// `%WINDIR%`, folded the same way the image paths are: a protected directory named through a
+/// `..` or with slashes would otherwise exempt the paths it was meant to cover.
+///
+/// A value this module cannot fold still yields the text as written. Losing the floor entirely is
+/// the worse failure: the fold is what stops a traversal *exiting* `%WINDIR%`, and an unusable
+/// `SystemRoot` can only ever widen the exemption, which spares processes instead of actioning them.
 fn windows_dir() -> Option<String> {
-    std::env::var_os("SystemRoot")
-        .or_else(|| std::env::var_os("WINDIR"))
-        .map(|w| w.to_string_lossy().to_lowercase())
+    let raw = std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))?
+        .to_string_lossy()
+        .into_owned();
+    let folded = resolved_image(&raw).ok();
+    let w = folded.as_deref().unwrap_or(&raw);
+    (!w.trim().is_empty()).then(|| w.to_lowercase())
 }
 
 /// What `config --init` writes. Every value here must work on a fresh install: naming a sidecar
@@ -285,8 +479,8 @@ pub const SAMPLE: &str = r#"{
 #[cfg(test)]
 mod tests {
     use super::{
-        checked_interval, under, windows_dir, Config, Lang, CRITICAL, INTERVAL_MAX, INTERVAL_MIN,
-        MEETING, MEETING_PATHS,
+        checked_interval, resolved_image, stored_window_issue, under, windows_dir, Config, Lang,
+        Path, CRITICAL, INTERVAL_MAX, INTERVAL_MIN, MEETING, MEETING_PATHS,
     };
 
     #[test]
@@ -359,10 +553,238 @@ mod tests {
         assert!(!under("d:\\windows\\a.exe", "c:\\windows"));
     }
 
+    /// `under` compares text and the filter is keyed to the same text, so a `..` spelling is the
+    /// one way to walk a system binary out of the directory the floor stands in — and the block
+    /// that follows matches nothing, which the operator reads as a block that worked.
+    #[test]
+    fn a_traversal_spelling_is_judged_as_the_directory_it_resolves_to() {
+        let cfg = Config::default();
+        let win = windows_dir().expect("this crate only runs on Windows");
+        let (root, tail) = win.split_at(2);
+        let bypass = format!("{root}\\Tools\\..{tail}\\System32\\curl.exe");
+        assert_eq!(
+            resolved_image(&bypass).unwrap().to_lowercase(),
+            format!("{win}\\System32\\curl.exe").to_lowercase(),
+            "{bypass} did not fold back onto the Windows directory"
+        );
+        assert_eq!(
+            cfg.leave_alone_reason("curl.exe", &bypass),
+            Some("under %WINDIR%"),
+            "{bypass} cleared the eligibility gate"
+        );
+        // Slashes are accepted by the Win32 path APIs and by nothing in the classifier, so the
+        // same file has to be refused whichever way it was typed.
+        assert!(!cfg.may_act("curl.exe", &bypass.replace('\\', "/")));
+        // A conferencing suite reached through a `..` is still conferencing.
+        let meeting = format!("{root}\\Tools\\..\\program files\\feishu\\app\\helper.exe");
+        assert_eq!(
+            cfg.leave_alone_reason("helper.exe", &meeting),
+            Some("conferencing")
+        );
+    }
+
+    /// A path this module cannot name is not a target the guard may act on: nothing downstream
+    /// resolves the text for itself, and `\\?\` is the spelling Windows passes through unfolded.
+    #[test]
+    fn an_unnameable_path_is_never_actionable() {
+        let cfg = Config::default();
+        for bad in [
+            r"\\?\C:\Apps\pcdn.exe",
+            r"\\??\C:\Apps\pcdn.exe",
+            r"\\.\C:\Apps\pcdn.exe",
+            "/??/C:/Apps/pcdn.exe",
+            r"D:",
+            r"D:tools\pcdn.exe",
+            r"\\server",
+        ] {
+            assert!(resolved_image(bad).is_err(), "{bad} resolved to a target");
+        }
+        assert_eq!(
+            cfg.leave_alone_reason("pcdn.exe", r"\\?\C:\Apps\pcdn.exe"),
+            Some("unresolvable path")
+        );
+        assert!(!cfg.may_act("pcdn.exe", r"\\?\C:\Apps\pcdn.exe"));
+        // A *missing* path is unverified information rather than a hostile one, and the sampler
+        // reports it for a process it could not open: the name floors still apply, and the old
+        // answer for a plain name has to survive.
+        assert_eq!(
+            cfg.leave_alone_reason("svchost.exe", ""),
+            Some("system process")
+        );
+        assert_eq!(cfg.leave_alone_reason("qykernel.exe", ""), None);
+    }
+
+    /// The fold is a string operation, so it has to agree with the OS on every spelling a command
+    /// line or the sampler can produce — including the ones that mean the same file twice.
+    #[test]
+    fn resolved_image_folds_without_renaming_the_file() {
+        assert_eq!(
+            resolved_image(r"C:\Apps\pcdn.exe").unwrap(),
+            r"C:\Apps\pcdn.exe"
+        );
+        assert_eq!(
+            resolved_image(r"C:/Apps/./pcdn.exe").unwrap(),
+            r"C:\Apps\pcdn.exe"
+        );
+        assert_eq!(
+            resolved_image(r"C:\Apps\x\..\pcdn.exe").unwrap(),
+            r"C:\Apps\pcdn.exe"
+        );
+        assert_eq!(
+            resolved_image(r"C:\Apps\\//pcdn.exe").unwrap(),
+            r"C:\Apps\pcdn.exe",
+            "a doubled separator is not a second component"
+        );
+        assert_eq!(
+            resolved_image(r"C:\..\..\Windows\a.exe").unwrap(),
+            r"C:\Windows\a.exe",
+            "above a root there is nowhere left to go"
+        );
+        assert_eq!(resolved_image(r"C:\Windows").unwrap(), r"C:\Windows");
+        assert_eq!(resolved_image(r"C:\Windows\").unwrap(), r"C:\Windows");
+        assert_eq!(
+            resolved_image(r"\\srv\share\a\..\b.exe").unwrap(),
+            r"\\srv\share\b.exe"
+        );
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .replace('/', "\\");
+        assert_eq!(
+            resolved_image(r"tools\pcdn.exe").unwrap(),
+            format!("{}\\tools\\pcdn.exe", cwd.trim_end_matches('\\'))
+        );
+        assert_eq!(
+            resolved_image(r"\pcdn.exe").unwrap(),
+            format!("{}pcdn.exe", &cwd[..3])
+        );
+        assert!(resolved_image("").is_err());
+        assert!(resolved_image("   ").is_err());
+        assert!(resolved_image("a\0b.exe").is_err());
+    }
+
+    /// The gate has to refuse the forms a filter can never answer to, not just the traversal ones:
+    /// `*` and `?` are illegal in a file name and a `:` past the drive letter names a stream of the
+    /// file, so both reach WFP as text the classifier never reports. `block` counts the filters it
+    /// added and exits 0 either way, which the operator reads as a block that works.
+    #[test]
+    fn a_wildcard_or_a_stream_is_not_an_image() {
+        let cfg = Config::default();
+        for bad in [
+            r"D:\apps\*.exe",
+            r"D:\apps\node.exe?",
+            r"C:\Program Files\*\node.exe",
+            r"C:\Apps\node.exe:evil",
+            r"D:\apps\pcdn.exe::$DATA",
+            r"C:\Windows\..\*\svchost.exe",
+            r"pcdn?.exe",
+        ] {
+            assert!(resolved_image(bad).is_err(), "{bad} resolved to a target");
+            assert!(
+                !cfg.may_act("node.exe", bad),
+                "{bad} cleared the eligibility gate"
+            );
+            assert_eq!(
+                cfg.leave_alone_reason("node.exe", bad),
+                Some("unresolvable path"),
+                "{bad} was not refused by name"
+            );
+        }
+    }
+
+    /// A path that folds away to its root is the one form that fails *outwards*: `image[2..]` of it
+    /// is empty, so the identity is the bare volume, and the basename-keyed release sweep derives
+    /// the empty label for every such path — lifting one drops another's filters.
+    #[test]
+    fn a_root_is_broader_than_an_image() {
+        let cfg = Config::default();
+        for root in [
+            r"C:\",
+            r"C:\\",
+            r"D:",
+            r"C:\..\..",
+            r"\\srv\share",
+            r"C:\a\..\",
+        ] {
+            assert!(
+                resolved_image(root).is_err(),
+                "{root} resolved to a whole volume"
+            );
+            assert!(!cfg.may_act("x.exe", root), "{root} cleared the gate");
+        }
+        // One component is a directory or a file, which no string test can tell apart, and
+        // `C:\Windows` is %WINDIR% itself: folding it away would break the floor above.
+        assert_eq!(resolved_image(r"C:\Windows").unwrap(), r"C:\Windows");
+    }
+
+    /// The namespace strips trailing dots and spaces off a component, so the name the classifier
+    /// reports for `node.exe.` is `node.exe`. Refusing the spelling would be as wrong as keeping it:
+    /// the operator means that file, and the fold is what makes the filter match it.
+    #[test]
+    fn a_trailing_dot_is_not_part_of_the_name() {
+        assert_eq!(
+            resolved_image(r"C:\Apps\node.exe.").unwrap(),
+            r"C:\Apps\node.exe"
+        );
+        assert_eq!(
+            resolved_image(r"C:\Apps.\node.exe").unwrap(),
+            r"C:\Apps\node.exe"
+        );
+        assert_eq!(
+            resolved_image(r"C:\Apps\node.exe ...").unwrap(),
+            r"C:\Apps\node.exe"
+        );
+        // A component of dots alone is the parent/current form, folded before this rule sees it, so
+        // what is left is a path with no file in it.
+        assert!(resolved_image(r"C:\...").is_err());
+        assert_eq!(
+            resolved_image(r"C:\Apps\node.exe\...").unwrap(),
+            r"C:\Apps\node.exe"
+        );
+    }
+
+    /// Repairable is not the same as silent: overriding a stored window has to say which file is
+    /// broken, or the operator keeps passing `--interval` and never fixes the cause.
+    #[test]
+    fn a_repairable_window_is_still_named() {
+        assert!(stored_window_issue(Path::new("config.json"), 5.0).is_none());
+        let w = stored_window_issue(Path::new("config.json"), 0.01).unwrap();
+        assert!(w.contains("config.json"), "{w} names no file");
+        assert!(w.contains("interval_secs"), "{w} names no key");
+        assert!(w.contains("--interval"), "{w} gives no way out");
+        // The same verdict `check` reaches for the merged config, so the two cannot drift apart.
+        let mut cfg = Config {
+            interval_secs: 0.01,
+            ..Config::default()
+        };
+        assert!(cfg.check().is_err());
+    }
+
+    /// An out-of-range window in the file is a broken default, not a locked door: `--interval`
+    /// exists to repair it, and the run has to be judged on the number it will actually use.
+    #[test]
+    fn a_file_value_is_repairable_before_it_is_judged() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-cfg-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        std::fs::write(&p, r#"{"mode":"observe","interval_secs":0.5}"#).unwrap();
+        // Loaded, not rejected: the allow list in this file is still worth honouring.
+        let mut cfg = Config::load(&p).unwrap();
+        assert_eq!(cfg.interval_secs, 0.5);
+        assert!(cfg.check().is_err(), "0.5s accepted as a window");
+        // The same file behind an override is the config a run starts with.
+        cfg.interval_secs = 5.0;
+        cfg.check().unwrap();
+        assert_eq!(cfg.interval_secs, 5.0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn allow_list_wins() {
-        let mut cfg = Config::default();
-        cfg.allow = vec!["*downloader*".into()];
+        let cfg = Config {
+            allow: vec!["*downloader*".into()],
+            ..Default::default()
+        };
         assert!(!cfg.may_act("mydownloader.exe", "D:\\x\\mydownloader.exe"));
         assert_eq!(
             cfg.leave_alone_reason("mydownloader.exe", "D:\\x\\mydownloader.exe"),
