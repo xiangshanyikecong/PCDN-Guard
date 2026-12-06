@@ -477,7 +477,12 @@ impl Judge {
         // multiplexes peers over few bound ports). A game holding two quiet sockets is neither,
         // and one socket is not a signature: every DNS client, voice app and game owns one, and a
         // lone socket would take the whole residual on the strength of its weight alone.
+        // Every arm needs an estimate that exists. A window that could not bound its subtraction
+        // reports the residual as 0 on purpose (`sampler::residual`), and a datagram cut decided from
+        // fan-out alone there is the hole the void was written to close: the sampler has just said it
+        // cannot tell UDP from TCP this window, which is not a finding to cut on.
         let udp_heavy = attributed
+            && p.udp_est_up > 0.0
             && (p.udp_fanout >= 24
                 || (p.udp_fanout >= 8 && p.udp_est_up >= 1_000_000.0)
                 || (p.udp_fanout >= 3 && p.udp_est_up >= 6_000_000.0));
@@ -1166,6 +1171,37 @@ mod tests {
         );
     }
 
+    /// The same node client on a window whose residual the sampler voided: 40 bound datagram sockets,
+    /// and nothing provable outside TCP. Fan-out alone is not a finding to cut on when the sampler has
+    /// just said it cannot tell the two apart — the lever stops at the throttle, and the escalation
+    /// `guard` reads needs a cut to exist.
+    #[test]
+    fn a_voided_residual_never_authorizes_a_datagram_cut() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let node = || ProcStat {
+            pid: 5152,
+            name: "wxk_pcdn_node.exe".into(),
+            image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
+            tcp_up: 40_000.0,
+            udp_est_up: 0.0,
+            udp_fanout: 40,
+            ..Default::default()
+        };
+        let mut last = (Action::None, Vec::new());
+        for _ in 0..8 {
+            let sn = snap(3_200_000.0, node());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            last = (v.action, v.evidence.clone());
+        }
+        assert!(
+            last.0 <= Action::Throttle,
+            "a cut was decided from a residual the sampler disowned: {:?} {:?}",
+            last.0,
+            last.1
+        );
+    }
+
     /// The mode ceiling is what keeps soft-limit non-destructive: the same fan-out that earns a
     /// cut in hard-block mode has to stay a throttle when the operator only allowed a limit.
     #[test]
@@ -1250,6 +1286,10 @@ mod tests {
             name: "helper77.exe".into(),
             image: "d:\\weird\\helper77.exe".into(),
             tcp_up: 4_000_000.0,
+            // What the window left outside its TCP reading, apportioned to this pid. The cut needs it:
+            // fan-out without any provable datagram traffic is a window that could not bound its own
+            // subtraction, and that is a report rather than a cut.
+            udp_est_up: 300_000.0,
             udp_fanout: 70,
             tcp_listen: 1,
             opens: 90,

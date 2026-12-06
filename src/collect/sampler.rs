@@ -209,16 +209,25 @@ fn carry_credit(carried: u64, nic_up_bytes: u64) -> Option<u64> {
 /// upload to go, that subtraction has an error bar the size of the difference — see [`residual`].
 /// Mirrored bindings and tunnels are skipped for the same reason the uplink choice skips them: their
 /// bytes are this adapter's bytes, counted twice.
+/// Returns `None` when some other uplink has no delta row at all: an adapter that came up between the
+/// two snapshots has no previous counter to subtract, so this window cannot say it was idle. That is
+/// the window a VPN or a dongle steals the TCP the subtraction is about to blame on UDP, and the honest
+/// answer is an unbounded error bar rather than a zero one.
 fn other_uplink_bytes(
     ifaces: &[nic::Iface],
     up_delta: &HashMap<u32, u64>,
     uplink: Option<u32>,
-) -> u64 {
-    ifaces
+) -> Option<u64> {
+    let mut sum = 0u64;
+    for i in ifaces
         .iter()
         .filter(|i| i.counts_as_uplink() && Some(i.index) != uplink)
-        .filter_map(|i| up_delta.get(&i.index).copied())
-        .sum()
+    {
+        // A row that is missing is not a row that measured nothing, and the difference is what the
+        // caller is told: `?` here is the unbounded case, not an error.
+        sum += *up_delta.get(&i.index)?;
+    }
+    Some(sum)
 }
 
 /// What this window may report as unattributed upload, or 0 when the subtraction proves nothing.
@@ -228,15 +237,22 @@ fn other_uplink_bytes(
 /// at most the TCP total that is being moved. While that bar is inside the gap, relocating the bytes
 /// cannot change the answer; once it exceeds the gap, the "residual" is another adapter's traffic
 /// wearing this counter's bytes, and it is the figure a UDP cut is decided from. A carry that does
-/// not fit the window voids the subtraction too ([`carry_credit`]).
-fn residual(credit: Option<u64>, nic_up: f64, tcp_up_total: f64, elsewhere_up: f64) -> f64 {
+/// not fit the window voids the subtraction too ([`carry_credit`]), and so does an error bar that
+/// cannot be bounded at all: no gap is attributable when the window cannot say what the other
+/// adapters moved.
+fn residual(credit: Option<u64>, nic_up: f64, tcp_up_total: f64, elsewhere_up: Option<f64>) -> f64 {
     // An aggregate that exceeds the wire leaves no gap to report, which is the same answer the
     // separate 125% sanity test used to reach by a longer route.
     let gap = (nic_up - tcp_up_total).max(0.0);
-    if credit.is_none() || elsewhere_up.min(tcp_up_total) > gap {
-        0.0
-    } else {
-        gap
+    if credit.is_none() {
+        return 0.0;
+    }
+    match elsewhere_up {
+        // Nothing bounds what the other adapters moved, so none of this adapter's gap is theirs to
+        // explain away: the subtraction proves nothing this window.
+        None => 0.0,
+        Some(bar) if bar.min(tcp_up_total) > gap => 0.0,
+        Some(_) => gap,
     }
 }
 /// Whether a non-outbound TCP row is a *reachable* listener. A socket bound to loopback has no way
@@ -489,7 +505,7 @@ impl Sampler {
             }
         }
 
-        let other_up = other_up_bytes as f64 / secs;
+        let other_up = other_up_bytes.map(|b| b as f64 / secs);
         let unattributed = residual(credit, nic_up, tcp_up_total, other_up);
         spread_residual(&mut stats, unattributed);
 
@@ -659,20 +675,24 @@ mod tests {
     #[test]
     fn a_residual_the_other_adapter_could_explain_is_no_evidence_at_all() {
         // 6 MB/s on the read adapter, 1 MB/s named TCP: the 5 MB/s gap stands on its own.
-        assert_eq!(residual(Some(0), 6e6, 1e6, 0.0), 5e6);
+        assert_eq!(residual(Some(0), 6e6, 1e6, Some(0.0)), 5e6);
         // Background chatter elsewhere cannot relocate a gap of this size.
-        assert_eq!(residual(Some(0), 6e6, 1e6, 200e3), 5e6);
+        assert_eq!(residual(Some(0), 6e6, 1e6, Some(200e3)), 5e6);
         // The reviewer's split: 6 MB/s on the read adapter is all unexplained, but the 5 MB/s of TCP
         // could have gone out through the *other* one, and then this window carried no UDP at all.
-        assert_eq!(residual(Some(0), 6e6, 5e6, 5e6), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 5e6, Some(5e6)), 0.0);
         // Past the point where the bar is the gap, the gap belongs to the other adapter's story.
-        assert_eq!(residual(Some(0), 6e6, 4e6, 2.5e6), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2.5e6)), 0.0);
         // Exactly as large as the gap is still an answer this window may give.
-        assert_eq!(residual(Some(0), 6e6, 4e6, 2e6), 2e6);
+        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2e6)), 2e6);
         // A TCP total bigger than the wire leaves no gap, however quiet everywhere else was.
-        assert_eq!(residual(Some(0), 4e6, 9e6, 0.0), 0.0);
+        assert_eq!(residual(Some(0), 4e6, 9e6, Some(0.0)), 0.0);
         // An unplaceable carry voids the subtraction whatever the traffic looked like.
-        assert_eq!(residual(None, 6e6, 1e6, 0.0), 0.0);
+        assert_eq!(residual(None, 6e6, 1e6, Some(0.0)), 0.0);
+        // An adapter this window has no counter for is the same void: a bar of unknown size bounds
+        // nothing, and the gap is what a UDP cut would be decided from.
+        assert_eq!(residual(Some(0), 6e6, 1e6, None), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 0.0, None), 0.0);
     }
 
     /// The doubt is only counted where it could actually have gone: a mirrored binding, a tunnel, an
@@ -704,13 +724,17 @@ mod tests {
             down,
         ];
         let up: HashMap<u32, u64> = ifaces.iter().map(|i| (i.index, i.out_octets)).collect();
-        assert_eq!(other_uplink_bytes(&ifaces, &up, Some(7)), 4_000);
-        assert_eq!(other_uplink_bytes(&ifaces, &up, Some(8)), 5_000);
+        assert_eq!(other_uplink_bytes(&ifaces, &up, Some(7)), Some(4_000));
+        assert_eq!(other_uplink_bytes(&ifaces, &up, Some(8)), Some(5_000));
         // Nothing selected yet: every adapter that could carry is still "somewhere else".
-        assert_eq!(other_uplink_bytes(&ifaces, &up, None), 9_000);
-        // An adapter with no measured delta adds nothing to the doubt.
+        assert_eq!(other_uplink_bytes(&ifaces, &up, None), Some(9_000));
+        // An adapter with no counter row is not an idle one: it may have come up between the two
+        // snapshots, and this window has no bound at all on what it moved.
         let quiet: HashMap<u32, u64> = [(7u32, 5_000u64)].into();
-        assert_eq!(other_uplink_bytes(&ifaces, &quiet, Some(7)), 0);
+        assert_eq!(other_uplink_bytes(&ifaces, &quiet, Some(7)), None);
+        // A row of zero is the measured answer, and it is a bounded one.
+        let idle: HashMap<u32, u64> = [(7u32, 5_000u64), (8u32, 0u64)].into();
+        assert_eq!(other_uplink_bytes(&ifaces, &idle, Some(7)), Some(0));
     }
 
     /// Purging a pid throws away bytes the *next* window's NIC counter still contains.
@@ -728,8 +752,13 @@ mod tests {
         );
         assert_eq!(rows.len(), 1, "discarded bytes reached an enforceable row");
         // The residual the judge reads: 8 MB/s on the wire, 4 MB/s named by TCP, so the half that
-        // was carried over is not sitting in the unattributed side any more.
-        assert_eq!((8_000_000.0 - total).max(0.0), 4_000_000.0);
+        // was carried over is not sitting in the unattributed side any more. Asked of `residual`
+        // rather than subtracted inline — an inline copy re-derives the assertion instead of testing
+        // the function the decision reads, which is how the old clamping bug stayed green.
+        assert_eq!(
+            residual(Some(6_000_000), 8_000_000.0, total, Some(0.0)),
+            4_000_000.0
+        );
     }
 
     /// An unproven process is still the one holding the sockets that produced the

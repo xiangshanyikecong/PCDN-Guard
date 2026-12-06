@@ -2272,6 +2272,15 @@ fn pin_endpoint(p: &Pin) -> Option<(String, Option<u16>, Option<u8>)> {
     Some((ip.to_string(), p.port, p.proto))
 }
 
+/// Whether a row's address is `addr`, whichever spelling the row carries. Rows are written from an
+/// `IpAddr`, but the ledger is a file an operator can edit, and a row this build cannot fold to the
+/// canonical text is a row no release can retire: an expanded IPv6 or a leading-zero group names the
+/// same endpoint the engine holds, and matching it by text alone leaves it as the orphan that parks
+/// the endpoint under every other name that resolves there.
+fn row_names_addr(row: &str, addr: &str) -> bool {
+    row == addr || row.parse::<IpAddr>().is_ok_and(|a| a.to_string() == addr)
+}
+
 /// The pin rows a completed filter sweep leaves in the ledger.
 ///
 /// The sweep deletes every rule this program owns, whichever shell installed it, so what may come out
@@ -2680,8 +2689,11 @@ pub fn retire_endpoint(ip: std::net::IpAddr, port: Option<u16>) -> anyhow::Resul
     let addr = ip.to_string();
     with_state(|st| {
         st.pins
-            .retain(|p| !(p.ip == addr && port.is_none_or(|w| p.port == Some(w))));
-        st.pins.iter().filter(|p| p.ip == addr).count()
+            .retain(|p| !(row_names_addr(&p.ip, &addr) && port.is_none_or(|w| p.port == Some(w))));
+        st.pins
+            .iter()
+            .filter(|p| row_names_addr(&p.ip, &addr))
+            .count()
     })
 }
 
@@ -3236,6 +3248,18 @@ mod tests {
     /// may retire are therefore the ones the engine no longer holds — including a rule reinstalled
     /// between the sweep's read of the ledger and its walk of the store, whose row would otherwise stay
     /// behind as the owner of an address nothing cuts any more.
+    #[test]
+    fn a_row_written_in_another_spelling_still_names_the_released_address() {
+        // `retire_endpoint` folds the row's address the way every other endpoint path does. Matched
+        // by text, a row an operator expanded or capitalised by hand survives the sweep that deleted
+        // its filter, and the orphan is what parks the endpoint under the next name that resolves it.
+        assert!(super::row_names_addr("2001:0db8:0000::1", "2001:db8::1"));
+        assert!(super::row_names_addr("2001:DB8::1", "2001:db8::1"));
+        assert!(super::row_names_addr("2001:db8::1", "2001:db8::1"));
+        assert!(!super::row_names_addr("2001:db8::2", "2001:db8::1"));
+        assert!(!super::row_names_addr("not-an-address", "2001:db8::1"));
+    }
+
     #[test]
     fn a_sweep_retires_the_orphans_and_keeps_the_live_rows() {
         let live = pin("a.cdn", "203.0.113.7", Some(443));

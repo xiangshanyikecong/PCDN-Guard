@@ -1683,11 +1683,16 @@ fn unblock_cmd(
         // The rows come out with the filters. Leaving them behind is what made the row-only claim
         // rule in `guard::shared_live` strand an endpoint: a release of the *other* name that
         // resolves there keeps refusing to delete a filter that is already gone.
+        let mut stale: Option<String> = None;
         if n > 0 {
             match guard::retire_endpoint(a, port) {
                 Ok(0) => {}
                 Ok(left) => println!("state: {left} row(s) still recorded for {a}"),
-                Err(e) => println!("state: {e} — endpoint rows for {a} may still be recorded"),
+                Err(e) => {
+                    let why = e.to_string();
+                    println!("state: {why} — endpoint rows for {a} may still be recorded");
+                    stale = Some(why);
+                }
             }
         }
         println!(
@@ -1714,6 +1719,16 @@ fn unblock_cmd(
                     }
                 }
             }
+        }
+        // Same discipline as `unblock --domain` and `unblock-all`: a caller that reads exit 0 takes
+        // the ledger for settled, and rows naming filters that are already gone are the seed of the
+        // strand this command was run to clear. The lift itself is reported above either way.
+        if let Some(why) = stale {
+            let addr = a.to_string();
+            anyhow::bail!(t!(
+                "{addr} 已解除 {n} 条过滤器，但端点记录未能清理：{why}",
+                "{addr} lost {n} filter(s) but its endpoint rows could not be pruned: {why}"
+            ))
         }
         return Ok(());
     }

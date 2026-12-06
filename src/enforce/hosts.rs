@@ -195,6 +195,25 @@ fn render(domains: &[String]) -> Vec<u8> {
     out
 }
 
+/// Whether the document is UTF-16, which is the one shape of hosts this tool must not edit.
+///
+/// The resolver reads hosts as single-byte text, so a UTF-16 file is already inert — and our region is
+/// ASCII bytes, so a file we appended to stays inert while `apply` reports every name as blocked. A
+/// marker search over UTF-16 finds nothing either, which is how the region ends up pasted inside what
+/// the resolver sees as one long NUL-padded line. Refusing is honest; appending is a block that
+/// silently does nothing, and the operator has no way to tell.
+///
+/// A BOM-less UTF-16LE file is caught by the NUL between the first two ASCII characters, which is what
+/// `# ` looks like in that encoding; a stock ANSI/UTF-8 hosts has no NUL anywhere in its preamble.
+fn utf16(text: &[u8]) -> bool {
+    if matches!(text, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+        return true;
+    }
+    // A UTF-16 document opens with a printable ASCII character and a NUL in its first two bytes; a
+    // single-byte file's first two bytes are both non-NUL, whatever the first line says.
+    matches!(text, [a, 0x00, b, 0x00, ..] if *a != 0 && *b != 0)
+}
+
 /// Splice `domains` into `text`, creating the region if it has none. Pure, so the round-trip
 /// is testable without touching the real hosts file.
 fn splice(text: &[u8], domains: &[String]) -> Vec<u8> {
@@ -478,6 +497,13 @@ fn flush_if_system(file: &Path) {
 pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
     let _lock = edit_lock(file)?;
     let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
+    if utf16(&text) {
+        let name = file.display();
+        anyhow::bail!(t!(
+            "{name} 是 UTF-16 编码，本工具不改动它；请把 hosts 另存为 ANSI 或 UTF-8 后重试",
+            "{name} is UTF-16, so this tool will not edit it; save hosts as ANSI or UTF-8 and re-run"
+        ))
+    }
     let mut report = Report::default();
     let mut have = domains(&text);
     for d in add {
@@ -603,8 +629,8 @@ pub fn is_ours_bytes(text: &[u8]) -> bool {
 mod tests {
     use super::{
         apply, canonical, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at,
-        remove, restore_bit, splice, strip, valid, write_back_with, Conflict, Written, BEGIN, END,
-        SINK4,
+        remove, restore_bit, splice, strip, utf16, valid, write_back_with, Conflict, Written,
+        BEGIN, END, SINK4,
     };
     use std::path::Path;
 
@@ -633,6 +659,40 @@ mod tests {
     fn stock() -> Vec<u8> {
         b"# Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n127.0.0.1\tlocalhost\r\n::1\t\tlocalhost\r\n"
             .to_vec()
+    }
+
+    /// A UTF-16 hosts file is inert to the resolver and our region is ASCII bytes, so appending to one
+    /// reports a block that resolves nothing. The BOM-less spelling has to be caught too: that is what
+    /// a `Out-File -Encoding unicode` round-trip leaves behind.
+    #[test]
+    fn a_utf16_hosts_is_refused_rather_than_appended_to() {
+        let body: Vec<u8> = "# Copyright\r\n127.0.0.1\tlocalhost\r\n"
+            .encode_utf16()
+            .flat_map(|c| c.to_le_bytes())
+            .collect();
+        let mut le = vec![0xFFu8, 0xFEu8];
+        le.extend(&body);
+        let mut be: Vec<u8> = vec![0xFEu8, 0xFFu8];
+        be.extend(
+            "# Copyright\r\n"
+                .encode_utf16()
+                .flat_map(|c| c.to_be_bytes()),
+        );
+        assert!(utf16(&le), "UTF-16LE BOM read as single-byte");
+        assert!(utf16(&be), "UTF-16BE BOM read as single-byte");
+        assert!(utf16(&body), "BOM-less UTF-16 read as single-byte");
+        assert!(!utf16(&stock()), "the stock file read as UTF-16");
+
+        let f = tmp("utf16");
+        std::fs::write(&f, &body).unwrap();
+        let e = apply(&f, &["a.com".to_string()]).unwrap_err();
+        assert!(e.to_string().contains("UTF-16"), "{e}");
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            body,
+            "the refused edit changed the file anyway"
+        );
+        cleanup(&f);
     }
 
     #[test]
