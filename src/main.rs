@@ -118,6 +118,9 @@ enum Cmd {
         /// Lift the limit again
         #[arg(long)]
         off: bool,
+        /// With --off: clear a power-throttle request the ledger has no record of
+        #[arg(long, requires = "pid")]
+        force_power: bool,
     },
     /// Kill-switch: remove every filter this tool installed and release its throttles
     UnblockAll,
@@ -232,7 +235,12 @@ fn main() -> anyhow::Result<()> {
         } => block_cmd(
             pid, name, image, ip, domain, no_hosts, port, proto, udp, rules,
         ),
-        Cmd::Throttle { pid, name, off } => throttle_cmd(pid, name, off),
+        Cmd::Throttle {
+            pid,
+            name,
+            off,
+            force_power,
+        } => throttle_cmd(pid, name, off, force_power),
         Cmd::UnblockAll => unblock_all_cmd(),
         Cmd::Unblock {
             image,
@@ -945,7 +953,12 @@ fn guard_filter(g: &enforce::wfp::Guard, a: IpAddr, port: Option<u16>, proto: Op
     }
 }
 
-fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Result<()> {
+fn throttle_cmd(
+    pid: Option<u32>,
+    name: Option<String>,
+    off: bool,
+    force_power: bool,
+) -> anyhow::Result<()> {
     let mut pids: Vec<u32> = Vec::new();
     if let Some(p) = pid {
         pids.push(p);
@@ -983,7 +996,7 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
             // instance, so a pid that was reused holds one row for the process that exited and one
             // for the process standing on the number now. Releasing only the first reported
             // "released 1/1" and exited clean while the live process stayed at IDLE.
-            let rows = release_rows(&recorded, *p, procs::created(*p));
+            let (rows, recorded_row) = release_rows(&recorded, *p, procs::created(*p));
             let mut rel = enforce::throttle::release_all(&rows);
             if !rel.clean() {
                 // The one release a ledger needs no part in. The sweep above refuses a record with
@@ -1005,6 +1018,39 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
                     .map(|(t, _)| *t)
                     .collect();
                 for t in blind {
+                    // A matching creation stamp proves which process is standing on the number. It says
+                    // nothing about who asked for its power policy, and a pid the ledger never named is
+                    // exactly where that difference costs something: an application that throttles its
+                    // own helper is somebody else's policy, and clearing it is a write this command
+                    // cannot claim to be undoing. Only an operator who has decided otherwise overrides
+                    // that, and the override reports the instance it was aimed at, so a pid that changed
+                    // hands since the throttle is visible in the log rather than silently rewritten.
+                    if !recorded_row {
+                        let (pid, ask) = (t.pid, t.pid);
+                        if !force_power {
+                            println!(
+                                "  pid {pid}: {}",
+                                t!(
+                                    "账本里没有这个进程的记录，无法判断节能节流是不是本工具设的；未写入。确认归属后用 `throttle --off --pid {ask} --force-power`",
+                                    "no ledger row names this process, so nothing here can prove this tool set its power throttle; nothing was written. After checking, run `throttle --off --pid {ask} --force-power`"
+                                )
+                            );
+                            let why = t!(
+                                "归属未确认，节能节流保持原样",
+                                "ownership unconfirmed, the power request was left set"
+                            );
+                            errs.push(format!("pid {pid}: {why}"));
+                            continue;
+                        }
+                        let born = instance_age(t.created);
+                        println!(
+                            "  pid {pid}: {}",
+                            t!(
+                                "账本没有记录，按 --force-power 清除这个进程（已运行 {born}）的节能节流",
+                                "no ledger row; clearing the power throttle of the process that has been running {born}"
+                            )
+                        );
+                    }
                     match enforce::throttle::clear_power_only(t) {
                         Ok(()) => {
                             let cur = enforce::throttle::priority(t.pid).unwrap_or(0);
@@ -1153,17 +1199,19 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
         )
     } else if back_n == owed.len() {
         // Not one class is left to put back, so a sentence about restoring classes by hand points at
-        // the wrong lever. What stands is the power-throttle request, and `throttle --off --pid N`
-        // reaches it without a record — the process is not at IDLE, so there is nothing to restore
-        // and only the hint to take off.
+        // the wrong lever. What stands is the power-throttle request, and the command that reaches it
+        // without a record is `--off --pid N --force-power` — the flag is named because the ledger no
+        // longer proves this tool made the request, which is the operator's call to make, not ours.
+        // Run it while the process is still the one being described: a pid that changes hands in
+        // between is a write aimed at a stranger, and the age the command prints is what shows it.
         ts!(
-            "它们的优先级已回到原值，重跑 `throttle --off --pid <N>` 只会清除节能节流",
-            "their priority classes are already back, so `throttle --off --pid <N>` now only clears the power throttle"
+            "它们的优先级已回到原值，用 `throttle --off --pid <N> --force-power` 清除节能节流（账本已无记录，故需显式确认）",
+            "their priority classes are already back, so `throttle --off --pid <N> --force-power` clears the power throttle (the ledger holds no row, hence the explicit flag)"
         )
     } else if back_n > 0 {
         ts!(
-            "停在 IDLE 的请立即手动恢复；已回到原值的可用 `throttle --off --pid <N>` 清除节能节流",
-            "restore the ones still at IDLE by hand now; for the rest, `throttle --off --pid <N>` clears the power throttle"
+            "停在 IDLE 的请立即手动恢复；已回到原值的用 `throttle --off --pid <N> --force-power` 清除节能节流",
+            "restore the ones still at IDLE by hand now; for the rest, `throttle --off --pid <N> --force-power` clears the power throttle"
         )
     } else {
         ts!(
@@ -1233,23 +1281,63 @@ fn throttle_row_owed(
 ///
 /// With no row there is no saved class to restore, and inventing one would be a privilege change
 /// dressed as a restore; the blind row is only what `release_all` reports its refusal against.
+/// The rows `throttle --off` is written against for one pid, and whether the ledger actually holds them.
+///
+/// The second half is not a detail: a pid with no row still needs a row-shaped value for the sweep to
+/// report its refusal against, and that placeholder is the only thing telling the caller that nobody ever
+/// claimed this process. Handing back one list without saying so let the power-throttle fallback treat "no
+/// record" as "a record with nothing to restore", and the command cleared a policy it had no evidence of
+/// owning.
 fn release_rows(
     recorded: &[enforce::throttle::Target],
     pid: u32,
     created: u64,
-) -> Vec<enforce::throttle::Target> {
+) -> (Vec<enforce::throttle::Target>, bool) {
     let rows: Vec<enforce::throttle::Target> =
         recorded.iter().filter(|x| x.pid == pid).copied().collect();
     if !rows.is_empty() {
-        return rows;
+        return (rows, true);
     }
-    vec![enforce::throttle::Target {
-        pid,
-        created,
-        priority: 0,
-        power: false,
-        claim: 0,
-    }]
+    (
+        vec![enforce::throttle::Target {
+            pid,
+            created,
+            priority: 0,
+            power: false,
+            claim: 0,
+        }],
+        false,
+    )
+}
+
+/// How long a process behind a creation stamp has been running, in the coarse units an operator compares
+/// against their own memory of what they started.
+///
+/// The stamp is a Windows FILETIME — 100 ns ticks since 1601-01-01 — and only its difference from now is
+/// wanted here, which keeps the calendar out of it. `?` is the honest answer for the stamp
+/// `procs::created` returns when a process is gone or will not say.
+fn instance_age(created: u64) -> String {
+    const EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    if created == 0 {
+        return "?".into();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| EPOCH_TICKS + u64::try_from(d.as_micros()).unwrap_or(0) * 10)
+        .unwrap_or(created);
+    age_of_secs(now.saturating_sub(created) / 10_000_000)
+}
+
+/// The pure half of [`instance_age`], so the shape of the answer is testable without a live process.
+fn age_of_secs(secs: u64) -> String {
+    let (h, m) = (secs / 3600, (secs % 3600) / 60);
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {}s", secs % 60)
+    } else {
+        format!("{secs}s")
+    }
 }
 
 fn unblock_all_cmd() -> anyhow::Result<()> {
@@ -1259,12 +1347,6 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
     // filter is still dropping traffic or a pid is still at IDLE.
     let mut owed: Vec<String> = Vec::new();
     let mut wfp_clean = true;
-    // Read before the engine is walked, exactly as the engine's own `release_all` does: a row that
-    // appears while the filters are being deleted belongs to a `block --domain` that ran in another
-    // shell, and its filter is still installed. Clearing the whole list then threw away the only
-    // record naming a live persistent filter — the images and the hosts region rebuild themselves
-    // from the machine, an endpoint row cannot.
-    let pins_before = guard::load_pins();
     match enforce::wfp::Guard::open() {
         Ok(g) => {
             // A filter the engine refused to delete is still dropping traffic, so it is reported
@@ -1280,6 +1362,39 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
                         out.push(format!("  {} could not be deleted:", failed.len()));
                         for f in failed.iter().take(5) {
                             out.push(format!("  {f}"));
+                        }
+                    }
+                    // The endpoint records are settled against the store, not against a list read
+                    // before the sweep: a rule another shell reinstalled while the engine was being
+                    // walked came off with the older copy, and its row would otherwise stay behind as
+                    // the owner of an address nothing cuts. A filter the engine refused to delete is
+                    // still installed, and still holds its row — which is why this runs whatever the
+                    // delete count says, and why a surviving row is reported rather than silent.
+                    match guard::sweep_pins(&g) {
+                        Ok(s) => {
+                            if s.retired > 0 {
+                                out.push(format!(
+                                    "state: retired {} endpoint record(s) with the sweep",
+                                    s.retired
+                                ));
+                            }
+                            if s.kept > 0 {
+                                out.push(format!(
+                                    "state: kept {} endpoint record(s) whose rule is still installed",
+                                    s.kept
+                                ));
+                            }
+                            if !s.opaque.is_empty() {
+                                let first = s.opaque[0].clone();
+                                owed.push(format!(
+                                    "{} endpoint rule(s) could not be read back, so every endpoint record stayed (for example {first})",
+                                    s.opaque.len()
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            owed.push(format!("the endpoint records could not be pruned: {e}"));
+                            out.push(format!("state: {e}"));
                         }
                     }
                 }
@@ -1346,11 +1461,6 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
             if wfp_clean {
                 st.blocked.clear();
                 st.hosts.clear();
-                // Row by row, against what this sweep actually deleted: the same rule the pin
-                // retirement in `unblock --domain` follows, for a command that removes every filter
-                // this program owns whoever installed it.
-                let swept: Vec<String> = pins_before.iter().map(guard::pin_token).collect();
-                st.pins.retain(|p| !swept.contains(&guard::pin_token(p)));
             }
             st.throttled.len()
         });
@@ -1387,23 +1497,14 @@ fn same_endpoint(a: &guard::Pin, b: &guard::Pin) -> bool {
 /// endpoint a domain that is still blocked also claims. The rest stay in the record — a port the
 /// command passed over is a later run's work, and a shared endpoint belongs to the other name until
 /// that one is lifted. `read_pins` counts only live claims, so releasing the last name on an
-/// endpoint really does reach its filter.
-fn split_pins(
-    mine: &[guard::Pin],
-    shared: &[guard::Pin],
-    port: Option<u16>,
-) -> (Vec<guard::Pin>, Vec<guard::Pin>) {
-    let mut lift = Vec::new();
-    let mut held = Vec::new();
-    for p in mine {
-        let wanted = port.is_none_or(|w| p.port == Some(w));
-        if wanted && !shared.iter().any(|q| same_endpoint(p, q)) {
-            lift.push(p.clone());
-        } else {
-            held.push(p.clone());
-        }
-    }
-    (lift, held)
+/// endpoint really does reach its filter. The caller counts what stays from the ledger itself, so
+/// this answers only the question it is asked.
+fn split_pins(mine: &[guard::Pin], shared: &[guard::Pin], port: Option<u16>) -> Vec<guard::Pin> {
+    mine.iter()
+        .filter(|p| port.is_none_or(|w| p.port == Some(w)))
+        .filter(|p| !shared.iter().any(|q| same_endpoint(p, q)))
+        .cloned()
+        .collect()
 }
 
 fn unblock_cmd(
@@ -1444,7 +1545,7 @@ fn unblock_cmd(
                 ))
             }
         };
-        let (lift, held) = split_pins(&pins, &shared, port);
+        let lift = split_pins(&pins, &shared, port);
         let mut done: Vec<guard::Pin> = Vec::new();
         let mut missed = 0usize;
         let mut removed = 0usize;
@@ -1498,32 +1599,41 @@ fn unblock_cmd(
         // is confirmed gone, or — asked to release the whole name with nothing owed — they were
         // handed to another *still blocked* domain, whose own row is what lifts that filter later.
         // Keeping our copy of it would strand the endpoint: it no longer counts as a shared claim
-        // once that other name is released, so no sweep would ever delete the filter.
-        // `held` is what this command was not asked to touch; `shared` is what it was asked to lift
-        // and left for another name. Both stay in the record unless the release covered the whole
-        // domain with nothing owed, in which case the shared rows are handed over — and
-        // `retire_pins` re-checks that handover against the ledger at commit, because a second
-        // release of the other name can be running at the same moment and both of them would
+        // once that other name is released, so no sweep would ever delete the filter. Everything the
+        // command was not asked to touch, and everything it tried and failed to lift, stays by
+        // default; and `retire_pins` re-checks the handover against the ledger at commit, because a
+        // second release of the other name can be running at the same moment and both of them would
         // otherwise retire the row that keeps an installed filter named.
         let handed = if port.is_none() && missed == 0 {
             shared.clone()
         } else {
             Vec::new()
         };
-        let mut kept = held.len() + missed;
+        // Counted from the name's whole row set until the ledger says otherwise. The rows this
+        // release passed over are only part of what is recorded: a failed write leaves the rows
+        // behind the filters it *did* lift on disk too. Reporting that smaller number as "still
+        // recorded" would tell the operator the ledger is nearly clean at the moment it still names
+        // every filter, and the branch below would drop the name that owns them.
+        let mut kept = pins.len();
+        let mut pruned = false;
         match guard::retire_pins(&d, &done, &handed) {
-            Ok(left) => kept = left,
+            Ok(left) => {
+                kept = left;
+                pruned = true;
+            }
             Err(e) => {
                 println!(
-                    "state: {e} — {kept} pin(s) for {d} are still recorded, re-run to prune them"
+                    "state: {e} — {kept} pin(s) for {d} could not be pruned, re-run to retire them"
                 );
                 owed.push(format!("the ledger could not be updated: {e}"));
             }
         }
-        // The name leaves the ledger only when nothing of it is left. A port-scoped release drops the
-        // hosts entry for the whole name and keeps the addresses it passed over; retiring the name
-        // along with them would leave those rows belonging to a domain the record says is clear.
-        if kept == 0 && missed == 0 {
+        // The name leaves the ledger only once the prune actually succeeded and left nothing of it
+        // behind. A port-scoped release drops the hosts entry for the whole name and keeps the
+        // addresses it passed over, and a failed write leaves every row where it was; dropping the
+        // name in either case orphans rows on the ledger under a domain the record says is clear,
+        // with no command left that finds their filters by name.
+        if pruned && kept == 0 && missed == 0 {
             if let Err(e) = guard::forget_host(&d) {
                 println!("state: {e}");
             }
@@ -1541,7 +1651,11 @@ fn unblock_cmd(
             } else {
                 println!("wfp: {removed} filter(s) removed for {d}");
             }
-            if kept > 0 {
+            // Only a ledger this command actually rewrote can be quoted back as holding rows that
+            // still have a filter behind them. When the write failed, the line above already says the
+            // rows could not be pruned; a second one pointing at a wider release would send the
+            // operator after filters that are already gone.
+            if pruned && kept > 0 {
                 println!("state: kept {kept} pin(s) for {d}; release the rest with a wider `unblock --domain {d}`");
             }
         } else {
@@ -2146,8 +2260,8 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        blockable_config, keep_match, names_addr, pinnable, rank_target, recorded_pins,
-        recovery_hint, release_rows, same_endpoint, split_pins, throttle_row_owed,
+        age_of_secs, blockable_config, keep_match, names_addr, pinnable, rank_target,
+        recorded_pins, recovery_hint, release_rows, same_endpoint, split_pins, throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -2435,7 +2549,8 @@ mod tests {
         let expired = inst(20, 500, 0x20);
         let live = inst(20, 900, 0x40);
         let stranger = inst(21, 500, 0x20);
-        let rows = release_rows(&[expired, live, stranger], 20, 1234);
+        let (rows, recorded_row) = release_rows(&[expired, live, stranger], 20, 1234);
+        assert!(recorded_row, "rows that exist are reported as invented");
         assert_eq!(rows, vec![expired, live], "the release skipped an instance");
         assert!(
             !rows.iter().any(|r| r.pid == 21),
@@ -2443,12 +2558,22 @@ mod tests {
         );
         // Nothing recorded: the row carries no class, so `release_all` refuses to invent one, and the
         // stamp read at this moment is what the refusal is reported against.
-        let blind = release_rows(&[stranger], 4242, 1234);
+        let (blind, recorded_row) = release_rows(&[stranger], 4242, 1234);
+        assert!(
+            !recorded_row,
+            "a pid nobody claimed is handed back as a recorded row"
+        );
         assert_eq!(blind.len(), 1);
         assert_eq!(
             (blind[0].pid, blind[0].created, blind[0].priority),
             (4242, 1234, 0)
         );
+        // The age is what the override prints so a recycled pid is visible; its shape is the part a
+        // test can pin, since the value itself moves with the clock.
+        assert_eq!(age_of_secs(0), "0s");
+        assert_eq!(age_of_secs(59), "59s");
+        assert_eq!(age_of_secs(65), "1m 5s");
+        assert_eq!(age_of_secs(3_725), "1h 02m");
     }
 
     /// `--port` narrows the lift and a shared endpoint belongs to the other blocked name. Both stay
@@ -2470,13 +2595,11 @@ mod tests {
         ];
         // b.example was blocked on the same any-protocol endpoint.
         let shared = vec![pin("203.0.113.3", None, None)];
-        let (lift, held) = split_pins(&mine, &shared, None);
+        let lift = split_pins(&mine, &shared, None);
         assert_eq!(lift, vec![mine[0].clone(), mine[1].clone()]);
-        assert_eq!(held, vec![mine[2].clone()]);
 
-        let (lift, held) = split_pins(&mine, &shared, Some(443));
+        let lift = split_pins(&mine, &shared, Some(443));
         assert_eq!(lift, vec![mine[0].clone()]);
-        assert_eq!(held, vec![mine[1].clone(), mine[2].clone()]);
 
         // An any-protocol rule and a TCP rule on one pair are two filters, so one domain's pin does
         // not make the other's shared.

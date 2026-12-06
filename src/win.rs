@@ -389,9 +389,9 @@ static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// instance at the changed class with nothing on disk naming what to put back. Rows therefore name
 /// the act they came from, and a release retires only its own.
 ///
-/// The pid separates two processes, the counter separates two acts inside one process, and the
-/// counter starts off zero so a recycled pid cannot resume a claim an earlier process wrote. The
-/// result is never 0, which is the marker the readers use for "row nobody stamped".
+/// The top half names one process *lifetime*, the bottom half one act inside it, and the counter
+/// starts off zero. The result is never 0, which is the marker the readers use for "row nobody
+/// stamped".
 pub fn new_claim() -> u64 {
     static SEQ: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
     let seq = SEQ.get_or_init(|| {
@@ -402,7 +402,59 @@ pub fn new_claim() -> u64 {
         std::sync::atomic::AtomicU64::new(u64::from(nanos))
     });
     let low = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF;
-    (u64::from(std::process::id()) << 32) | low
+    (u64::from(claim_space()) << 32) | low
+}
+
+/// The lifetime half of every claim this process hands out, read once.
+fn claim_space() -> u32 {
+    static SPACE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SPACE.get_or_init(|| claim_space_of(std::process::id(), self_born()))
+}
+
+/// One process lifetime, named by its number *and* the moment it started.
+///
+/// A number is not enough: the system hands a pid back to a new process while the ledger of the old
+/// one is still on disk, and a claim that repeats only the number lets the new lifetime resume the
+/// earlier counter — so a release spends a row it never wrote, and the class or filter the dead
+/// process left changed stays that way with nothing pointing at it. `guard::retires_pin` reads two
+/// equal nonzero claims as one installation; that is only sound while the claim cannot be reissued.
+/// Odd, because a 0 here plus a 0 counter is the unstamped marker.
+fn claim_space_of(pid: u32, born: u64) -> u32 {
+    // FNV-1a over both values: a wide-enough avalanche with no dependency, so one 100ns tick between
+    // two lifetimes of one pid moves most of the bits rather than the last one.
+    let mut h: u32 = 0x811c_9dc5;
+    for b in pid.to_le_bytes().into_iter().chain(born.to_le_bytes()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h | 1
+}
+
+/// When this process started, packed like [`crate::collect::procs::ProcInfo::created`]. 0 when the OS
+/// would not say, which leaves the pid as the only identity available — the old, reusable number.
+fn self_born() -> u64 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let mut born = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: the pseudo-handle is always valid for this process, and the four outputs are writable
+    // locals on this stack frame.
+    let ok = unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut born,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok.is_ok() {
+        ((born.dwHighDateTime as u64) << 32) | born.dwLowDateTime as u64
+    } else {
+        0
+    }
 }
 
 /// Write `bytes` where `target` lives, then move it into place.
@@ -851,8 +903,9 @@ pub fn win_err(code: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        human_rate, new_claim, read_security, replace_atomic, stage_is_all_that_survives, str_cols,
-        trunc, with_held, write_via_stage, FileLock, LockBusy, ReadHold,
+        claim_space, claim_space_of, human_rate, new_claim, read_security, replace_atomic,
+        self_born, stage_is_all_that_survives, str_cols, trunc, with_held, write_via_stage,
+        FileLock, LockBusy, ReadHold,
     };
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1346,13 +1399,15 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
     #[test]
     fn claims_are_unique_and_never_the_unstamped_marker() {
         let mut seen = std::collections::HashSet::new();
+        let space = u64::from(claim_space());
+        assert_ne!(space & 1, 0, "an even lifetime half lets a claim land on 0");
         for _ in 0..200 {
             let c = new_claim();
             assert_ne!(c, 0, "a claim of 0 reads as an unstamped row");
             assert_eq!(
                 c >> 32,
-                u64::from(std::process::id()),
-                "the pid has to survive in the claim, or a recycled number reuses an old act"
+                space,
+                "two acts of one process disagree on the lifetime they belong to"
             );
             assert!(seen.insert(c), "{c:x} handed out twice");
         }
@@ -1363,6 +1418,39 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
             for c in t.join().unwrap() {
                 assert!(seen.insert(c), "{c:x} handed out by two threads");
             }
+        }
+    }
+
+    /// Uniqueness inside one process is the easy half. The hard half is a pid the system took back:
+    /// the row an earlier lifetime wrote is still on disk, and if the new one hands out the same
+    /// claims its release spends rows it never installed.
+    #[test]
+    fn a_claim_names_a_lifetime_not_just_a_number() {
+        let pid = std::process::id();
+        assert_eq!(
+            claim_space_of(pid, 7),
+            claim_space_of(pid, 7),
+            "one lifetime has to answer with the same half every time"
+        );
+        assert_ne!(
+            claim_space_of(pid, 7),
+            claim_space_of(pid, 8),
+            "the next process to hold this pid resumes the claims of the last one"
+        );
+        assert_ne!(
+            claim_space_of(pid, 7),
+            claim_space_of(pid + 1, 7),
+            "two live processes were folded into one claim space"
+        );
+        // And the stamp this process was actually given has to be in the value it hands out: a claim
+        // that equals the bare pid is a claim that recycles with the number.
+        let born = self_born();
+        if born != 0 {
+            assert_ne!(
+                claim_space(),
+                claim_space_of(pid, 0),
+                "the creation stamp was read and then thrown away"
+            );
         }
     }
 }

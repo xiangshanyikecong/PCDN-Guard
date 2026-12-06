@@ -157,16 +157,23 @@ fn region_names(text: &[u8]) -> Vec<String> {
             continue;
         }
         // First token is the address; every token after it is a name this region carries, up to any
-        // trailing comment.
+        // comment. The comment sign ends the row whether or not a space precedes it — resolverd trims
+        // the name at the sign — so `0.0.0.0 node.example.com#legacy` blocks `node.example.com`.
+        // Keeping the whole token would put a string nothing resolves in the hold, the row would read
+        // as unreclaimed, and the next window would reinstall what "Restore all" just removed.
         for tok in line.split([' ', '\t']).skip(1) {
             if tok.is_empty() {
                 continue;
             }
-            if tok.starts_with('#') {
-                break;
+            let (name, commented) = match tok.split_once('#') {
+                Some((n, _)) => (n, true),
+                None => (tok, false),
+            };
+            if !name.is_empty() && name != SINK4 && name != SINK6 {
+                out.push(canonical(name));
             }
-            if tok != SINK4 && tok != SINK6 {
-                out.push(canonical(tok));
+            if commented {
+                break;
             }
         }
     }
@@ -738,6 +745,39 @@ mod tests {
             std::fs::read(&f).unwrap(),
             stock(),
             "clear left the region, or the file around it, behind"
+        );
+        cleanup(&f);
+    }
+
+    /// A sign glued to the name is a comment to the resolver all the same, so the name a caller holds
+    /// is the part before it. `0.0.0.0 node.example.com#legacy` blocks `node.example.com`; a hold on
+    /// the whole token is no hold, and the row goes back in on the next eligible window.
+    #[test]
+    fn an_inline_comment_is_not_part_of_a_held_name() {
+        let f = tmp("hosts-inline-comment");
+        let mut text = stock();
+        text.extend(
+            format!(
+                "{BEGIN}\r\n0.0.0.0\tnode.example.com#legacy\r\n127.0.0.1\ta.example.com\tb.example.com# by hand\r\n"
+            )
+            .into_bytes(),
+        );
+        text.extend(format!("{END}\r\n").into_bytes());
+        std::fs::write(&f, &text).unwrap();
+        let gone = clear(&f).unwrap();
+        assert_eq!(
+            gone,
+            vec![
+                "a.example.com".to_string(),
+                "b.example.com".to_string(),
+                "node.example.com".to_string()
+            ],
+            "a name was reported under a string no resolver ever blocks"
+        );
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "clear left a row behind"
         );
         cleanup(&f);
     }

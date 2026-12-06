@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -218,10 +219,6 @@ pub struct Engine {
     own_pids: HashSet<throttle::Target>,
     own_images: HashSet<String>,
     own_hosts: HashSet<String>,
-    /// Endpoint pins a sweep of this run confirmed deleted, as [`pin_token`] strings. `unblock-all`
-    /// removes every filter this program owns whoever installed it, so those rows describe nothing
-    /// after the sweep; a pin recorded afterwards is not in here and stays.
-    own_pins: HashSet<String>,
     /// Images the operator lifted by hand. The scorer would otherwise reach the same verdict in
     /// the next window and reinstall what was just released, which turns "Restore all" into a
     /// one-window pause. The hold ends when the image's own verdict clears or the mode changes.
@@ -284,7 +281,6 @@ impl Engine {
             own_pids: HashSet::new(),
             own_images: HashSet::new(),
             own_hosts: HashSet::new(),
-            own_pins: HashSet::new(),
             released: HashSet::new(),
             released_wfp: HashSet::new(),
             held_endpoints: HashSet::new(),
@@ -1150,14 +1146,13 @@ impl Engine {
     /// the row that keeps the Release control offered.
     ///
     /// Like `release_image`, this ignores `dry`: restoring a process and lifting a filter are what
-    /// the button is for, and a rehearsal that leaves them behind has nothing to end it.
+    /// the button is for, and a rehearsal that leaves them behind has nothing to end it. A press that
+    /// could not restore a priority class still keeps the filter half of itself: the sweep deleted
+    /// those filters, and the row that stays to show the throttle also has to be the reason the next
+    /// verdict does not install them again.
     pub fn release_all(&mut self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let mut wfp = false;
-        // Read the pin records before the sweep, not after: a row that appears while the filter
-        // engine is being walked describes a filter this sweep never saw, and retiring it would
-        // hand a live block back to `unblock --ip` as its only undo.
-        let swept: Vec<Pin> = load_pins();
         match &self.guard {
             Some(g) => match g.unblock_all() {
                 Ok((n, failed)) => {
@@ -1171,6 +1166,47 @@ impl Engine {
                             "移除 {n} 条过滤器，另有 {m} 条未能删除：{first}",
                             "removed {n} filter(s), {m} could not be deleted: {first}"
                         ));
+                    }
+                    // Retire the endpoint records against the store, not against a list read before
+                    // the sweep: a rule reinstalled while the engine was being walked came off with
+                    // the older copy, and a row kept for it would sit as the owner of an address
+                    // nothing cuts any more. A filter the engine refused to delete is still holding
+                    // its row, which is why this runs whatever the delete count says.
+                    match sweep_pins(g) {
+                        Ok(s) => {
+                            let retired = s.retired;
+                            let kept = s.kept;
+                            if retired > 0 {
+                                out.push(t!(
+                                    "{retired} 条端点记录随扫描清除",
+                                    "{retired} endpoint record(s) retired with the sweep"
+                                ));
+                            }
+                            if kept > 0 {
+                                out.push(t!(
+                                    "保留 {kept} 条仍在封断的端点记录",
+                                    "kept {kept} endpoint record(s) whose rule is still installed"
+                                ));
+                            }
+                            if !s.opaque.is_empty() {
+                                let first = s.opaque[0].clone();
+                                let m = s.opaque.len();
+                                out.push(t!(
+                                    "{m} 条端点规则读不回条件，端点记录全部保留（如 {first}）",
+                                    "{m} endpoint rule(s) could not be read back, so every endpoint record stayed (for example {first})"
+                                ));
+                            }
+                        }
+                        // The filters are gone and the rows are not, which is a ledger that reports
+                        // blocks nobody installed: say so instead of letting the next window rewrite
+                        // the same answer.
+                        Err(e) => {
+                            let why = e.to_string();
+                            out.push(t!(
+                                "端点记录未能清理：{why}",
+                                "the endpoint records could not be pruned: {why}"
+                            ))
+                        }
                     }
                 }
                 Err(e) => out.push(t!("过滤器：{e}", "filters: {e}")),
@@ -1190,6 +1226,10 @@ impl Engine {
             .flat_map(|t| t.throttled.clone())
             .collect();
         let (saved, saved_blocked) = load_state();
+        // Images the ledger still names as blocked, folded the way a track key is. Their filters went
+        // with the sweep's whoever installed them, and an engine that never tracked the image has no
+        // row to hold the release in — this list is the only thing that says so.
+        let on_disk: HashSet<String> = saved_blocked.iter().map(|i| i.to_lowercase()).collect();
         for t in saved {
             // Instance, not number: a track holding the process that took our pid over must not
             // swallow the ledger row for the instance that exited, or its class stays at IDLE.
@@ -1266,22 +1306,20 @@ impl Engine {
             None => out.push("hosts: no %SystemRoot% hosts file".into()),
         }
         let mut lifted: Vec<String> = Vec::new();
+        let mut owed: usize = 0;
         for (image, t) in self.tracks.iter_mut() {
-            if !wfp && t.applied.needs_wfp() {
-                // Still blocked in the engine: the row has to keep saying so.
+            let blocked = t.applied.needs_wfp() || on_disk.contains(image.as_str());
+            let Some((applied, half)) = restore_outcome(wfp, blocked, !t.throttled.is_empty())
+            else {
                 continue;
-            }
-            let was_blocked = t.applied.needs_wfp();
-            t.applied = if t.throttled.is_empty() {
-                Action::None
-            } else {
-                Action::Throttle
             };
-            if was_blocked && t.applied == Action::Throttle {
+            t.applied = applied;
+            if half {
                 // The filters came off and one process did not, which is the same half-release
                 // `release_image` holds. Without it the next Block verdict installs the filters this
                 // button just removed, and the restore lasts as long as it takes to blink.
                 self.released_wfp.insert(image.clone());
+                owed += 1;
             }
             t.calm = self.cfg.release_windows;
             // Whatever came fully off goes on hold, or the next window scores the same image the
@@ -1290,7 +1328,19 @@ impl Engine {
                 lifted.push(image.clone());
             }
         }
-        let held_back = lifted.len();
+        // A held row can only ask for what is still installed, so a release that could not restore a
+        // throttle has to be said out loud: the button did remove the block, and the process is still
+        // sitting at IDLE with its undo on the ledger.
+        let mut rest: usize = 0;
+        if wfp {
+            for image in &on_disk {
+                if !self.tracks.contains_key(image.as_str()) && self.released.insert(image.clone())
+                {
+                    rest += 1;
+                }
+            }
+        }
+        let held_back = lifted.len() + rest;
         self.released.extend(lifted);
         if held_back > 0 {
             out.push(t!(
@@ -1298,15 +1348,20 @@ impl Engine {
                 "{held_back} image(s) stay released for this mode"
             ));
         }
+        if owed > 0 {
+            out.push(t!(
+                "{owed} 个镜像保持封断已解除，但其软限速仍未还原",
+                "{owed} image(s) stay unblocked with a soft limit still owed"
+            ));
+        }
         // A filter sweep removes every filter this program owns, whichever process installed it,
         // so the images recorded on disk are ours to clear too — leaving them there would report a
-        // block that no longer exists. The endpoint rows go with them for the same reason: the
-        // per-address filters came out of `block --domain`, and the sweep deleted them whoever
-        // pressed the button. A row read after the snapshot above is not in this set, so a pin
-        // installed during or after the sweep keeps its undo.
+        // block that no longer exists. The endpoint rows were settled beside the sweep itself, in
+        // [`sweep_pins`], against the rules the engine still holds rather than against a snapshot of
+        // the ledger: a rule reinstalled during the sweep came off with the older copy, and a rule
+        // installed after it is read back here and keeps its row.
         if wfp {
             self.own_images.extend(saved_blocked);
-            self.own_pins.extend(swept.iter().map(pin_token));
         }
         self.own_images.extend(self.tracks.keys().cloned());
         if hosts_clean {
@@ -1487,9 +1542,8 @@ impl Engine {
                 .collect(),
             hosts: self.sunk.iter().cloned().collect(),
             // The engine sinkholes by name and never resolves, so it writes no pin row of its own:
-            // `block --domain` owns those. What this run does say about them is in `own_pins` — an
-            // endpoint filter its sweep confirmed deleted retires its row, and a pin recorded after
-            // the sweep is not claimed, so it survives this flush.
+            // `block --domain` owns those, and a release settles them beside the sweep it came from
+            // (see [`sweep_pins`]) rather than carrying a claim through to this flush.
             pins: Vec::new(),
         };
         ours.throttled.sort_by_key(|t| t.pid);
@@ -1514,39 +1568,28 @@ impl Engine {
     /// else on disk stays. The whole merge runs inside the file's lock, so a CLI writer cannot
     /// lose its record between our read and our write.
     fn persist(&mut self, ours: &StateFile) -> anyhow::Result<()> {
-        // Two claims, because the two questions differ: `writing` is what this run is recording now,
-        // `own_pids` is what an earlier release settled without being able to write. A row matching
-        // neither belongs to another writer and stays untouched, so a CLI throttle recorded after
-        // our last window cannot be dropped between our read and our write.
-        let writing = ours.throttled.clone();
+        // `own_pids` is what an earlier release settled without being able to write: a row it entitles
+        // us to delete, and nothing else belongs to this run's releases. Our own live rows are a
+        // different question and are folded in below, so a CLI throttle recorded after our last window
+        // is neither dropped between our read and our write nor silently re-stamped.
         let claims = self.own_pids.clone();
         let images = &self.own_images;
         let hosts = &self.own_hosts;
-        let pins: HashSet<String> = self.own_pins.iter().cloned().collect();
-        let ours_pins = ours.pins.clone();
         let r = with_state(|st| {
-            st.throttled.retain(|t| {
-                // A claim only entitles this run to delete the row its release finished. If the
-                // process is throttled again — by us or by another writer holding the same class —
-                // the row is a live undo, not the tail of our old one.
-                !writing.iter().any(|w| w.same_claim(t)) && !claims.iter().any(|c| c.retires(t))
-            });
-            st.throttled.extend(ours.throttled.iter().copied());
-            st.throttled.sort_by_key(|t| (t.pid, t.created));
+            // A claim only entitles this run to delete the row its release finished. If the process is
+            // throttled again — by us or by another writer holding the same class — the row is a live
+            // undo, not the tail of our old one.
+            st.throttled
+                .retain(|t| !claims.iter().any(|c| c.retires(t)));
+            // Then this run's rows are layered on, not pasted over: a row the file holds under a claim
+            // this run never wrote describes an application somebody else made after our last read,
+            // and a flush that replaced it outright left that throttle with no owner.
+            st.throttled = fold_rows(&st.throttled, &ours.throttled);
             st.throttled
                 .dedup_by(|a, b| a.pid == b.pid && a.created == b.created);
             merge_keys(&mut st.blocked, &ours.blocked, images);
             merge_keys(&mut st.hosts, &ours.hosts, hosts);
-            merge_pins(&mut st.pins, &ours_pins, &pins);
         });
-        // A spent pin claim must not outlive the write that applied it. Image and host claims stay,
-        // because those say "this run released it, keep it released"; a pin claim only says "the row I
-        // read before the sweep is mine to delete". Held after that, it silently retires the *next*
-        // row for the same domain and endpoint — one another shell recorded for a filter this engine
-        // never deleted — and `unblock --domain` is left with no address to work from.
-        if r.is_ok() {
-            self.own_pins.clear();
-        }
         r
     }
 
@@ -1702,6 +1745,28 @@ fn wanted(released: bool, wfp_released: bool, verdict: Action, applied: Action) 
     } else {
         verdict
     }
+}
+
+/// What "Restore all" leaves on one image's row: `(applied, keep-the-WFP-half-released)`, or `None`
+/// when the row has to keep saying what it said before.
+///
+/// `blocked` is answered from the ledger as well as from the track, because the sweep deletes every
+/// filter this program owns whoever installed it: an image another run blocked has no row here, and
+/// nothing else would tell the next window that its filters are gone and the operator asked for them
+/// to stay gone. A soft limit the OS refused to give back is the reason the WFP half has to be held
+/// apart from the image: the row still shows the lever that is really installed, so the next release
+/// press can reach it, while the verdict that is still standing must not buy the block back.
+fn restore_outcome(wfp_gone: bool, blocked: bool, left_throttled: bool) -> Option<(Action, bool)> {
+    if !wfp_gone && blocked {
+        // Still blocked in the engine: the row has to keep saying so.
+        return None;
+    }
+    let applied = if left_throttled {
+        Action::Throttle
+    } else {
+        Action::None
+    };
+    Some((applied, blocked && left_throttled))
 }
 
 /// Everything a "Restore all" press has to keep down afterwards: the endpoints this process tracked,
@@ -1899,8 +1964,8 @@ fn apply(
                     power: true,
                     ..live
                 };
-                let pending = match record_throttled(std::slice::from_ref(&journal)) {
-                    Ok(rows) => rows.first().copied().unwrap_or(journal),
+                let (pending, prior) = match journal_throttled(&journal) {
+                    Ok(row) => row,
                     Err(e) => {
                         errs.push(format!(
                             "{}: its original class could not be recorded, so it was left alone: {e}",
@@ -1915,7 +1980,7 @@ fn apply(
                         // included. A refresh that fails still has the pending row on disk, so the
                         // priority is put back rather than held down by a record this run cannot finish.
                         if let Err(e) = record_throttled(std::slice::from_ref(&t)) {
-                            match throttle::set(t, false) {
+                            match throttle::set(rollback_row(&pending, &t, prior), false) {
                                 Ok(_) => {
                                     let _ = forget_throttled(std::slice::from_ref(&pending));
                                     errs.push(format!(
@@ -1941,14 +2006,23 @@ fn apply(
                     Err(e) => {
                         // Refused before it wrote anything, so the pending row is not the undo of a
                         // change. It comes back out — by its claim, which is this call's own, so the
-                        // delete cannot take the row of an application that started meanwhile.
-                        if let Err(re) = forget_throttled(std::slice::from_ref(&pending)) {
-                            errs.push(format!(
-                                "{}: {e} (and its pending record could not be cleared: {re})",
+                        // delete cannot take the row of an application that started meanwhile. But an
+                        // instance already on the ledger had its row folded into, not created: that
+                        // record names a throttle still running, and the journal only re-stamped it.
+                        // So the row goes back as the ledger held it, class and claim included, and a
+                        // release of the application that put it there can still spend it — provided
+                        // nobody answered between the journal and this refusal, which is what our own
+                        // claim on the row is there to prove.
+                        let undone = match prior {
+                            Some(p) => restore_throttled(&p, pending.claim),
+                            None => forget_throttled(std::slice::from_ref(&pending)),
+                        };
+                        match undone {
+                            Ok(()) => errs.push(e.to_string()),
+                            Err(re) => errs.push(format!(
+                                "{}: {e} (and its ledger row could not be put back: {re})",
                                 live.pid
-                            ));
-                        } else {
-                            errs.push(e.to_string());
+                            )),
                         }
                     }
                 }
@@ -1956,6 +2030,27 @@ fn apply(
             (!done.is_empty() || errs.is_empty(), errs.join("; "), done)
         }
         Action::None => (true, String::new(), throttled.to_vec()),
+    }
+}
+
+/// The row a rollback of a half-finished attempt has to put the process back against.
+///
+/// `written` is what this call's own write returned, and its class is the reading taken *before* it
+/// lowered the process — IDLE for an instance an earlier application had already throttled. Restoring
+/// to that leaves the process soft-limited and then reports the row spent, so the rollback is written
+/// against the ledger's row, which carries the class the first call found. The power lever is the
+/// union for the same reason: `set` only tries to clear a hint its record says is there, so a claim an
+/// earlier row carried would go un-cleared and the row retired with it — an obligation nobody
+/// mentioned and nothing left to release.
+fn rollback_row(
+    pending: &throttle::Target,
+    written: &throttle::Target,
+    prior: Option<throttle::Target>,
+) -> throttle::Target {
+    throttle::Target {
+        priority: pending.priority,
+        power: written.power || prior.is_some_and(|p| p.power),
+        ..*written
     }
 }
 
@@ -2084,11 +2179,6 @@ pub fn load_state() -> (Vec<throttle::Target>, Vec<String>) {
     (s.throttled, s.blocked)
 }
 
-/// Pins as the file recorded them, so a sweep that removed them can retire exactly those rows.
-pub fn load_pins() -> Vec<Pin> {
-    read().pins
-}
-
 /// What came back from the ledger path.
 enum Ledger {
     /// No file: nothing has been recorded yet, which is an empty ledger.
@@ -2155,12 +2245,6 @@ fn merge_keys(disk: &mut Vec<String>, ours: &[String], owned: &HashSet<String>) 
     disk.dedup();
 }
 
-/// The ledger key of one endpoint pin: its own record, not the address alone.
-///
-/// Two names can resolve to one CDN address, and the release of the first must leave the second's
-/// row standing, so a claim is always taken and checked per `(domain, ip, port, proto)`. The
-/// optional halves print as an empty field rather than `None`: a key is compared only with keys
-/// built the same way, and an unset port and port 0 must not read as the same rule.
 /// Whether two rows name the same endpoint: the whole tuple, both optional halves included. An
 /// unset port means "every port", which is a wider rule than any particular one, not the same rule
 /// with the port left blank.
@@ -2180,32 +2264,72 @@ fn retires_pin(released: &Pin, row: &Pin) -> bool {
     true
 }
 
-fn pin_key(p: &Pin) -> String {
-    let port = p.port.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
-    let proto = p.proto.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
-    format!("{}\u{1}{}\u{1}{port}\u{1}{proto}", p.domain, p.ip)
+/// The endpoint a pin row names, in the spelling a rule read off the engine arrives in. `None` is a
+/// row whose address is not an address at all: nothing installed from an `IpAddr` can be matched to
+/// it, so such a row is never the orphan a sweep is looking for.
+fn pin_endpoint(p: &Pin) -> Option<(String, Option<u16>, Option<u8>)> {
+    let ip = p.ip.parse::<IpAddr>().ok()?;
+    Some((ip.to_string(), p.port, p.proto))
 }
 
-/// The identity a retirement is checked against: the endpoint *and* the installation, so a row a
-/// reinstall rewrote after this run read it is not the row this run deleted.
-pub fn pin_token(p: &Pin) -> String {
-    format!("{}\u{1}{:x}", pin_key(p), p.claim)
-}
-
-/// Fold the pin records the same way [`merge_keys`] folds a name list: rows this run confirmed
-/// deleted come out, rows it recorded go in, and anything another writer added since stays.
-fn merge_pins(disk: &mut Vec<Pin>, ours: &[Pin], owned: &HashSet<String>) {
-    disk.retain(|p| !owned.contains(&pin_token(p)));
-    for p in ours {
-        if !disk.iter().any(|x| pin_key(x) == pin_key(p)) {
-            disk.push(p.clone());
-        }
+/// The pin rows a completed filter sweep leaves in the ledger.
+///
+/// The sweep deletes every rule this program owns, whichever shell installed it, so what may come out
+/// is exactly what the engine no longer holds: a rule reinstalled between the sweep's read of the
+/// ledger and its walk of the store came off with the older copy, and the row kept for it would sit as
+/// the owner of an address nothing cuts any more — the next domain to pin that endpoint would defer to
+/// it and leave its own filter installed. A row whose endpoint the store still holds is the undo of a
+/// rule this sweep never saw, and stays. `opaque` counts our endpoint rules whose conditions could not
+/// be read back: with one of those on the machine every row might name it, so no row is proven
+/// orphaned and none comes out.
+fn pins_after_sweep(
+    rows: &[Pin],
+    installed: &HashSet<(String, Option<u16>, Option<u8>)>,
+    opaque: usize,
+) -> Vec<Pin> {
+    if opaque > 0 {
+        return rows.to_vec();
     }
-    disk.sort_by_key(pin_key);
-    disk.dedup_by(|a, b| pin_key(a) == pin_key(b));
+    rows.iter()
+        .filter(|p| match pin_endpoint(p) {
+            Some(k) => installed.contains(&k),
+            None => true,
+        })
+        .cloned()
+        .collect()
 }
 
-/// Merge freshly throttled pids into the on-disk record, so a later `unblock-all` from a
+/// What a filter sweep did to the endpoint records.
+pub struct PinSweep {
+    /// Rows whose filter the store no longer holds.
+    pub retired: usize,
+    /// Rows whose filter is still installed, so their undo survives.
+    pub kept: usize,
+    /// Endpoint rules that could not be matched to an address, which is why nothing was retired.
+    pub opaque: Vec<String>,
+}
+
+/// Retire the endpoint records a filter sweep orphaned, answering to the store rather than to a list
+/// read before the sweep.
+///
+/// The engine is walked *inside* the ledger's lock: `record_block` installs its filter before it can
+/// take that lock to write the row, so every row in the file describes a rule the enumeration under
+/// the same lock sees. A record cannot be retired here as orphaned while its filter is living.
+pub fn sweep_pins(guard: &Guard) -> anyhow::Result<PinSweep> {
+    with_state(|st| {
+        let live = guard.live_pins()?;
+        let kept = pins_after_sweep(&st.pins, &live.installed, live.opaque.len());
+        let out = PinSweep {
+            retired: st.pins.len() - kept.len(),
+            kept: kept.len(),
+            opaque: live.opaque,
+        };
+        st.pins = kept;
+        Ok(out)
+    })?
+}
+
+/// Fold freshly throttled pids into the on-disk record, so a later `unblock-all` from a
 /// different shell restores the exact priority class rather than assuming NORMAL.
 ///
 /// The rows come back as the ledger now holds them, which is the caller's only chance to agree: a
@@ -2218,19 +2342,100 @@ pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<Vec<thro
     with_state(|st| {
         let mut out = Vec::with_capacity(targets.len());
         for t in targets {
-            match st.throttled.iter_mut().find(|x| x.same_claim(t)) {
-                Some(x) => {
-                    *x = merge_record(*x, *t);
-                    out.push(*x);
-                }
-                None => {
-                    st.throttled.push(*t);
-                    out.push(*t);
-                }
-            }
+            out.push(fold_row(&mut st.throttled, *t).0);
         }
         out
     })
+}
+
+/// Fold one row into a throttle list, replacing the row standing for the same instance, and answer
+/// with `(what the list holds now, what it held before)`.
+///
+/// The second half exists for the writer that has to be able to take its word back: a journal written
+/// before the process is touched re-stamps an older row with this call's claim, and if the call then
+/// changes nothing, the record has to go back to the application that did.
+fn fold_row(
+    rows: &mut Vec<throttle::Target>,
+    t: throttle::Target,
+) -> (throttle::Target, Option<throttle::Target>) {
+    match rows.iter_mut().position(|x| x.same_claim(&t)) {
+        Some(i) => {
+            let prior = rows[i];
+            rows[i] = merge_record(prior, t);
+            (rows[i], Some(prior))
+        }
+        None => {
+            rows.push(t);
+            (t, None)
+        }
+    }
+}
+
+/// Put a row back exactly as the ledger held it, claim included: the undo of [`fold_row`]'s takeover.
+///
+/// Ours to take back only while the row still carries our stamp. The write this undoes takes a
+/// syscall, and the file does not stand still for it: a release that spent the row in between has
+/// already raised the process again, and an application that re-throttled it in between owns the
+/// record now. Writing the old row over either would resurrect an undo nobody owes — or hand a live
+/// throttle to a claim no process remembers issuing, which is a release nobody can make.
+fn restore_row(rows: &mut [throttle::Target], prior: throttle::Target, ours: u64) {
+    if let Some(i) = rows
+        .iter()
+        .position(|x| x.same_claim(&prior) && x.claim == ours)
+    {
+        rows[i] = prior;
+    }
+}
+
+/// Layer this run's rows onto the ledger's, one instance at a time.
+///
+/// Deleting a row and appending ours — which is what a retain-then-extend does — hands it to a claim
+/// this run wrote *before* the file was last touched. A writer that re-throttled the same instance
+/// since then stamped that row with its own act, and ours is stale by exactly that application: the
+/// swap erases its claim and any lever its record carries, and the release that act owes can no
+/// longer prove the row is its own. So the file's claim stands wherever it names an act this run did
+/// not write, and only the two records' obligations merge.
+fn fold_rows(disk: &[throttle::Target], ours: &[throttle::Target]) -> Vec<throttle::Target> {
+    let mut out: Vec<throttle::Target> = disk.to_vec();
+    for w in ours {
+        match out.iter_mut().position(|x| x.same_claim(w)) {
+            Some(i) => out[i] = superpose(&out[i], w),
+            None => out.push(*w),
+        }
+    }
+    out.sort_by_key(|t| (t.pid, t.created));
+    out
+}
+
+/// [`merge_record`] with the claim left where it belongs: ours, unless the file already carries a
+/// different one, which can only have been stamped after this run last read it.
+fn superpose(disk: &throttle::Target, ours: &throttle::Target) -> throttle::Target {
+    let mut m = merge_record(*disk, *ours);
+    if disk.claim != 0 && disk.claim != ours.claim {
+        m.claim = disk.claim;
+    }
+    m
+}
+
+/// Journal one pending soft limit, answering with the row the ledger holds and the row it held before.
+///
+/// [`apply`] needs both halves: the new row is the undo a run that dies mid-write leaves behind, and
+/// the old one is what a refused write has to put back rather than delete. A second application onto
+/// an already-throttled instance folds into the first one's record, so the row is not ours alone to
+/// take out again — the class in it may be the only proof that a process the *earlier* call lowered
+/// still needs raising.
+fn journal_throttled(
+    t: &throttle::Target,
+) -> anyhow::Result<(throttle::Target, Option<throttle::Target>)> {
+    let t = *t;
+    with_state(|st| fold_row(&mut st.throttled, t))
+}
+
+/// Write a row back verbatim, undoing the fold a refused attempt left on it. `ours` is the claim that
+/// attempt stamped, which is what makes the row still ours to take back.
+fn restore_throttled(t: &throttle::Target, ours: u64) -> anyhow::Result<()> {
+    let t = *t;
+    with_state(|st| restore_row(&mut st.throttled, t, ours))
 }
 
 /// Fold the rows the ledger kept back into the track, which is what every later flush writes. A track
@@ -2274,7 +2479,17 @@ fn merge_record(old: throttle::Target, new: throttle::Target) -> throttle::Targe
         } else {
             new.priority
         },
-        power: old.power || new.power,
+        // The lever follows the act. Two rows carrying the same claim are one application of the
+        // limit, and the later of them is the reading that says whether the power request actually
+        // landed — so the speculative `power: true` a pre-write journal writes is *finalised* rather
+        // than remembered, and a desktop that refused the hint is not left owing a release forever.
+        // Different claims are different applications, and a lever whichever of them landed is still
+        // set on the process, so there the union stands.
+        power: if new.claim != 0 && new.claim == old.claim {
+            new.power
+        } else {
+            old.power || new.power
+        },
         // The row belongs to whoever acted last. Its contents stay the union of both obligations,
         // and its claim says which release is entitled to delete it.
         claim: if new.claim != 0 { new.claim } else { old.claim },
@@ -2479,8 +2694,9 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_rows, earns_block, endpoints_to_cut, handover_owned, merge_record, owes_catch_up,
-        released_hosts, retires_pin, wanted, Seen,
+        adopt_rows, earns_block, endpoints_to_cut, fold_row, fold_rows, handover_owned,
+        merge_record, owes_catch_up, released_hosts, restore_outcome, restore_row, retires_pin,
+        rollback_row, wanted, Seen,
     };
     use crate::enforce::throttle;
     use crate::score::Action;
@@ -2824,6 +3040,58 @@ mod tests {
         );
     }
 
+    /// "Restore all" deletes the filters and, when a soft limit refuses to come back, holds that half
+    /// of itself: the row has to keep the throttle the release still owes, and the verdict that is
+    /// still standing must not buy back the filters the button removed. A press whose sweep failed is
+    /// the opposite — the row keeps claiming a block that is still dropping traffic, so nothing about
+    /// it is held.
+    #[test]
+    fn a_restore_all_that_cannot_restore_a_throttle_keeps_the_block_released() {
+        // Filters gone, one instance still at IDLE: the half-release `release_image` gives.
+        assert_eq!(
+            restore_outcome(true, true, true),
+            Some((Action::Throttle, true))
+        );
+        // And with the throttle restored too, the image came fully off: no half, no WFP hold.
+        assert_eq!(
+            restore_outcome(true, true, false),
+            Some((Action::None, false))
+        );
+        // An owed soft limit with no filter behind it is not a half-release of anything.
+        assert_eq!(
+            restore_outcome(true, false, true),
+            Some((Action::Throttle, false))
+        );
+        // The sweep could not finish: the row keeps saying it is blocked, and the hold that would
+        // follow would hide a live filter behind a released one.
+        assert_eq!(restore_outcome(false, true, true), None);
+        assert_eq!(restore_outcome(false, true, false), None);
+        // Nothing of ours was in the engine, so a failed sweep changes this row not at all.
+        assert_eq!(
+            restore_outcome(false, false, true),
+            Some((Action::Throttle, false))
+        );
+        // The consequence the hold exists for: capped at what is installed, so no filter returns and
+        // the row still offers the release of the throttle.
+        assert_eq!(
+            wanted(false, true, Action::Block, Action::Throttle),
+            Action::Throttle
+        );
+        assert!(
+            !owes_catch_up(
+                true,
+                Action::Throttle,
+                Action::Throttle,
+                &[row(7, 111)],
+                &[Seen {
+                    pid: 9,
+                    created: 333
+                }]
+            ),
+            "a held row was owed a fresh throttle for a process this run never touched"
+        );
+    }
+
     fn pin(domain: &str, ip: &str, port: Option<u16>) -> super::Pin {
         super::Pin {
             domain: domain.into(),
@@ -2964,6 +3232,79 @@ mod tests {
         );
     }
 
+    /// A filter sweep removes every rule this program owns, whichever shell installed it. The rows it
+    /// may retire are therefore the ones the engine no longer holds — including a rule reinstalled
+    /// between the sweep's read of the ledger and its walk of the store, whose row would otherwise stay
+    /// behind as the owner of an address nothing cuts any more.
+    #[test]
+    fn a_sweep_retires_the_orphans_and_keeps_the_live_rows() {
+        let live = pin("a.cdn", "203.0.113.7", Some(443));
+        let gone = pin("b.cdn", "198.51.100.9", None);
+        let installed: HashSet<(String, Option<u16>, Option<u8>)> =
+            [("203.0.113.7".to_string(), Some(443), Some(6))]
+                .into_iter()
+                .collect();
+        let kept = super::pins_after_sweep(&[live.clone(), gone], &installed, 0);
+        assert_eq!(
+            kept,
+            vec![live],
+            "the retired set was not the set the store showed gone"
+        );
+    }
+
+    /// One endpoint, two names, one rule: the sweep deleted the address, so both records describe
+    /// nothing. Keeping either would make it the owner a later release defers to.
+    #[test]
+    fn a_sweep_clears_every_name_pinned_to_an_orphaned_endpoint() {
+        let installed: HashSet<(String, Option<u16>, Option<u8>)> = HashSet::new();
+        let rows = vec![
+            pin("a.cdn", "1.2.3.4", Some(443)),
+            pin("b.cdn", "1.2.3.4", Some(443)),
+        ];
+        assert!(
+            super::pins_after_sweep(&rows, &installed, 0).is_empty(),
+            "a row survived the sweep of the only filter it named"
+        );
+    }
+
+    /// An endpoint rule whose conditions cannot be read back cannot be matched to a row, so no row is
+    /// proven orphaned. Retiring by absence here is how a release loses the record of a filter that is
+    /// still cutting traffic.
+    #[test]
+    fn a_sweep_that_cannot_name_every_rule_retires_nothing() {
+        let installed: HashSet<(String, Option<u16>, Option<u8>)> = HashSet::new();
+        let rows = vec![pin("a.cdn", "1.2.3.4", Some(443))];
+        assert_eq!(
+            super::pins_after_sweep(&rows, &installed, 1),
+            rows,
+            "an unreadable rule let every row be read as orphaned"
+        );
+    }
+
+    /// The address is compared in the spelling both sides get from the same parser, so a row written
+    /// with a different case or a longer zero run still names the rule the engine holds. A row whose
+    /// address is not an address at all matches nothing installed, and stays.
+    #[test]
+    fn a_row_is_matched_to_its_rule_by_the_canonical_address() {
+        let installed: HashSet<(String, Option<u16>, Option<u8>)> =
+            [("2001:db8::1".to_string(), None, Some(6))]
+                .into_iter()
+                .collect();
+        let kept = super::pins_after_sweep(
+            &[
+                pin("a.cdn", "2001:DB8::1", None),
+                pin("b.cdn", "not-an-ip", None),
+            ],
+            &installed,
+            0,
+        );
+        assert_eq!(
+            kept.iter().map(|p| p.domain.clone()).collect::<Vec<_>>(),
+            vec!["a.cdn", "b.cdn"],
+            "a live rule was orphaned by its spelling, or a row nobody can match was dropped: {kept:?}"
+        );
+    }
+
     /// Two releases of two names sharing one endpoint can each read the other's row as the live claim,
     /// skip the filter, and then retire their own row. Outside the ledger both answers are correct; at
     /// commit, whichever transaction lands second finds an endpoint nobody owns any more and keeps its
@@ -3064,6 +3405,219 @@ mod tests {
             "the row stayed owed to a release that completed"
         );
         assert_eq!(merge_record(row(7, 111), blind).claim, 0);
+    }
+
+    /// The journal says "a soft limit is about to be set on this instance" before the process is
+    /// touched, and the refresh after the write is the half that says whether the power request
+    /// actually landed. Two rows carrying one claim are one application, so the refresh finalises the
+    /// speculative flag instead of adding to it: left as a union, a desktop that refused the hint keeps
+    /// a record of a lever nobody set, and the release that spends it reports undoing one.
+    #[test]
+    fn the_journaled_power_flag_is_finalised_when_no_request_landed() {
+        let journal = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xA,
+        };
+        let written = throttle::Target {
+            power: false,
+            ..journal
+        };
+        let m = merge_record(journal, written);
+        assert!(!m.power, "a power request that never landed stayed owed");
+        assert_eq!(m.claim, 0xA);
+        assert_eq!(
+            m.priority, 0x20,
+            "the finalising row lost the class the journal saved"
+        );
+        // The way round: a hint that did land is not dropped by a row that read the process first.
+        assert!(merge_record(written, journal).power);
+        // Two acts are not one: a claim this is not the row's last word under, and a lever either of
+        // them landed is still set on the process.
+        let earlier = throttle::Target {
+            power: true,
+            claim: 0x9,
+            ..journal
+        };
+        assert!(merge_record(earlier, written).power);
+        assert!(merge_record(written, earlier).power);
+    }
+
+    /// A flush writes the rows this run holds, and the file may have moved underneath it: another
+    /// shell can throttle the same instance again and stamp its own act on the row. A track still
+    /// carrying the older claim may not take that stamp back out — the release the newer application
+    /// owes is spent by its claim and by nothing else, so a re-stamped row is an undo whose owner has
+    /// gone, with the class in it surviving as nobody's business.
+    #[test]
+    fn a_stale_track_cannot_restamp_a_newer_throttle_claim() {
+        let ours = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x40,
+            power: false,
+            claim: 0xA,
+        };
+        let newer = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xB,
+        };
+        let merged = fold_rows(std::slice::from_ref(&newer), std::slice::from_ref(&ours));
+        assert_eq!(merged.len(), 1, "one instance took two rows");
+        assert_eq!(
+            merged[0].claim, 0xB,
+            "the flush re-stamped a row it did not write last"
+        );
+        assert_eq!(
+            merged[0].priority, 0x20,
+            "the class the ledger saved was replaced"
+        );
+        assert!(
+            merged[0].power,
+            "a lever the newer record carries was dropped"
+        );
+
+        // Our own row is still ours to write: the file holds the claim we gave it.
+        let same = fold_rows(std::slice::from_ref(&ours), std::slice::from_ref(&ours));
+        assert_eq!(same.len(), 1);
+        assert_eq!(same[0].claim, 0xA);
+        // A row nobody stamped gains its claim from us, and an instance the file never held is added.
+        let blind = throttle::Target {
+            claim: 0,
+            ..row(8, 222)
+        };
+        let ours8 = throttle::Target {
+            claim: 0xC,
+            ..row(8, 222)
+        };
+        assert_eq!(
+            fold_rows(&[blind], &[ours8])[0].claim,
+            0xC,
+            "an unstamped row was left with no owner either"
+        );
+        assert_eq!(fold_rows(&[], std::slice::from_ref(&ours)).len(), 1);
+        // Two lifetimes of one number stay two rows.
+        assert_eq!(fold_rows(&[row(7, 111)], &[row(7, 999)]).len(), 2);
+    }
+
+    /// The row a journal folds into is not the journal's to delete. `record_throttled` re-stamps an
+    /// existing record with this call's claim — that is how the write that follows gets an owner — and
+    /// if the call is then refused without touching the process, the row has to go back exactly as it
+    /// stood. Taking it out instead strands the instance the *earlier* application lowered, with the
+    /// only copy of its original class gone from the file. The undo is written only where our own claim
+    /// still stands, since that is the one row this call can prove it re-stamped.
+    #[test]
+    fn a_refused_second_throttle_leaves_the_row_that_was_already_there() {
+        let first = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xA,
+        };
+        let journal = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x40,
+            power: true,
+            claim: 0xB,
+        };
+        let mut rows = vec![first];
+        let (pending, prior) = fold_row(&mut rows, journal);
+        assert_eq!(prior, Some(first), "the fold did not say what it replaced");
+        assert_eq!(rows, vec![pending]);
+        assert_eq!(
+            pending.priority, 0x20,
+            "the fold overwrote the class the first call found"
+        );
+        assert_eq!(pending.claim, 0xB, "the journal could not name its own act");
+        restore_row(&mut rows, first, pending.claim);
+        assert_eq!(
+            rows,
+            vec![first],
+            "the refused attempt left its stamp behind"
+        );
+
+        // And ours only while the row still says so. A release that spent the row during the write has
+        // already raised the process again, so writing the record back would promise an undo of
+        // something already done...
+        rows.clear();
+        restore_row(&mut rows, first, 0xB);
+        assert!(rows.is_empty(), "a spent row was brought back to life");
+        // ...and a re-throttle that stamped it meanwhile owns a limit we never set.
+        let elsewhere = throttle::Target {
+            claim: 0xD,
+            priority: 0x0000_4000,
+            ..first
+        };
+        rows = vec![elsewhere];
+        restore_row(&mut rows, first, 0xB);
+        assert_eq!(rows, vec![elsewhere], "the undo spent somebody else's act");
+
+        // An instance nobody had recorded is ours alone to take back out: `prior` says there was
+        // nothing there, and a row left standing for a write that never happened would be a throttle
+        // the file claims and no process has.
+        let fresh = throttle::Target {
+            pid: 8,
+            created: 222,
+            priority: 0x20,
+            power: true,
+            claim: 0xC,
+        };
+        let mut none: Vec<throttle::Target> = Vec::new();
+        assert_eq!(fold_row(&mut none, fresh), (fresh, None));
+        assert_eq!(none, vec![fresh]);
+    }
+
+    /// When the refresh of a row that landed fails, the attempt is rolled back. The rollback cannot be
+    /// written against the row this call returned: its class is the reading taken *before* the write
+    /// lowered the process, which for an instance an earlier application had already throttled is
+    /// IDLE. Restoring to that leaves the process soft-limited, and the row retired afterwards is the
+    /// only record that ever named the class it came from.
+    #[test]
+    fn a_rollback_puts_back_the_class_the_ledger_held() {
+        let first = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xA,
+        };
+        let journal = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x40,
+            power: true,
+            claim: 0xB,
+        };
+        let mut rows = vec![first];
+        let (pending, prior) = fold_row(&mut rows, journal);
+        // This call read the process already sitting at IDLE, and its own power request was refused.
+        let written = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x40,
+            power: false,
+            claim: 0xB,
+        };
+        let back = rollback_row(&pending, &written, prior);
+        assert_eq!(
+            back.priority, 0x20,
+            "the rollback named the class this call read, not the one the ledger owed"
+        );
+        assert!(
+            back.power,
+            "a hint the earlier row carried was rolled back as if this call had never owed it"
+        );
+        assert_eq!(back.claim, 0xB);
+        // With nothing recorded before, the journal row is the whole story and the rollback is the
+        // restore this call itself needs.
+        let alone = rollback_row(&journal, &written, None);
+        assert_eq!((alone.priority, alone.power), (0x40, false));
     }
 
     /// A hold is the operator's press over an image, and it stands until something is re-applied.

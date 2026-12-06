@@ -486,9 +486,15 @@ fn set_as(t: Target, on: bool, now: Instance) -> anyhow::Result<Target> {
 ///
 /// Every release reads the ledger first, because the record is what names the class to put back. When
 /// a state write failed and its rollback restored the class but could not clear the power hint, the
-/// leftover is named nowhere: `throttle --off --pid N` reloads an empty ledger, has no class to
-/// restore, and the one lever still owed goes unreachable — while the operator is told to restore a
-/// priority class that is already correct. Clearing that request needs no class at all.
+/// leftover is named nowhere: `throttle --off --pid N` reloads an empty ledger, has no class to restore,
+/// and the one lever still owed goes unreachable — while the operator is told to restore a priority class
+/// that is already correct. Clearing that request needs no class at all, which is why `--force-power`
+/// offers it.
+///
+/// The record it lacks is also the record that would prove the request was ours. Nothing in the kernel
+/// says which process asked for a power-throttle hint, so the caller decides: a pid with no row at all is
+/// only offered here on an explicit operator override, and an instance stamp is not that override — it
+/// proves which process stands on the number, not who throttled it.
 ///
 /// So this is offered only for the half of the job that is verifiably finished: the process must
 /// answer, must still be the stamped instance, and must not be sitting at the class this tool leaves

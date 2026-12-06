@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -619,6 +620,47 @@ impl Sweep {
     }
 }
 
+/// Which of the two image policies a stored filter name belongs to, or `None` for a rule an image
+/// release is not about. An endpoint block names a peer rather than an image, and neither of these
+/// prefixes is a literal prefix of the other spelling.
+fn own_family(name: &str) -> Option<&'static str> {
+    if name.starts_with(REMOTE_PREFIX) {
+        // An endpoint rule opens with the block prefix as its first two words — `pcdn-guard: block
+        // remote 203.0.113.9` — and names a peer, never an image. Left in the sweep it would add a
+        // foreign string to one image's candidates, which is at best noise and at worst a tail that
+        // happens to end the same way.
+        return None;
+    }
+    [APP_PREFIX, UDP_PREFIX]
+        .into_iter()
+        .find(|p| name.starts_with(p))
+}
+
+/// Every image identity an enumerated filter list carries, with the family it was filed under. The
+/// families are kept apart because a release lifts one policy and leaves the other in place; they are
+/// read together because which volume the image was meant on is one question that both answer to.
+fn image_ids(listed: &[FilterInfo]) -> Vec<(&str, GUID, &'static str)> {
+    listed
+        .iter()
+        .filter_map(|f| {
+            let fam = own_family(&f.name)?;
+            name_identity(&f.name, fam).map(|id| (id, f.key, fam))
+        })
+        .collect()
+}
+
+/// The release refuses rather than guessing which disk the operator meant. Raised before anything is
+/// deleted, so a refusal leaves both volumes' rules exactly where they were.
+fn volume_ambiguity(image: &str, vols: &[String]) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{}",
+        t!(
+            "未能释放 {image} 的过滤器：该盘符当前无法解析为设备路径，而同一相对路径同时装在 {vols:?} 上。无法判断哪一份是你指的镜像，本次未删除任何规则；请接回该磁盘后重试，或用 unblock-all",
+            "could not release the filters for {image}: its drive does not resolve to a device path, and the same relative path is installed on {vols:?}. Nothing says which copy was meant, so no rule was removed; reconnect the drive and release again, or use unblock-all"
+        )
+    )
+}
+
 /// Classify the identities one release enumerated. Pure over the names so the volume rule — the
 /// part that decides between lifting the operator's block and lifting another disk's — can be
 /// tested without an engine handle, an elevated process, or a drive that has to be unplugged on cue.
@@ -960,6 +1002,27 @@ pub struct FilterInfo {
     pub layer: GUID,
 }
 
+/// Which endpoint rules the engine holds at the moment it is asked.
+///
+/// Keyed the way a ledger row is — the address, the port, the protocol — so a release can compare
+/// its records against the store instead of against a list it read before the sweep.
+#[derive(Debug, Default)]
+pub struct LivePins {
+    /// `(canonical address, port, protocol)` for every endpoint block this program owns.
+    pub installed: HashSet<(String, Option<u16>, Option<u8>)>,
+    /// Our endpoint rules whose conditions cannot be read back: a subnet, a `NOT_EQUAL`, a filter
+    /// with no remote address in it at all. A row cannot be matched to one of these, so a release
+    /// that sees a non-zero list has proven nothing about which records it orphaned.
+    pub opaque: Vec<String>,
+}
+
+/// One endpoint rule as the store holds it: the triple a pin row names, or the display name of a
+/// rule this build cannot reduce to one.
+enum EndpointRule {
+    Pinned(IpAddr, Option<u16>, Option<u8>),
+    Opaque(String),
+}
+
 impl Guard {
     /// Requires elevation: WFP objects are admin-only.
     pub fn open() -> anyhow::Result<Self> {
@@ -1267,9 +1330,11 @@ impl Guard {
     /// delete nothing and report success. The filters carry their own identity, so match on that —
     /// against the resolved device path when `path` names one, because a drive-relative tail is
     /// shared by every volume that holds the same relative path. When the mapping is dead the tail
-    /// sweep is bounded by [`Sweep::plan`]: candidates on two volumes stop the release instead of
-    /// letting one image's release unblock another disk, and the seeds are held back with them,
-    /// because a legacy basename key says nothing about a volume either. Only *ambiguous* candidates
+    /// sweep is bounded by [`Sweep::plan`], run over both image families together so a full block on
+    /// one drive cannot be lifted by a release aimed at a datagram cut on another: candidates on two
+    /// volumes stop the release instead of letting one image's release unblock another disk, and the
+    /// seeds are held back with them, because a legacy basename key says nothing about a volume
+    /// either. Only *ambiguous* candidates
     /// that survive — a tail under a multi-segment device — get the separate "could not be located"
     /// report instead of a silent zero. With no candidates at all, 0 is the truth:
     /// `block_app`/`block_udp` only ever install when the mapping works, so a filter we own for this
@@ -1285,29 +1350,24 @@ impl Guard {
         let tail = image_tail(image);
         let base = image.rsplit(['\\', '/']).next().unwrap_or(image);
         self.transact(|| {
-            let seen: Vec<(String, GUID)> = self
-                .list()?
+            // Both image families at once, because "which volume did this image mean?" is one
+            // question. Asked per family, a full block on one drive and a datagram cut for the same
+            // relative path on another are two sweeps that each see one candidate on one volume, and
+            // an operator lifting one image unblocks the other disk. The refusal therefore reads every
+            // name this program owns for the image; the deletion stays with the family asked for.
+            let listed = self.list()?;
+            let seen = image_ids(&listed);
+            let all: Vec<(&str, GUID)> = seen.iter().map(|(id, k, _)| (*id, *k)).collect();
+            let mine: Vec<(&str, GUID)> = seen
                 .iter()
-                .filter_map(|f| name_identity(&f.name, prefix).map(|id| (id.to_string(), f.key)))
+                .filter(|(_, _, f)| *f == prefix)
+                .map(|(id, k, _)| (*id, *k))
                 .collect();
-            let removed = match sweep_ids(
-                seen.iter().map(|(id, k)| (id.as_str(), *k)),
-                &tail,
-                base,
-                path,
-            )
-            .plan()
-            {
-                Plan::Volumes(vols) => {
-                    anyhow::bail!(
-                        "{}",
-                        t!(
-                            "未能释放 {image} 的过滤器：该盘符当前无法解析为设备路径，而同一相对路径同时装在 {vols:?} 上。无法判断哪一份是你指的镜像，本次未删除任何规则；请接回该磁盘后重试，或用 unblock-all",
-                            "could not release the filters for {image}: its drive does not resolve to a device path, and the same relative path is installed on {vols:?}. Nothing says which copy was meant, so no rule was removed; reconnect the drive and release again, or use unblock-all"
-                        )
-                    );
-                }
-                Plan::Delete { keys: ours, vague } => {
+            let removed = match (
+                sweep_ids(all.iter().copied(), &tail, base, path).plan(),
+                sweep_ids(mine.iter().copied(), &tail, base, path).plan(),
+            ) {
+                (Plan::Delete { .. }, Plan::Delete { keys: ours, vague }) => {
                     let mut keys: Vec<GUID> = seeds.iter().map(|(s, _)| key_of(s)).collect();
                     keys.extend(ours);
                     let removed = self.delete_keys(&keys)?;
@@ -1321,6 +1381,12 @@ impl Guard {
                         );
                     }
                     removed
+                }
+                // Either sweep refusing stops the release. The union one is what sees another disk's
+                // copy through the family this call was not asked about; the per-family one still
+                // covers a tail only this family carries.
+                (Plan::Volumes(vols), _) | (_, Plan::Volumes(vols)) => {
+                    return Err(volume_ambiguity(image, &vols))
                 }
             };
             Ok(removed)
@@ -1792,6 +1858,54 @@ impl Guard {
         })
     }
 
+    /// Which endpoint rules the engine holds right now, read from their conditions.
+    ///
+    /// A release that clears its pin records has to ask the store which addresses are still cut
+    /// rather than trust a list read before the sweep: in between, another shell can install one
+    /// again, and a row retired for a filter that is living leaves `unblock --domain` with no address
+    /// for a rule still dropping traffic. The conditions are the authority, not the display name —
+    /// the first build wrote `pcdn-guard: block remote 1.2.3.4:80` for a rule that could be any
+    /// protocol, and this build writes the same address with a protocol named, so a label cannot say
+    /// which endpoint the other one cut. What it can say, read back as a triple, is matched against
+    /// the rows here; what it cannot, it reports as `opaque`.
+    pub fn live_pins(&self) -> anyhow::Result<LivePins> {
+        let rules = self.enum_owned(|f| {
+            let name = from_pwstr(f.displayData.name);
+            // Foreign rules and this program's own app blocks, datagram cuts and exemptions are all
+            // out of scope: a pin row only ever describes an independent endpoint block.
+            if !name.starts_with(REMOTE_PREFIX) || f.action.r#type != FWP_ACTION_BLOCK {
+                return None;
+            }
+            if f.filterCondition.is_null() {
+                return Some(EndpointRule::Opaque(name));
+            }
+            // Engine-owned memory, read inside the page callback like every other field this file
+            // copies out; `remote_fields` clones what it keeps.
+            let conds = unsafe {
+                std::slice::from_raw_parts(f.filterCondition, f.numFilterConditions as usize)
+            };
+            Some(match remote_fields(&name, true, conds) {
+                Some(r) => EndpointRule::Pinned(r.addr, r.port, r.proto),
+                None => EndpointRule::Opaque(name),
+            })
+        })?;
+        let mut out = LivePins::default();
+        for r in rules {
+            match r {
+                // `IpAddr::to_string` is the canonical spelling, which is what a row recorded from a
+                // resolved answer already carries; a row written any other way simply fails to match
+                // and keeps its undo, the safe direction for a release.
+                EndpointRule::Pinned(ip, port, proto) => {
+                    out.installed.insert((ip.to_string(), port, proto));
+                }
+                EndpointRule::Opaque(name) => out.opaque.push(name),
+            }
+        }
+        out.opaque.sort();
+        out.opaque.dedup();
+        Ok(out)
+    }
+
     /// The kill-switch: delete everything we own, nothing else.
     ///
     /// Deliberately *not* one transaction. A filter the engine refuses to remove — held by a live
@@ -2013,6 +2127,16 @@ mod tests {
         (id.to_string(), key_of(&format!("{prefix}{id}")))
     }
 
+    /// One enumerated filter, as the sweep sees it: a display name and the key the engine would
+    /// delete. `seed` only has to make the keys distinct from each other.
+    fn named(name: impl Into<String>, seed: &str) -> FilterInfo {
+        FilterInfo {
+            key: key_of(seed),
+            name: name.into(),
+            layer: GUID::zeroed(),
+        }
+    }
+
     /// I7: a disconnected drive turns the tail sweep into the only evidence there is, and one tail
     /// fits every volume that holds the same relative path. Two volumes means the release cannot say
     /// which copy the operator named, so it deletes nothing at all — including the seeded keys,
@@ -2081,6 +2205,68 @@ mod tests {
             matches!(live.plan(), Plan::Delete { keys, vague: 1 } if keys.len() == 1),
             "a live mapping must not sweep by suffix"
         );
+    }
+
+    /// A stored name answers to two different questions at once: which policy it is (so a release of
+    /// the datagram cut leaves a full block standing) and whose disk it names (so one image's release
+    /// cannot lift another volume). `image_ids` keeps both answers attached to the identity.
+    #[test]
+    fn an_endpoint_rule_never_joins_an_image_release() {
+        let id = "\\device\\harddiskvolume1\\apps\\node.exe";
+        let listed = vec![
+            named(format!("{APP_PREFIX}{id} v4-connect"), "block"),
+            named(format!("{UDP_PREFIX}{id} v4-udp-connect"), "cut"),
+            named(format!("{REMOTE_PREFIX}203.0.113.9"), "remote"),
+            named("Somebody else\\node.exe", "foreign"),
+        ];
+        let seen = image_ids(&listed);
+        assert_eq!(
+            seen.len(),
+            2,
+            "a rule that is not this image's joined the sweep"
+        );
+        assert!(
+            seen.iter().all(|(i, _, _)| *i == id),
+            "a layer tag or a keep tag was left inside the identity"
+        );
+        assert_eq!(seen.iter().filter(|(_, _, f)| *f == APP_PREFIX).count(), 1);
+        assert_eq!(seen.iter().filter(|(_, _, f)| *f == UDP_PREFIX).count(), 1);
+    }
+
+    /// The two families used to answer the volume question separately, and each answer was true on
+    /// its own: one block on one drive, one cut on another. Deleted that way, a release aimed at the
+    /// cut also lifted the block — on a disk the operator never named.
+    #[test]
+    fn a_block_on_one_drive_is_not_lifted_by_a_cut_meant_for_another() {
+        let tail = "\\apps\\node.exe";
+        let listed = vec![
+            named(
+                format!("{APP_PREFIX}\\device\\harddiskvolume1{tail} v4-connect"),
+                "block",
+            ),
+            named(
+                format!("{UDP_PREFIX}\\device\\harddiskvolume7{tail} v4-udp-connect"),
+                "cut",
+            ),
+        ];
+        let seen = image_ids(&listed);
+        let all: Vec<(&str, GUID)> = seen.iter().map(|(i, k, _)| (*i, *k)).collect();
+        let cuts: Vec<(&str, GUID)> = seen
+            .iter()
+            .filter(|(_, _, f)| *f == UDP_PREFIX)
+            .map(|(i, k, _)| (*i, *k))
+            .collect();
+        assert!(
+            matches!(sweep_ids(cuts.iter().copied(), tail, "node.exe", None).plan(),
+                     Plan::Delete { keys, vague: 0 } if keys.len() == 1),
+            "one family alone should still be releasable"
+        );
+        match sweep_ids(all.iter().copied(), tail, "node.exe", None).plan() {
+            Plan::Volumes(vols) => assert_eq!(vols, vec!["harddiskvolume1", "harddiskvolume7"]),
+            Plan::Delete { keys, .. } => {
+                panic!("a two-family sweep deleted {} filters", keys.len())
+            }
+        }
     }
 
     /// Two installs that used to collide: the same exe under different roots must not share a
