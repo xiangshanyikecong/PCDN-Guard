@@ -54,10 +54,10 @@ pub struct Snapshot {
     pub nic_up: f64,
     pub nic_down: f64,
     pub tcp_up_total: f64,
-    /// TCP bytes moved by a pid this window could not be tied to one process instance, including the
-    /// ones an earlier window discarded for that reason. They are inside `tcp_up_total` — dropping
-    /// them there would hand the same traffic to the residual and then to whoever happens to hold a
-    /// UDP socket.
+    /// TCP bytes moved by a pid this window could not be tied to one process instance, including
+    /// the carried-over discards this window was able to credit. They are inside `tcp_up_total` —
+    /// dropping them there would hand the same traffic to the residual and then to whoever happens
+    /// to hold a UDP socket.
     pub unproven_up: f64,
     /// NIC minus attributed TCP: QUIC/UDP, tunnel and frame overhead all hide here.
     pub unattributed_up: f64,
@@ -94,10 +94,17 @@ pub struct Sampler {
     /// A stamp seen but not yet drained under: the pid changed hands (or appeared) recently, and the
     /// window in between is spent throwing whatever the kernel still had queued for the old owner.
     staged: HashMap<u32, u64>,
-    /// TCP upload bytes dropped from a pid whose identity could not be proven. They were sent after
-    /// that window's NIC snapshot, so the next window's NIC delta contains them: they have to be
-    /// credited back into the aggregate or the residual grows by exactly the traffic TCP did name.
+    /// TCP upload bytes dropped from a pid whose identity could not be proven, and the uplink index
+    /// they were dropped while the sampler was reading. The carry assumes they went on the wire
+    /// after that window's NIC snapshot, so the *next* window's NIC delta on *that same adapter*
+    /// contains them and they must be credited back into the aggregate or the residual grows by
+    /// exactly the traffic TCP did name. The assumption is one-directional and the credit is never
+    /// exact: a byte completed before that snapshot is already counted in this window, so the
+    /// credit is capped by the window's own NIC total, and when the next window reads a different
+    /// adapter the association cannot be established at all — the carry is dropped and that window
+    /// reports no residual instead of subtracting bytes from a counter that never held them.
     discarded_up: u64,
+    discarded_up_iface: Option<u32>,
     last: Instant,
 }
 
@@ -140,10 +147,11 @@ pub fn attribution(
 /// Split one window's byte counters into enforceable rows and the totals they came from.
 ///
 /// Returns `(rows, tcp_up_total, unproven_up)`. The total covers *every* pid, plus `carried_up`:
-/// the upload bytes a previous window purged from a pid it could not prove, which this window's NIC
-/// counter contains. Dropping an unproven process from the total as well would make its traffic look
-/// like unattributed residual and hand it to whichever process happens to hold idle UDP sockets —
-/// the misattribution the identity check exists to stop, arriving by another route.
+/// the upload bytes a previous window purged from a pid it could not prove, already vetted by
+/// `carry_credit` as belonging to this window's NIC counter. Dropping an unproven process from the
+/// total as well would make its traffic look like unattributed residual and hand it to whichever
+/// process happens to hold idle UDP sockets — the misattribution the identity check exists to stop,
+/// arriving by another route.
 fn attribute(
     delta: &HashMap<u32, etw::PidBytes>,
     kind: &HashMap<u32, Attribution>,
@@ -172,6 +180,27 @@ fn attribute(
         });
     }
     (rows, total, unproven)
+}
+
+/// Bytes a previous window's purge may add to this window's TCP aggregate, or `None` when the
+/// window's residual cannot be trusted at all.
+///
+/// A purged byte only sits inside `nic_up_bytes` if this window still reads the adapter the purge
+/// happened against: charged to a different adapter, it lowers that adapter's residual by bytes its
+/// counters never contained, and a UDP-only uploader can be subtracted straight out of the window.
+/// So a carry accumulated under another uplink makes the residual unavailable rather than credited.
+/// Even on the same adapter the credit is not exact — a byte completed before this window's NIC
+/// read is counted once already — so the window's own traffic is the ceiling, and a purge larger
+/// than the window cannot on its own drive the residual negative.
+fn carry_credit(carried: u64, uplink_changed: bool, nic_up_bytes: u64) -> Option<u64> {
+    if carried == 0 {
+        // Nothing to associate, so nothing can be mis-associated.
+        return Some(0);
+    }
+    if uplink_changed {
+        return None;
+    }
+    Some(carried.min(nic_up_bytes))
 }
 
 /// Whether a non-outbound TCP row is a *reachable* listener. A socket bound to loopback has no way
@@ -275,6 +304,7 @@ impl Sampler {
             gen: HashMap::new(),
             staged: HashMap::new(),
             discarded_up: 0,
+            discarded_up_iface: None,
             last: Instant::now(),
         })
     }
@@ -303,11 +333,11 @@ impl Sampler {
         // new filter binding changes which adapter is the uplink, and a stale index reports
         // zero uplink traffic forever while the counters keep moving elsewhere.
         self.uplink = nic::select_uplink(&ifaces, &up_delta);
-        let nic_up = self
+        let nic_up_bytes = self
             .uplink
             .and_then(|i| up_delta.get(&i).copied())
-            .unwrap_or(0) as f64
-            / secs;
+            .unwrap_or(0);
+        let nic_up = nic_up_bytes as f64 / secs;
         let nic_down = self
             .uplink
             .and_then(|i| down_delta.get(&i).copied())
@@ -340,11 +370,15 @@ impl Sampler {
         );
 
         let mut stats: HashMap<u32, ProcStat> = HashMap::new();
-        // The bytes a previous window had to throw away are inside this window's NIC counter, so
-        // they stay inside the TCP aggregate too: dropped from both sides, real TCP traffic would
-        // reappear as unattributed residual and be shared out over UDP sockets.
+        // The bytes a previous window had to throw away are inside this window's NIC counter only
+        // while this window still reads the adapter they were dropped against: credited across an
+        // uplink change, they subtract from a counter that never carried them, and real UDP upload
+        // can be credited straight out of the residual. A carry that cannot be associated leaves
+        // the residual unavailable (see `carry_credit`) rather than mis-credited.
         let owed = std::mem::take(&mut self.discarded_up);
-        let (rows, tcp_up_total, unproven_up) = attribute(&delta, &kind, secs, owed);
+        let owed_on = self.discarded_up_iface.take();
+        let credit = carry_credit(owed, owed_on != self.uplink, nic_up_bytes);
+        let (rows, tcp_up_total, unproven_up) = attribute(&delta, &kind, secs, credit.unwrap_or(0));
         for s in rows {
             stats.insert(s.pid, s);
         }
@@ -418,7 +452,13 @@ impl Sampler {
             }
         }
 
-        let mut unattributed = (nic_up - tcp_up_total).max(0.0);
+        // A carry that cannot be tied to this window's adapter makes every subtraction from the
+        // NIC side meaningless, not just the carry's share of it: report no residual for the window.
+        let mut unattributed = if credit.is_none() {
+            0.0
+        } else {
+            (nic_up - tcp_up_total).max(0.0)
+        };
         // Only trust the residual when the uplink really carried the traffic we counted.
         let residual_sane = tcp_up_total <= nic_up * 1.25;
         if !residual_sane {
@@ -438,7 +478,13 @@ impl Sampler {
         // The generation may only move to that new stamp once the stale counts are gone, and the
         // window that follows them is still the predecessor's: hence stage, purge, believe.
         let (purge, gen, staged) = advance_baseline(&names, &self.gen, &self.staged, &kind);
-        self.discarded_up += etw::forget_pids(&purge);
+        let lost = etw::forget_pids(&purge);
+        if lost > 0 {
+            self.discarded_up += lost;
+            // Record the interval the carry belongs to: the next window may only credit it against
+            // this same adapter, or the residual there is subtracted by bytes it never counted.
+            self.discarded_up_iface = self.uplink;
+        }
         self.gen = gen;
         self.staged = staged;
 
@@ -560,6 +606,26 @@ mod tests {
             "an unproven pid got an enforceable row"
         );
         assert_eq!(rows[0].tcp_up, 4_000_000.0);
+    }
+
+    /// The carry belongs to one adapter's measurement interval: bytes purged under uplink A may
+    /// only be subtracted from a window that still reads A. Charged to B they shrink B's residual
+    /// by traffic B's counter never held — a verified 3.8 MB/s UDP node subtracted down to nothing
+    /// — and even on the same adapter a purge larger than the window must not drive the residual
+    /// negative on its own.
+    #[test]
+    fn a_carry_only_credits_the_adapter_it_was_dropped_on() {
+        // Same uplink: the carry is credited into the aggregate whole.
+        assert_eq!(carry_credit(6_000_000, false, 8_000_000), Some(6_000_000));
+        // Same uplink but the window moved less than the carry: the window's own traffic is the
+        // ceiling, so a byte completed before this window's NIC read is not credited twice.
+        assert_eq!(carry_credit(20_000_000, false, 3_000_000), Some(3_000_000));
+        // The uplink changed: the carry sits in the old adapter's counter, and this window's
+        // residual is unavailable rather than mis-credited.
+        assert_eq!(carry_credit(4_000_000, true, 30_000_000), None);
+        // A window with no carry runs normally whatever the adapter did.
+        assert_eq!(carry_credit(0, true, 0), Some(0));
+        assert_eq!(carry_credit(0, false, 9_000_000), Some(0));
     }
 
     /// Purging a pid throws away bytes the *next* window's NIC counter still contains.

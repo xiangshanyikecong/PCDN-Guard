@@ -6,7 +6,6 @@
 //! the proxy hands out a fresh 198.18.x.x for every lookup, so pinning yesterday's answer blocks
 //! nothing. The resolver reads hosts before DNS, so the sinkhole wins from behind TUN too.
 
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -139,6 +138,43 @@ pub fn domains(text: &[u8]) -> Vec<String> {
     out
 }
 
+/// The names [`strip`] is about to take out, in the canonical form a caller stores a hold in.
+///
+/// This is deliberately looser than [`domains`], which answers only with endpoints this build would
+/// agree to write. `clear` deletes the *whole* region, so a row an earlier build or an operator typed
+/// between the markers goes away too, and a receipt that leaves it out is a name the caller never
+/// holds back: the next window reinstalls the entry "Restore all" had just removed. Canonical, because
+/// a hold compared against the writer's own spelling is a hold that misses.
+fn region_names(text: &[u8]) -> Vec<String> {
+    let Some((start, end)) = locate(text) else {
+        return Vec::new();
+    };
+    let body = String::from_utf8_lossy(&text[start..end]).into_owned();
+    let mut out: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // First token is the address; every token after it is a name this region carries, up to any
+        // trailing comment.
+        for tok in line.split([' ', '\t']).skip(1) {
+            if tok.is_empty() {
+                continue;
+            }
+            if tok.starts_with('#') {
+                break;
+            }
+            if tok != SINK4 && tok != SINK6 {
+                out.push(canonical(tok));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn render(domains: &[String]) -> Vec<u8> {
     let mut out = format!("{BEGIN}\r\n").into_bytes();
     // Measured on 19044 with the FlClash TUN up: a sinkholed name stops answering getaddrinfo
@@ -201,10 +237,10 @@ fn edit_lock(file: &Path) -> anyhow::Result<crate::win::FileLock> {
     })
 }
 
-/// `File::create` truncates before it writes, so anything the operator saved between our read
-/// and our write is not merged but gone. Windows offers no compare-and-swap for a plain file,
-/// so this narrows the window from a whole command to two syscalls and refuses loudly when the
-/// file moved inside it.
+/// `File::create` truncates before it writes, so anything the operator saved between our read and
+/// our write is not merged but gone — and not loudly. Windows offers no compare-and-swap for a
+/// plain file, so this narrows the window from a whole command to two syscalls and refuses when the
+/// file moved inside it. (The swap itself cannot half-write the document: see [`write_once`].)
 fn recheck(file: &Path, text: &[u8]) -> anyhow::Result<()> {
     let now = std::fs::read(file).map_err(|e| read_err(file, e))?;
     if now == text {
@@ -220,11 +256,17 @@ fn recheck(file: &Path, text: &[u8]) -> anyhow::Result<()> {
     )))
 }
 
+/// Put `bytes` at `path` without ever opening the live file for writing.
+///
+/// This is the difference between a refused edit and a destroyed one. `File::create` truncates the
+/// document first, so a full disk, a process killed mid-write, or a reader that holds the file open
+/// leaves the machine's name file empty or half-written — and every name on the box resolves through
+/// it from then on. [`crate::win::replace_atomic`] writes the whole new document into a staging slot
+/// beside the target, fsyncs it, and only then swaps it in, carrying the target's DACL and attributes
+/// onto the copy that lands (hosts is read by the resolver's service account through an ACL the
+/// directory does not hand out). Anything that can fail, fails before the live path is reachable.
 fn write_once(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = std::fs::File::create(path)?;
-    f.write_all(bytes)?;
-    f.flush()?;
-    f.sync_all()
+    crate::win::replace_atomic(path, bytes)
 }
 
 fn set_readonly_bit(path: &Path, on: bool) -> std::io::Result<()> {
@@ -253,9 +295,10 @@ fn commit(file: &Path, text: &[u8], bytes: &[u8]) -> anyhow::Result<Written> {
 
 /// Read-only is the stock ACL state of hosts: clear it, write, put it back.
 ///
-/// Every exit path restores the bit and, when the write failed partway, the bytes we read
-/// first. A run that strands hosts writable — or half-written — is a worse outcome on a
-/// machine every name on it resolves through than the block that failed to land.
+/// Every exit path restores the bit, and none of them can leave the bytes half-written: the write is
+/// a staged swap, so a refusal means the document is still the one that was there. A run that strands
+/// hosts writable — or empty — is a worse outcome on a machine every name on it resolves through than
+/// the block that failed to land.
 ///
 /// A bit that will not come back *after* a successful write is reported as `Written::BitPending`
 /// instead of an error: the edit landed, and a caller that unwinds it as a failure forgets work the
@@ -271,10 +314,17 @@ fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
         })?;
     }
     if let Err(e) = write_once(path, bytes) {
-        let restored = before
+        // Nothing is re-written here: the staged swap either lands a complete document or leaves the
+        // live file alone, so this only *confirms* that promise and says so honestly in the rare case
+        // it does not hold. Reporting "left as it was" without checking would be the same lie the
+        // truncating write told in reverse.
+        let intact = before
             .as_deref()
-            .map(|b| write_once(path, b).is_ok())
+            .map(|b| std::fs::read(path).map(|now| now == b).unwrap_or(false))
             .unwrap_or(true);
+        // Asked while the file is still writable: the probe wants write access, and a read-only bit
+        // put back first would answer it with the same denial an un-elevated run produces.
+        let holder = held_just_now(&e) || holder_over_acl(path);
         let bit_back = if readonly {
             set_readonly_bit(path, true).is_ok()
         } else {
@@ -285,10 +335,13 @@ fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
             "写入 hosts 需要 Administrators 组成员权限",
             "hosts needs the Administrators group"
         );
-        let tail = if restored {
-            t!("；文件已保持原样", "; the file was left as it was")
+        let tail = if intact {
+            t!("；文件未被改动", "; the live file was not touched")
         } else {
-            t!("；原内容未能还原，请用同目录的 .pcdn-guard.bak 备份恢复", "; its previous contents could NOT be restored, recover them from the .pcdn-guard.bak copy")
+            t!(
+                "；原内容未能确认，请用同目录的 .pcdn-guard.bak 备份恢复",
+                "; its previous contents could NOT be confirmed, recover them from the .pcdn-guard.bak copy in the same directory"
+            )
         };
         // The two halves of the failed path get reported apart too: nothing landed, but a bit
         // that stays off is a second hole the operator has to close, not a detail of the first.
@@ -301,7 +354,7 @@ fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
             )
         };
         let msg = format!("{}: {e} — {why}{tail}{bit}", path.display());
-        return Err(if held_just_now(&e) {
+        return Err(if holder {
             // Somebody holds the file open: the cut is still the right one, only the moment is not.
             anyhow::Error::new(Conflict(msg))
         } else {
@@ -323,6 +376,19 @@ fn write_back(path: &Path, bytes: &[u8]) -> anyhow::Result<Written> {
 /// amount of retrying an un-elevated run will make it one.
 fn held_just_now(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Whether a swap refused with `ERROR_ACCESS_DENIED` was really the ACL or a reader in front of it.
+///
+/// Moving a file over a path another handle has open is answered with the same code as an
+/// un-elevated write, so the failed swap cannot tell them apart. A plain write-open can: the
+/// resolver only grants write access that every live handle agrees to share, so a sharing
+/// violation names a holder and an access denial names the missing membership. A write-open that
+/// *succeeds* says nothing about the swap and is reported as permanent, which is the safe answer —
+/// a retry of a truly un-elevated run fails the same way forever.
+fn holder_over_acl(path: &Path) -> bool {
+    let probe = std::fs::OpenOptions::new().write(true).open(path);
+    matches!(probe.err().as_ref().map(held_just_now), Some(true))
 }
 
 /// A failed read of the file, keeping the distinction a caller needs: a momentary holder is worth
@@ -473,11 +539,12 @@ pub fn remove(file: &Path, drop: &[String]) -> anyhow::Result<usize> {
 ///
 /// The caller needs the names, not the count: an entry an earlier run wrote is in this region but in
 /// no live `sunk` set, and a release that holds back only the names it knows about lets the next
-/// window reinstall the ones it did not.
+/// window reinstall the ones it did not. The list is what the region actually carried, canonicalised
+/// — see [`region_names`].
 pub fn clear(file: &Path) -> anyhow::Result<Vec<String>> {
     let _lock = edit_lock(file)?;
     let text = std::fs::read(file).map_err(|e| read_err(file, e))?;
-    let gone = domains(&text);
+    let gone = region_names(&text);
     if gone.is_empty() && locate(&text).is_none() {
         return Ok(Vec::new());
     }
@@ -604,6 +671,44 @@ mod tests {
             std::fs::read(&f).unwrap(),
             stock(),
             "clear left a row behind"
+        );
+        cleanup(&f);
+    }
+
+    /// What `clear` deletes and what it reports have to be the same set, in the same spelling.
+    ///
+    /// `domains` is the strict reader — it answers only with endpoints this build would write, so it
+    /// is blind to a row an operator (or an older build) typed between the markers. `strip` deletes
+    /// that row anyway. A caller that holds names back therefore needs the loose, canonicalised list:
+    /// hold `Node.Example.COM` under its own spelling and the next window writes it again.
+    #[test]
+    fn clear_reports_the_names_it_removed_canonicalised() {
+        let f = tmp("hosts-receipt");
+        let mut text = stock();
+        text.extend(
+            format!(
+                "{BEGIN}\r\n0.0.0.0\tNode.Example.COM\r\n127.0.0.1\told.example.com\r\n::\tnode.example.com\t# by hand\r\n"
+            )
+            .into_bytes(),
+        );
+        text.extend(format!("{END}\r\n").into_bytes());
+        std::fs::write(&f, &text).unwrap();
+        // The strict read sees one of the rows; the region carries both endpoints.
+        assert_eq!(domains(&text), vec!["old.example.com".to_string()]);
+        let gone = clear(&f).unwrap();
+        assert_eq!(
+            gone,
+            vec![
+                "node.example.com".to_string(),
+                "old.example.com".to_string()
+            ],
+            "a name was deleted without being reported, or reported in a spelling its holder cannot \
+             match"
+        );
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "clear left the region, or the file around it, behind"
         );
         cleanup(&f);
     }
@@ -760,6 +865,100 @@ mod tests {
         assert!(std::fs::metadata(&f).unwrap().permissions().readonly());
         assert_eq!(std::fs::read(&f).unwrap(), stock());
         cleanup(&f);
+    }
+
+    /// The document that lands is the document that was handed over: not the old bytes plus a tail,
+    /// not a merge with whatever was there, and staged nowhere that outlives the call.
+    #[test]
+    fn a_write_lands_exactly_the_bytes_it_was_given() {
+        let f = tmp("hosts-exact");
+        std::fs::write(&f, stock()).unwrap();
+        let want = splice(&stock(), &["a.com".to_string(), "b.com".to_string()]);
+        assert_eq!(write_back(&f, &want).unwrap(), Written::Done);
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            want,
+            "the file is not the bytes the writer was given"
+        );
+        assert!(
+            !std::fs::metadata(&f).unwrap().permissions().readonly(),
+            "a writable hosts came back read-only: the swap invented an attribute"
+        );
+        no_stage_left_behind(&f);
+        cleanup(&f);
+    }
+
+    /// A write that is refused has to be a write that never happened. The sequence this replaced
+    /// opened the live file with `File::create`, which truncates it *before* the first new byte is
+    /// attempted: a resolver holding hosts open, a full disk, or a run killed mid-write left the
+    /// machine resolving every name through an empty file, behind a message about permissions. The
+    /// reader race is arranged here by holding the target open with no sharing at all, and the file
+    /// must be byte for byte the one that was there, with its read-only bit back where it started.
+    #[test]
+    fn a_refused_write_leaves_the_file_it_found() {
+        let f = tmp("hosts-refused");
+        std::fs::write(&f, stock()).unwrap();
+        let mut p = std::fs::metadata(&f).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&f, p).unwrap();
+        // A reader that will not let the path be replaced, the way the resolver's service or an
+        // editor holds hosts: reads still work, and the attribute read, `ReplaceFileW` and the rename
+        // fallback all refuse. (A plain `std::fs::File::open` would not stop anything — `std` shares
+        // delete, so the swap lands right through it, which is why this primitive lives in `win`
+        // beside the write path that has to survive it.)
+        let _held = crate::win::ReadHold::on(&f).unwrap();
+        let err = write_back(&f, b"0.0.0.0\ta.com\r\n").unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("未被改动") || msg.contains("was not touched"),
+            "a refused write did not report that the file survived it: {msg}"
+        );
+        assert!(
+            err.downcast_ref::<Conflict>().is_some(),
+            "a momentary holder stopped reading as a retryable conflict: {msg}"
+        );
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "a refused write changed the machine's name file"
+        );
+        assert!(
+            std::fs::metadata(&f).unwrap().permissions().readonly(),
+            "a refused write left hosts writable"
+        );
+        no_stage_left_behind(&f);
+        drop(_held);
+        // The refusal was about the moment, not about the file: the same edit lands once the holder
+        // lets go, and the bit stays where hosts keeps it.
+        assert_eq!(
+            write_back(&f, &splice(&stock(), &["a.com".to_string()])).unwrap(),
+            Written::Done
+        );
+        assert_eq!(
+            domains(&std::fs::read(&f).unwrap()),
+            vec!["a.com".to_string()]
+        );
+        assert!(std::fs::metadata(&f).unwrap().permissions().readonly());
+        no_stage_left_behind(&f);
+        cleanup(&f);
+    }
+
+    /// A staged write that fails on the way in is allowed to leave its copy behind only until the
+    /// call ends: a `hosts.new` beside the real file is a second document the resolver does not read
+    /// and no cleanup pass looks for.
+    fn no_stage_left_behind(file: &Path) {
+        let Some(dir) = file.parent() else {
+            return;
+        };
+        let strays: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pcdn-guard.new"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "a staging slot outlived the write it was made for: {strays:?}"
+        );
     }
 
     /// A committed edit and a bit that will not come back are different outcomes, and only the

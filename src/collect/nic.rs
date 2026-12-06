@@ -196,6 +196,49 @@ fn order_routes(rows: &[(u16, u32, u32)], metrics: &HashMap<(u16, u32), u32>) ->
     seen
 }
 
+/// The default-route adapters in the shape the uplink choice needs: one merged cost order, plus
+/// the same order kept per address family.
+///
+/// IPv4 and IPv6 hold separate default entries and cost them against separate per-family
+/// interface metrics, so the merged order can put a family nobody is using first: an idle adapter
+/// with a cheap IPv6 default outranks the adapter carrying every byte of this window's IPv4
+/// upload, and the residual is then measured against a counter that never saw the traffic.
+#[derive(Clone, Debug)]
+pub struct Routes {
+    merged: Vec<u32>,
+    v4: Vec<u32>,
+    v6: Vec<u32>,
+}
+
+impl Routes {
+    /// A single cost order with no family split, for callers that cannot tell the families apart.
+    /// Every family lookup returns the same head, so the selection below degenerates to the
+    /// merged order alone.
+    #[cfg(test)]
+    fn single_order(indexes: &[u32]) -> Routes {
+        Routes {
+            merged: indexes.to_vec(),
+            v4: indexes.to_vec(),
+            v6: indexes.to_vec(),
+        }
+    }
+}
+
+/// `order_routes` over the whole table and over each family's rows separately.
+fn split_routes(rows: &[(u16, u32, u32)], metrics: &HashMap<(u16, u32), u32>) -> Routes {
+    let v4: Vec<(u16, u32, u32)> = rows.iter().filter(|r| r.0 == FAM_V4).copied().collect();
+    let v6: Vec<(u16, u32, u32)> = rows.iter().filter(|r| r.0 == FAM_V6).copied().collect();
+    Routes {
+        merged: order_routes(rows, metrics),
+        v4: order_routes(&v4, metrics),
+        v6: order_routes(&v6, metrics),
+    }
+}
+
+fn default_routes() -> Routes {
+    split_routes(&route_rows(), &interface_metrics())
+}
+
 /// The adapter that actually carries our upload, or `None` when nothing can count as one.
 ///
 /// Three traps this has to dodge. A TUN adapter and the physical NIC count the same bytes.
@@ -205,23 +248,54 @@ fn order_routes(rows: &[(u16, u32, u32)], metrics: &HashMap<(u16, u32), u32>) ->
 /// torrent and now sits idle outranks the Wi-Fi link in use — the window deltas in `up`
 /// settle that, and the since-boot total is only a cold-start fallback.
 ///
-/// Order: the interface the routing table would use, then the busiest in this window, then
-/// the busiest since boot.
+/// Order: the interface the routing table would use for the family that actually carries the
+/// window's traffic, then the busiest in this window, then the busiest since boot.
 pub fn select_uplink(ifaces: &[Iface], up: &HashMap<u32, u64>) -> Option<u32> {
-    select_uplink_on(ifaces, up, &default_route_indexes())
+    select_uplink_on_routes(ifaces, up, &default_routes())
 }
 
 /// `routes` is the routing table's answer, injected so the ordering below can be tested on
-/// any host instead of only on one with no default route.
+/// any host instead of only on one with no default route. Only the tests take a flat order: the
+/// production path reads the table itself, and a hand-built order cannot say which family it came
+/// from.
+#[cfg(test)]
 pub fn select_uplink_on(ifaces: &[Iface], up: &HashMap<u32, u64>, routes: &[u32]) -> Option<u32> {
+    select_uplink_on_routes(ifaces, up, &Routes::single_order(routes))
+}
+
+/// `routes` carries the per-family orders, injected the same way; this is the whole rule.
+pub fn select_uplink_on_routes(
+    ifaces: &[Iface],
+    up: &HashMap<u32, u64>,
+    routes: &Routes,
+) -> Option<u32> {
     let usable: Vec<&Iface> = ifaces.iter().filter(|i| i.counts_as_uplink()).collect();
     if usable.is_empty() {
         return None;
     }
-    for idx in routes {
-        if usable.iter().any(|i| i.index == *idx) {
-            return Some(*idx);
+    let first_usable = |order: &[u32]| {
+        order
+            .iter()
+            .copied()
+            .find(|i| usable.iter().any(|x| x.index == *i))
+    };
+    let route = match (first_usable(&routes.v4), first_usable(&routes.v6)) {
+        // The families point at different adapters: the one whose counters moved this window
+        // carries the traffic the residual is measured against, and it has to beat a cheaper
+        // route on a dark adapter. With nothing to tell them apart, the cost order stands.
+        (Some(a), Some(b)) if a != b => {
+            let wa = up.get(&a).copied().unwrap_or(0);
+            let wb = up.get(&b).copied().unwrap_or(0);
+            match wa.cmp(&wb) {
+                std::cmp::Ordering::Greater => Some(a),
+                std::cmp::Ordering::Less => Some(b),
+                std::cmp::Ordering::Equal => first_usable(&routes.merged),
+            }
         }
+        _ => first_usable(&routes.merged),
+    };
+    if let Some(idx) = route {
+        return Some(idx);
     }
     if let Some((_, idx)) = usable
         .iter()
@@ -408,8 +482,9 @@ mod tests {
             vec![8, 9]
         );
         // An interface with no metric row in the route's family costs its offset alone: the other
-        // family's number is not a substitute for it.
-        let missing = metrics(&[(FAM_V6, 4, 900)]);
+        // family's number is not a substitute for it. The v4 row for interface 5 exists precisely
+        // so a fallback that borrowed it would order 4 before 5 instead of the other way round.
+        let missing = metrics(&[(FAM_V6, 4, 900), (FAM_V4, 5, 1_000)]);
         assert_eq!(
             order_routes(&[(FAM_V6, 500, 4), (FAM_V6, 600, 5)], &missing),
             vec![5, 4]
@@ -440,6 +515,43 @@ mod tests {
         assert_eq!(
             order_routes(&[(FAM_V4, 20, 7), (FAM_V4, 5, 8)], &m),
             vec![7, 8]
+        );
+    }
+
+    /// A cheap IPv6 default on an idle adapter must not pull the run off the IPv4 uplink that is
+    /// carrying the window. Merged, the v6 route's cost wins the head of the list; the family
+    /// split sees the v4 default's adapter moving every byte and picks it instead. With no window
+    /// traffic to contradict it, the cost order still stands — that is today's behaviour.
+    #[test]
+    fn a_split_default_route_follows_the_traffic_not_the_cheaper_family() {
+        // The finding's numbers: v4 default via interface 7 (cost 15), idle interface 8 holds the
+        // v6 default (cost 1), so merged order says 8.
+        let routes = split_routes(&[(FAM_V4, 15, 7), (FAM_V6, 1, 8)], &metrics(&[]));
+        assert_eq!(routes.merged, vec![8, 7]);
+        assert_eq!(routes.v4, vec![7]);
+        assert_eq!(routes.v6, vec![8]);
+        let ifaces = vec![iface(7, 6, 0, HW), iface(8, 6, 0, HW)];
+        let mut up = HashMap::new();
+        up.insert(7, 40_000u64);
+        up.insert(8, 0);
+        assert_eq!(
+            select_uplink_on_routes(&ifaces, &up, &routes),
+            Some(7),
+            "the residual was measured on an adapter the window never used"
+        );
+        // The merged-only view still lands on 8 — the selection, not the ordering, is what fixes it.
+        assert_eq!(select_uplink_on(&ifaces, &up, &[8, 7]), Some(8));
+        // Both adapters dark: nothing contradicts the cheaper cost, so today's order stands.
+        assert_eq!(
+            select_uplink_on_routes(&ifaces, &HashMap::new(), &routes),
+            Some(8)
+        );
+        // Where the two families agree on the adapter, the split changes nothing.
+        let agreed = split_routes(&[(FAM_V4, 15, 7), (FAM_V6, 1, 7)], &metrics(&[]));
+        assert_eq!(select_uplink_on_routes(&ifaces, &up, &agreed), Some(7));
+        assert_eq!(
+            select_uplink_on_routes(&ifaces, &HashMap::new(), &agreed),
+            Some(7)
         );
     }
 }

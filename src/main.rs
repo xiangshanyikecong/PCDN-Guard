@@ -918,6 +918,8 @@ fn recorded_pins(
             ip: a.to_string(),
             port,
             proto,
+            // Stamped by `record_block`, which is what knows the installation it just wrote.
+            claim: 0,
         })
         .collect()
 }
@@ -971,7 +973,30 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
             // for the process standing on the number now. Releasing only the first reported
             // "released 1/1" and exited clean while the live process stayed at IDLE.
             let rows = release_rows(&recorded, *p, procs::created(*p));
-            let rel = enforce::throttle::release_all(&rows);
+            let mut rel = enforce::throttle::release_all(&rows);
+            if !rel.clean() {
+                // The one release a ledger needs no part in. The sweep above refuses a record with
+                // no saved class — correctly, since restoring means naming the class to restore — and
+                // that leaves an operator with a pid whose priority is already its own and whose only
+                // remaining state is the power-throttle request: the half a failed rollback reports
+                // as "only the power throttle is still set". Clearing it needs no class at all, so a
+                // row with nothing recorded behind it gets one more try before it is called failed,
+                // and the refusal below is the refusal to clear the power state.
+                if let Some(t) = rows.first().filter(|t| t.priority == 0) {
+                    match enforce::throttle::clear_power_only(*t) {
+                        Ok(()) => {
+                            let cur = enforce::throttle::priority(t.pid).unwrap_or(0);
+                            println!(
+                                "  pid {}: its class was already {} and no record was owed, cleared the power throttle",
+                                t.pid,
+                                pri_name(cur)
+                            );
+                            rel.failed.retain(|(p, _)| *p != t.pid);
+                        }
+                        Err(e) => println!("  pid {}: {e}", t.pid),
+                    }
+                }
+            }
             if rel.clean() {
                 ok += 1;
                 released.extend(rel.done);
@@ -1078,11 +1103,15 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
     // that put the class back and could not clear the power hint leaves the pid running at its own
     // priority, and telling the operator to restore that class by hand sends them to the wrong lever
     // — or to the task manager for a process that is already fine. So read the class back.
+    let back: Vec<bool> = owed
+        .iter()
+        .map(|(t, _)| enforce::throttle::priority(t.pid) == Some(t.priority))
+        .collect();
     let detail = owed
         .iter()
-        .map(|(t, r)| {
-            let back = enforce::throttle::priority(t.pid) == Some(t.priority);
-            let left = if back {
+        .zip(&back)
+        .map(|((t, r), back)| {
+            let left = if *back {
                 ts!("仅剩节能节流未清除", "only the power throttle is still set")
             } else {
                 ts!("优先级仍停在 IDLE", "the class is still IDLE")
@@ -1091,12 +1120,27 @@ fn throttle_cmd(pid: Option<u32>, name: Option<String>, off: bool) -> anyhow::Re
         })
         .collect::<Vec<_>>()
         .join("; ");
+    let back_n = back.iter().filter(|b| **b).count();
     // A row that made it back onto the ledger is a release a later run can finish; one that did not
     // is recoverable only by hand.
     let next = if re_recorded {
         ts!(
             "记录已重新写入，可重跑 `throttle --off` 继续恢复",
             "their rows are recorded again, so re-run `throttle --off` to finish the release"
+        )
+    } else if back_n == owed.len() {
+        // Not one class is left to put back, so a sentence about restoring classes by hand points at
+        // the wrong lever. What stands is the power-throttle request, and `throttle --off --pid N`
+        // reaches it without a record — the process is not at IDLE, so there is nothing to restore
+        // and only the hint to take off.
+        ts!(
+            "它们的优先级已回到原值，重跑 `throttle --off --pid <N>` 只会清除节能节流",
+            "their priority classes are already back, so `throttle --off --pid <N>` now only clears the power throttle"
+        )
+    } else if back_n > 0 {
+        ts!(
+            "停在 IDLE 的请立即手动恢复；已回到原值的可用 `throttle --off --pid <N>` 清除节能节流",
+            "restore the ones still at IDLE by hand now; for the rest, `throttle --off --pid <N>` clears the power throttle"
         )
     } else {
         ts!(
@@ -1144,12 +1188,19 @@ fn pri_name(v: u32) -> &'static str {
 /// comparing a live row against the first row found for that pid decided with the expired one's
 /// bytes. That kept an already-restored row on the ledger and failed the command, while the row that
 /// still described a throttled process was the one dropped.
+///
+/// Equality of contents is still not equality of acts. A second `throttle` can read the class this
+/// sweep restored, apply IDLE again, and save a record whose every field matches the row just
+/// released — same pid, same stamp, same original class, same power flag. Deciding from bytes calls
+/// that new throttle finished work and deletes its only undo, leaving the process soft-limited with
+/// nothing to release it from. The claim separates the two, and a row nobody stamped falls back to
+/// the byte-for-byte rule.
 fn throttle_row_owed(
     row: &enforce::throttle::Target,
     done: &[enforce::throttle::Target],
     failed: &[u32],
 ) -> bool {
-    !done.contains(row) || failed.contains(&row.pid)
+    !done.iter().any(|d| d.retires_by_record(row)) || failed.contains(&row.pid)
 }
 
 /// Every ledger row naming this pid, in ledger order. The record is per throttled *instance*, so a
@@ -1173,6 +1224,7 @@ fn release_rows(
         created,
         priority: 0,
         power: false,
+        claim: 0,
     }]
 }
 
@@ -1342,13 +1394,20 @@ fn unblock_cmd(
         //
         // The record is read, not emptied. Until a filter is confirmed gone the row that names it has
         // to stay on disk, so a run that stops after the hosts edit still leaves an undo instead of a
-        // live filter that nothing can lift by name. An unreadable record therefore only costs this
-        // command its address list; it does not lose rows that were never touched.
+        // live filter that nothing can lift by name.
+        //
+        // Which is why a record that cannot be read ends the command rather than standing in for an
+        // empty one: the address list is the only thing that names the installed filters, so
+        // substituting "no pins" here walks away from them, prints that there is nothing recorded,
+        // and exits 0 with traffic still being cut. The rows are untouched, so the command is worth
+        // running again once the ledger is readable.
         let (pins, shared) = match guard::read_pins(&d) {
             Ok(v) => v,
             Err(e) => {
-                println!("state: {e}");
-                (Vec::new(), Vec::new())
+                anyhow::bail!(t!(
+                    "{e} — {d} 的 hosts 项已处理，但地址记录读不到，端点过滤器未解除；修好台账后重跑本命令",
+                    "{e} — the hosts entry for {d} is dealt with, but its address record could not be read, so no endpoint filter was lifted; repair the ledger and re-run"
+                ))
             }
         };
         let (lift, held) = split_pins(&pins, &shared, port);
@@ -1404,18 +1463,33 @@ fn unblock_cmd(
         // handed to another *still blocked* domain, whose own row is what lifts that filter later.
         // Keeping our copy of it would strand the endpoint: it no longer counts as a shared claim
         // once that other name is released, so no sweep would ever delete the filter.
-        let mut retire = done;
-        if port.is_none() && missed == 0 {
-            retire.extend(shared.iter().cloned());
+        // `held` is what this command was not asked to touch; `shared` is what it was asked to lift
+        // and left for another name. Both stay in the record unless the release covered the whole
+        // domain with nothing owed, in which case the shared rows are handed over — and
+        // `retire_pins` re-checks that handover against the ledger at commit, because a second
+        // release of the other name can be running at the same moment and both of them would
+        // otherwise retire the row that keeps an installed filter named.
+        let handed = if port.is_none() && missed == 0 {
+            shared.clone()
+        } else {
+            Vec::new()
+        };
+        let mut kept = held.len() + missed;
+        match guard::retire_pins(&d, &done, &handed) {
+            Ok(left) => kept = left,
+            Err(e) => {
+                println!(
+                    "state: {e} — {kept} pin(s) for {d} are still recorded, re-run to prune them"
+                )
+            }
         }
-        // Anything this command passed over, and anything another run recorded while it worked, is
-        // still owed and stays in the record.
-        let kept = held.len() + missed;
-        if let Err(e) = guard::retire_pins(&d, &retire) {
-            println!("state: {e} — {kept} pin(s) for {d} are still recorded, re-run to prune them");
-        }
-        if let Err(e) = guard::forget_host(&d) {
-            println!("state: {e}");
+        // The name leaves the ledger only when nothing of it is left. A port-scoped release drops the
+        // hosts entry for the whole name and keeps the addresses it passed over; retiring the name
+        // along with them would leave those rows belonging to a domain the record says is clear.
+        if kept == 0 && missed == 0 {
+            if let Err(e) = guard::forget_host(&d) {
+                println!("state: {e}");
+            }
         }
         if missed == 0 {
             if pins.is_empty() {
@@ -1468,17 +1542,27 @@ fn unblock_cmd(
         }
         return Ok(());
     }
+    // The filter's identity is the folded path `block` installed it under, so the undo folds the
+    // same way: `unblock --image C:\Apps\Sub\..\node.exe` names one rule with `..`, `.` and any
+    // trailing dots still in the text, finds nothing keyed on that spelling, and reports "no block
+    // installed" for a filter that is cutting traffic right now.
     let mut images: Vec<String> = Vec::new();
     if let Some(i) = image {
-        images.push(i.to_string_lossy().to_string());
+        images.push(config::resolved_image(&i.to_string_lossy())?);
     }
     if let Some(n) = name {
         for info in procs::snapshot()
             .values()
             .filter(|i| i.name.eq_ignore_ascii_case(&n))
         {
-            if !info.image.is_empty() && !images.contains(&info.image) {
-                images.push(info.image.clone());
+            if info.image.is_empty() {
+                continue;
+            }
+            // A path read off a live process is worth trying even if this build cannot fold it,
+            // which is not true of a path the operator typed.
+            let folded = config::resolved_image(&info.image).unwrap_or_else(|_| info.image.clone());
+            if !images.contains(&folded) {
+                images.push(folded);
             }
         }
     }
@@ -1992,6 +2076,7 @@ mod tests {
         recovery_hint, release_rows, same_endpoint, split_pins, throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
+    use crate::config;
     use crate::enforce::throttle::Target;
     use crate::guard;
     use std::net::IpAddr;
@@ -2116,6 +2201,7 @@ mod tests {
             ip: ip.into(),
             port: Some(443),
             proto: Some(6),
+            claim: 0,
         };
         assert_eq!(
             recorded_pins("cdn.example", &addrs, &[0, 4, 2], Some(443), Some(6)),
@@ -2130,12 +2216,48 @@ mod tests {
         );
     }
 
+    /// `block --image` folds the path before it keys a filter, and `unblock --image` has to fold the
+    /// same way or the two commands name different rules: the identity is derived from the text, so a
+    /// path typed with a `..` or a trailing dot removes nothing and prints "no block installed" over a
+    /// filter that is still cutting traffic. This is the one file a test can point both commands at.
+    #[test]
+    fn both_commands_key_on_the_folded_image() {
+        let exe = std::env::current_exe().expect("the test binary knows where it is");
+        let direct = config::resolved_image(&exe.to_string_lossy()).unwrap();
+        let dir = exe.parent().unwrap();
+        let name = exe.file_name().unwrap().to_string_lossy().into_owned();
+
+        let dotted = format!(r"{}\{}.", dir.display(), name);
+        assert_eq!(
+            config::resolved_image(&dotted).unwrap(),
+            direct,
+            "a trailing dot is stripped from the name the classifier reports"
+        );
+        let detour = format!(
+            r"{}\..\{}\{}",
+            dir.display(),
+            dir.file_name().unwrap().to_string_lossy(),
+            name
+        );
+        assert_eq!(
+            config::resolved_image(&detour).unwrap(),
+            direct,
+            "a `..` in the middle of the path is the same file"
+        );
+        assert_eq!(
+            config::resolved_image(&direct).unwrap(),
+            direct,
+            "the identity both commands store is this fold, so it must be its own fixed point"
+        );
+    }
+
     fn tgt(pid: u32, priority: u32) -> Target {
         Target {
             pid,
             created: 1,
             priority,
             power: false,
+            claim: 0,
         }
     }
 
@@ -2145,6 +2267,7 @@ mod tests {
             created,
             priority,
             power: false,
+            claim: 0,
         }
     }
 
@@ -2185,6 +2308,38 @@ mod tests {
         assert!(throttle_row_owed(&current, &[expired], &[]));
     }
 
+    /// Equality of contents is not equality of acts. A second `throttle` can read the class this sweep
+    /// restored, apply IDLE again, and save a record whose every field matches the row just released:
+    /// same pid, same stamp, same original class, same power flag. Matched on bytes that new throttle
+    /// looks like finished work and its only undo is deleted, leaving the process soft-limited with
+    /// nothing to release it from. The claim tells the two applications apart.
+    #[test]
+    fn an_identical_newer_record_is_not_the_row_this_sweep_released() {
+        let ours = Target {
+            claim: 0xA,
+            ..inst(20, 900, 0x20)
+        };
+        let reinstalled = Target { claim: 0xB, ..ours };
+        assert!(
+            throttle_row_owed(&reinstalled, std::slice::from_ref(&ours), &[]),
+            "a throttle applied after this sweep read lost its undo record"
+        );
+        assert!(
+            throttle_row_owed(&ours, std::slice::from_ref(&reinstalled), &[]),
+            "a release spent a row that belongs to another application"
+        );
+        // Its own release still accounts for it.
+        assert!(!throttle_row_owed(&ours, std::slice::from_ref(&ours), &[]));
+        // A row nobody stamped has no claim to compare, and falls back to its bytes.
+        let legacy = inst(20, 900, 0x20);
+        assert!(!throttle_row_owed(
+            &legacy,
+            std::slice::from_ref(&legacy),
+            &[]
+        ));
+        assert!(throttle_row_owed(&legacy, std::slice::from_ref(&ours), &[]));
+    }
+
     /// One number, two instances: `--off` is written against every row the ledger holds for it. Reading
     /// only the first reported `released 1/1` with exit 0 while the process standing on the pid stayed
     /// soft-limited, and the row that said so was left behind.
@@ -2219,6 +2374,7 @@ mod tests {
             ip: ip.into(),
             port,
             proto,
+            claim: 0,
         };
         let mine = vec![
             pin("203.0.113.1", Some(443), Some(6)),
@@ -2258,6 +2414,7 @@ mod tests {
                 created: 1,
                 priority: 0x4000,
                 power: true,
+                claim: 0,
             }),
             "pid 7 was BELOW_NORMAL (0x4000)"
         );

@@ -296,6 +296,24 @@ pub fn pump_error() -> Option<String> {
     PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
+/// Why the reader's exit has to be recorded, or `None` when `stop` asked for it.
+///
+/// `ProcessTrace` returns ERROR_SUCCESS both when our own `StopTraceW` unblocks it and when
+/// somebody else stops the session, so the return code alone cannot tell the two apart — only the
+/// teardown flag can. A reader that leaves without that flag took the process's entire TCP
+/// attribution with it, whatever the code was; letting a zero exit pass unrecorded would leave
+/// `attached` claiming a live reader while every residual is computed against a dead one.
+fn pump_exit_error(code: WIN32_ERROR, tearing_down: bool) -> Option<String> {
+    if tearing_down {
+        return None;
+    }
+    if code == WIN32_ERROR(0) {
+        Some("the trace session ended while it was still live".to_string())
+    } else {
+        Some(format!("ProcessTrace: {}", crate::win::win_err(code.0)))
+    }
+}
+
 /// Drop the byte counters and flow records queued for these pids, and report the upload bytes thrown
 /// away with them.
 ///
@@ -587,10 +605,13 @@ impl Session {
             unsafe {
                 let _ = CloseTrace(h);
             }
-            // A zero return is the shutdown `stop` asked for; anything else means the events dried
-            // up while the session was still supposed to be live.
-            if code != WIN32_ERROR(0) && !TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                set_pump_error(format!("ProcessTrace: {}", crate::win::win_err(code.0)));
+            // A zero return is only the shutdown `stop` asked for while the teardown flag is up;
+            // an external controller stopping the session unblocks `ProcessTrace` with
+            // ERROR_SUCCESS too, and a run that silently degrades to NIC counters has to say so.
+            if let Some(why) =
+                pump_exit_error(code, TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst))
+            {
+                set_pump_error(why);
             }
             let _ = tx_done.send(());
         });
@@ -931,6 +952,71 @@ mod tests {
         assert!(
             pump_exited(&mut done),
             "a session that never attached a reader blocked its own slot"
+        );
+    }
+
+    /// An external controller stopping the session unblocks `ProcessTrace` with ERROR_SUCCESS, so
+    /// a reader that exits on a zero code without a local teardown lost the trace just as surely as
+    /// one that failed. Recording only the non-zero case left `attached` — and with it the sampler's
+    /// reader-health bit — claiming a live TCP reader over a window that had none.
+    #[test]
+    fn an_unasked_exit_is_recorded_whatever_process_trace_returned() {
+        // The quiet path stays: a shutdown this process asked for is not a failure.
+        assert!(
+            pump_exit_error(WIN32_ERROR(0), true).is_none(),
+            "a teardown the stop asked for was reported as a pump failure"
+        );
+        assert!(
+            pump_exit_error(WIN32_ERROR(5), true).is_none(),
+            "a code past the teardown was still reported"
+        );
+        let ended = pump_exit_error(WIN32_ERROR(0), false)
+            .expect("a success exit nobody asked for went unrecorded");
+        assert!(
+            ended.contains("ended"),
+            "the taken-away session was reported as something else: {ended}"
+        );
+        let failed = pump_exit_error(WIN32_ERROR(5), false).expect("a failed exit went unrecorded");
+        assert!(
+            failed.contains("ProcessTrace"),
+            "the failing code lost its cause: {failed}"
+        );
+    }
+
+    /// The exit report is what `attached` reads: the sampler builds its residual gate on that bit,
+    /// so a session taken over from outside must flip it or a window with no live TCP reader is
+    /// judged healthy and its NIC residual is treated as UDP evidence.
+    #[test]
+    fn a_session_taken_over_from_outside_reports_itself_detached() {
+        let _gate = TEST_GATE.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_err = PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let prev_tearing = TEARING_DOWN.load(std::sync::atomic::Ordering::SeqCst);
+        TEARING_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        let session = Session {
+            logger: Default::default(),
+            name: logger_name("external-stop"),
+            claim: None,
+            pumped: true,
+            done: None,
+        };
+        assert!(
+            session.attached(),
+            "a live reader with no failure report was treated as dead"
+        );
+        if let Some(why) = pump_exit_error(WIN32_ERROR(0), false) {
+            set_pump_error(why);
+        }
+        let attached = session.attached();
+        let err = pump_error();
+        *PUMP_ERR.lock().unwrap_or_else(|p| p.into_inner()) = prev_err;
+        TEARING_DOWN.store(prev_tearing, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !attached,
+            "the session ended under the reader but still reported itself attached"
+        );
+        assert!(
+            err.is_some(),
+            "the exit left no failure for the panel to show"
         );
     }
 

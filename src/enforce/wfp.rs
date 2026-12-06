@@ -14,9 +14,9 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_LAYER_DATAGRAM_DATA_V4, FWPM_LAYER_DATAGRAM_DATA_V6, FWPM_PROVIDER0,
     FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_BLOCK,
     FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB,
-    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_UINT16,
-    FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-    FWP_VALUE0, FWP_VALUE0_0,
+    FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL,
+    FWP_MATCH_RANGE, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT64, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 
@@ -88,6 +88,206 @@ fn flags_of(action: FWP_ACTION_TYPE) -> FWPM_FILTER_FLAGS {
 /// "crashes on getaddrinfo", the same failure a full app block has; loopback gets the same
 /// exemption because a node client's local control channel is not the traffic we are here to stop.
 const DNS_PORT: u16 = 53;
+
+/// One of the two flows the cut's exemptions exist to keep open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    /// This image's datagrams to port 53, so name resolution survives the cut.
+    Dns,
+    /// This image's datagrams to the machine itself, so a local control channel survives it.
+    Loop,
+}
+
+/// Which of the two authorization layers a permit lands on. The connect layer answers the flow this
+/// machine starts, the accept layer the first packet of one somebody else starts, and a rule about
+/// inbound traffic says nothing about an outbound query — so an exemption is held back per layer
+/// rather than for the whole flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plane {
+    Connect,
+    Accept,
+}
+
+/// One collision between somebody else's deny and one slot of our exemptions.
+struct Hit {
+    v6: bool,
+    plane: Plane,
+    flow: Flow,
+    /// The display name of the rule that got there first: what the operator types into `wf.msc`.
+    name: String,
+}
+
+/// What a scan of the filter store said about the cut's exemptions.
+#[derive(Default)]
+struct Contested {
+    hits: Vec<Hit>,
+    /// The store could not be read. Nothing may then be *assumed* safe to override, so both
+    /// exemptions are withheld and the reason is reported — a failed enumeration is not a licence
+    /// to install a hard permit nobody checked.
+    failed: Option<String>,
+}
+
+impl Contested {
+    /// Whether the permit for one family, layer and flow may be written.
+    fn allows(&self, v6: bool, plane: Plane, flow: Flow) -> bool {
+        self.failed.is_none()
+            && !self
+                .hits
+                .iter()
+                .any(|h| h.v6 == v6 && h.plane == plane && h.flow == flow)
+    }
+
+    /// Whether the operator has anything to learn from this scan.
+    fn any(&self) -> bool {
+        self.failed.is_some() || !self.hits.is_empty()
+    }
+
+    /// The rules that stopped one exemption, across families and layers: the name is the actionable
+    /// part, and which of the four slots tripped is not something `wf.msc` asks the operator about.
+    fn listed(&self, flow: Flow) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .hits
+            .iter()
+            .filter(|h| h.flow == flow)
+            .map(|h| h.name.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// Loud and non-fatal, in the shape a hosts write that landed without its read-only bit is reported:
+/// the cut is real, one half of it is narrower than documented, and the consequence — a treated
+/// process that cannot resolve names or reach a local port — has to be readable next to a success
+/// line rather than discovered by an application team.
+fn warn_exemptions(c: &Contested) {
+    if !c.any() {
+        return;
+    }
+    let why = match &c.failed {
+        Some(_) => t!(
+            "系统现有的过滤规则无法枚举，本工具不会安装未经核对的硬例外",
+            "the machine's existing filter rules could not be enumerated, and an unchecked hard exception is not written"
+        ),
+        None => t!(
+            "其它提供者的阻断规则覆盖了同一流量",
+            "another provider's deny covers the same flow"
+        ),
+    };
+    for (flow, what) in [
+        (
+            Flow::Dns,
+            t!("DNS 例外（UDP/53）", "the DNS exemption (UDP/53)"),
+        ),
+        (
+            Flow::Loop,
+            t!("回环例外（本机 UDP）", "the loopback exemption (local UDP)"),
+        ),
+    ] {
+        if c.listed(flow).is_empty() && c.failed.is_none() {
+            continue;
+        }
+        let names = c.listed(flow);
+        let detail = if names.is_empty() {
+            String::new()
+        } else {
+            format!("：{names}", names = names.join(", "))
+        };
+        eprintln!(
+            "[wfp] {}",
+            t!(
+                "未安装 {what}：{why}{detail}。被处置的进程可能因此无法解析域名或访问本机端口；确认这些规则后，可用 block --ip 逐端点处置，或让该进程继续只降速",
+                "{what} was not installed: {why}{detail}. The treated process may fail to resolve names or reach local ports because of it; after checking those rules, cut per endpoint with block --ip, or leave this image on the soft tier"
+            )
+        );
+    }
+}
+
+/// The one authorization layer of one family, for a permit that may only land on half of them.
+fn plane_layers(label: &str, v6: bool, plane: Plane) -> Vec<(String, GUID)> {
+    let want = if plane == Plane::Connect {
+        "-connect"
+    } else {
+        "-accept"
+    };
+    udp_layers(label, v6)
+        .into_iter()
+        .filter(|(seed, _)| seed.ends_with(want))
+        .collect()
+}
+
+/// One condition of somebody else's filter, reduced to the fields an app-scoped UDP exemption can
+/// collide with. Anything the analysis does not model becomes [`Cond::Opaque`] and reads as "this
+/// rule may cover the flow": the cost of guessing the other way is silently reversing an
+/// administrator's deny, which is not this tool's decision to make.
+#[derive(Debug, Clone, PartialEq)]
+enum Cond {
+    /// The rule is pinned to one process image.
+    App(Vec<u8>),
+    /// The rule is pinned to one protocol.
+    Proto(u8),
+    /// The rule is pinned to an inclusive remote-port range (an equality is a range of one).
+    Port(u16, u16),
+    /// The rule is pinned to a v4 remote subnet.
+    V4(FWP_V4_ADDR_AND_MASK),
+    /// The rule is pinned to one exact v6 remote address.
+    V6([u8; 16]),
+    /// Another field, an unusual match type, or a value whose shape does not fit its field.
+    Opaque,
+}
+
+impl Flow {
+    /// Whether a remote-port clause can still describe this flow.
+    fn port_inside(self, lo: u16, hi: u16) -> bool {
+        match self {
+            Flow::Dns => (lo..=hi).contains(&DNS_PORT),
+            // The loopback permit covers every port, so a port clause narrows the other rule
+            // without ever excluding this flow.
+            Flow::Loop => true,
+        }
+    }
+
+    /// Whether a v4 remote-address clause can still describe this flow.
+    fn v4_inside(self, am: &FWP_V4_ADDR_AND_MASK) -> bool {
+        match self {
+            // A resolver can be anywhere, so no address clause keeps a DNS query out of a deny.
+            Flow::Dns => true,
+            Flow::Loop => {
+                let lo = u32::from_be_bytes([127, 0, 0, 0]);
+                let mask8 = u32::from_be_bytes([255, 0, 0, 0]);
+                // Two subnets share an address exactly where the bits both pin down agree.
+                (am.addr ^ lo) & am.mask & mask8 == 0
+            }
+        }
+    }
+
+    /// Whether a v6 remote-address clause can still describe this flow.
+    fn v6_inside(self, addr: &[u8; 16]) -> bool {
+        match self {
+            Flow::Dns => true,
+            Flow::Loop => addr == &std::net::Ipv6Addr::LOCALHOST.octets(),
+        }
+    }
+}
+
+/// Whether a foreign block on one of our layers stops a flow that the exemption's hard permit would
+/// then reopen.
+///
+/// Conditions are ANDed, so the rule can reach the flow only while every one of its clauses can. An
+/// app-id clause is the one that matters most: our permit is scoped to a single image, so a rule
+/// aimed at a different process was never going to touch this flow, and treating it as a collision
+/// would deny the exemption to every machine that runs any firewall block for anything else.
+fn contests(conds: &[Cond], flow: Flow, blob: &[u8]) -> bool {
+    conds.iter().all(|c| match c {
+        Cond::App(v) => v.as_slice() == blob,
+        Cond::Proto(p) => *p == IPPROTO_UDP,
+        Cond::Port(lo, hi) => flow.port_inside(*lo, *hi),
+        Cond::V4(am) => flow.v4_inside(am),
+        Cond::V6(a) => flow.v6_inside(a),
+        Cond::Opaque => true,
+    })
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -209,32 +409,129 @@ fn name_identity<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
     Some(s)
 }
 
-/// Whether a stored identity names this image: the basename-only spelling an older build hashed
-/// (case-insensitive — Windows paths are), or a canonical `\device\<volume>` + this image's tail.
+/// How a stored filter identity relates to the image a release is trying to lift.
+///
+/// The question a release has to answer is not "does this name end like mine" but "may this filter
+/// be deleted because of it": a drive-relative tail is shared by every volume that holds the same
+/// relative path, so the volume term a rule was stored under is the only evidence about which copy
+/// the operator meant.
 ///
 /// `path` is what `ale_app_path` resolves to right now, or `None` when the drive no longer maps.
 /// With a mapping the stored path has to *be* it: `C:\Apps\Node.exe` and `D:\Apps\Node.exe` share
 /// the tail `\apps\node.exe`, and lifting one image must never unblock the other — the seeded keys
 /// already cover the resolved path, so the name sweep adds nothing that the mapping cannot confirm.
-/// Without it the tail is the only evidence there is, and the volume term is then checked only for
-/// being a single path segment: there is no way to split `\device\harddiskvolume3\tools\node.exe`
-/// into device and tail, and a bare `ends_with("\\node.exe")` would let releasing `C:\node.exe`
-/// delete the block on `D:\tools\node.exe`.
-fn identity_names(stored: &str, tail: &str, base: &str, path: Option<&str>) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Match {
+    /// The basename-only spelling an older build hashed (case-insensitive — Windows paths are).
+    /// Ours by construction, and it carries no volume term at all.
+    Legacy,
+    /// Byte-for-byte the device path the drive resolves to right now.
+    Resolved,
+    /// `\device\<one volume>` + this image's tail, while the drive does not resolve: the tail is all
+    /// the evidence there is, and the volume term is what it says about which disk the rule is on.
+    Tail(String),
+    /// A `\device\...` name that ends the same way but hides more than one segment ahead of the
+    /// tail: an image installed through a mapped network device the release cannot confirm, or a
+    /// foreign path that merely ends alike. Not safe to delete, only safe to report.
+    Vague,
+    /// Some other image's rule.
+    Foreign,
+}
+
+fn match_of(stored: &str, tail: &str, base: &str, path: Option<&str>) -> Match {
     if stored.eq_ignore_ascii_case(base) {
-        return true;
+        return Match::Legacy;
     }
     let s = stored.to_lowercase();
-    match path {
-        Some(want) => s == want.to_lowercase(),
-        None => match s
-            .strip_suffix(tail)
-            .and_then(|d| d.strip_prefix("\\device\\"))
-        {
-            Some(volume) => !volume.is_empty() && !volume.contains('\\'),
-            None => false,
-        },
+    if let Some(want) = path {
+        return if s == want.to_lowercase() {
+            Match::Resolved
+        } else if identity_vague(&s, tail) {
+            Match::Vague
+        } else {
+            Match::Foreign
+        };
     }
+    match s
+        .strip_suffix(tail)
+        .and_then(|d| d.strip_prefix("\\device\\"))
+    {
+        // The tail may only start at a volume-term edge: `\device\harddiskvolume3\tools\node.exe`
+        // read through the tail `\node.exe` names a different file, not our image seen from a
+        // machine where the drive is gone.
+        Some(volume) if !volume.is_empty() && !volume.contains('\\') => {
+            Match::Tail(volume.to_string())
+        }
+        _ if identity_vague(&s, tail) => Match::Vague,
+        _ => Match::Foreign,
+    }
+}
+
+/// Everything a name sweep learned about one image's candidates.
+#[derive(Default)]
+struct Sweep {
+    /// Identities the live mapping confirms, or the legacy basename spelling names outright.
+    ours: Vec<GUID>,
+    /// Tail-only matches, each paired with the volume term it was stored under.
+    tails: Vec<(String, GUID)>,
+    /// Names that end like this image's but cannot be pinned to one volume segment.
+    vague: usize,
+}
+
+/// What a release is allowed to do with a sweep.
+enum Plan {
+    Delete {
+        keys: Vec<GUID>,
+        vague: usize,
+    },
+    /// The candidates name more than one volume: the release has to stop and say so.
+    Volumes(Vec<String>),
+}
+
+impl Sweep {
+    /// The keys one release may delete, or the volumes that make the answer unknowable.
+    ///
+    /// A tail-only match is accepted while every candidate names the same volume. Two disks holding
+    /// the same relative path mean the dead mapping cannot say which copy was meant, and nothing is
+    /// deleted then — not even the seeded keys: a half-sweep of an ambiguous image leaves the
+    /// operator reading "released" over a rule set that changed in ways they cannot see. A legacy
+    /// basename row is not a tail candidate and stays deletable — it names no volume at all, and a
+    /// release that balked at it could never lift the rules an older build wrote.
+    fn plan(&self) -> Plan {
+        let mut vols: Vec<&str> = self.tails.iter().map(|(v, _)| v.as_str()).collect();
+        vols.sort_unstable();
+        vols.dedup();
+        if vols.len() > 1 {
+            return Plan::Volumes(vols.into_iter().map(str::to_string).collect());
+        }
+        let mut keys = self.ours.clone();
+        keys.extend(self.tails.iter().map(|(_, k)| *k));
+        Plan::Delete {
+            keys,
+            vague: self.vague,
+        }
+    }
+}
+
+/// Classify the identities one release enumerated. Pure over the names so the volume rule — the
+/// part that decides between lifting the operator's block and lifting another disk's — can be
+/// tested without an engine handle, an elevated process, or a drive that has to be unplugged on cue.
+fn sweep_ids<'a>(
+    ids: impl IntoIterator<Item = (&'a str, GUID)>,
+    tail: &str,
+    base: &str,
+    path: Option<&str>,
+) -> Sweep {
+    let mut out = Sweep::default();
+    for (id, key) in ids {
+        match match_of(id, tail, base, path) {
+            Match::Legacy | Match::Resolved => out.ours.push(key),
+            Match::Tail(volume) => out.tails.push((volume, key)),
+            Match::Vague => out.vague += 1,
+            Match::Foreign => {}
+        }
+    }
+    out
 }
 
 /// A name whose tail matches but whose device term is not confirmable as a single volume: an
@@ -731,6 +1028,9 @@ impl Guard {
         };
         let mut lo6 = std::net::Ipv6Addr::LOCALHOST.octets();
         let mut bb = blob_ref(&blob);
+        // Decided before the transaction opens: an unreadable store withholds the permits, and the
+        // cut itself must not be held hostage to a scan that failed.
+        let contested = self.contested(&blob);
         self.transact(|| {
             let mut added = 0usize;
             for v6 in [false, true] {
@@ -790,28 +1090,44 @@ impl Guard {
                     FWP_ACTION_BLOCK,
                     FILTER_WEIGHT,
                 )?;
-                // The exceptions, in their own sublayer under the independent blocks and above
-                // the cut: name resolution and local control channels stay open for a blocked
-                // app, and nothing else's rule can be silenced by them.
-                added += self.add_as(
-                    &format!("{label} keep-dns"),
-                    &[app, udp, port53],
-                    |seed| udp_layers(seed, v6),
-                    SUBLAYER_EXEMPT,
-                    FWP_ACTION_PERMIT,
-                    KEEP_WEIGHT,
-                )?;
-                added += self.add_as(
-                    &format!("{label} keep-loop"),
-                    &[app, udp, loopback],
-                    |seed| udp_layers(seed, v6),
-                    SUBLAYER_EXEMPT,
-                    FWP_ACTION_PERMIT,
-                    KEEP_WEIGHT,
-                )?;
+                // The exceptions, in their own sublayer under the independent blocks and above the
+                // cut: name resolution and local control channels stay open for a blocked app. A
+                // permit written there carries the action-clearing flag, which silences *every*
+                // lower-precedence deny on the flow it matches, so each slot is skipped wherever this
+                // machine already holds a rule of somebody else's covering that flow — per family and
+                // per layer — and the copy an earlier run left there is taken back with it.
+                let dns = format!("{label} keep-dns");
+                let kept = format!("{label} keep-loop");
+                for plane in [Plane::Connect, Plane::Accept] {
+                    if contested.allows(v6, plane, Flow::Dns) {
+                        added += self.add_as(
+                            &dns,
+                            &[app, udp, port53],
+                            |seed| plane_layers(seed, v6, plane),
+                            SUBLAYER_EXEMPT,
+                            FWP_ACTION_PERMIT,
+                            KEEP_WEIGHT,
+                        )?;
+                    } else {
+                        self.retract(&dns, v6, plane)?;
+                    }
+                    if contested.allows(v6, plane, Flow::Loop) {
+                        added += self.add_as(
+                            &kept,
+                            &[app, udp, loopback],
+                            |seed| plane_layers(seed, v6, plane),
+                            SUBLAYER_EXEMPT,
+                            FWP_ACTION_PERMIT,
+                            KEEP_WEIGHT,
+                        )?;
+                    } else {
+                        self.retract(&kept, v6, plane)?;
+                    }
+                }
             }
             Ok(added)
         })
+        .inspect(|_| warn_exemptions(&contested))
     }
 
     /// Lift the datagram cut for one image, leaving a full app block in place if there is one.
@@ -832,14 +1148,16 @@ impl Guard {
     /// installed filter whose *stored name* carries this image's identity.
     ///
     /// The seeds alone are not enough. A release on a machine where `QueryDosDeviceW` now fails
-    /// (disconnected mapped drive — the exact state that strands a block) cannot rebuild the
-    /// device path the keys were hashed from, and the old fallback of guessing the path made the
-    /// release delete nothing and report success. The filters carry their own identity, so match
-    /// on that — against the resolved device path when `path` names one, because a drive-relative
-    /// tail is shared by every volume that holds the same relative path. Only when the mapping is
-    /// dead, nothing matched, and *ambiguous* candidates exist — a tail that fits this image under
-    /// a device term we cannot confirm — does this refuse to guess: it says the release could not be
-    /// located instead of claiming a clean sweep. With no candidates at all, 0 is the truth:
+    /// (disconnected mapped drive — the exact state that strands a block) cannot rebuild the device
+    /// path the keys were hashed from, and the old fallback of guessing the path made the release
+    /// delete nothing and report success. The filters carry their own identity, so match on that —
+    /// against the resolved device path when `path` names one, because a drive-relative tail is
+    /// shared by every volume that holds the same relative path. When the mapping is dead the tail
+    /// sweep is bounded by [`Sweep::plan`]: candidates on two volumes stop the release instead of
+    /// letting one image's release unblock another disk, and the seeds are held back with them,
+    /// because a legacy basename key says nothing about a volume either. Only *ambiguous* candidates
+    /// that survive — a tail under a multi-segment device — get the separate "could not be located"
+    /// report instead of a silent zero. With no candidates at all, 0 is the truth:
     /// `block_app`/`block_udp` only ever install when the mapping works, so a filter we own for this
     /// image can only be named `\device\<volume>` + tail or the basename, and both forms are matched
     /// above.
@@ -853,28 +1171,44 @@ impl Guard {
         let tail = image_tail(image);
         let base = image.rsplit(['\\', '/']).next().unwrap_or(image);
         self.transact(|| {
-            let mut keys: Vec<GUID> = seeds.iter().map(|(s, _)| key_of(s)).collect();
-            let mut vague = 0usize;
-            for f in self.list()? {
-                let Some(id) = name_identity(&f.name, prefix) else {
-                    continue;
-                };
-                if identity_names(id, &tail, base, path) {
-                    keys.push(f.key);
-                } else if identity_vague(id, &tail) {
-                    vague += 1;
+            let seen: Vec<(String, GUID)> = self
+                .list()?
+                .iter()
+                .filter_map(|f| name_identity(&f.name, prefix).map(|id| (id.to_string(), f.key)))
+                .collect();
+            let removed = match sweep_ids(
+                seen.iter().map(|(id, k)| (id.as_str(), *k)),
+                &tail,
+                base,
+                path,
+            )
+            .plan()
+            {
+                Plan::Volumes(vols) => {
+                    anyhow::bail!(
+                        "{}",
+                        t!(
+                            "未能释放 {image} 的过滤器：该盘符当前无法解析为设备路径，而同一相对路径同时装在 {vols:?} 上。无法判断哪一份是你指的镜像，本次未删除任何规则；请接回该磁盘后重试，或用 unblock-all",
+                            "could not release the filters for {image}: its drive does not resolve to a device path, and the same relative path is installed on {vols:?}. Nothing says which copy was meant, so no rule was removed; reconnect the drive and release again, or use unblock-all"
+                        )
+                    );
                 }
-            }
-            let removed = self.delete_keys(&keys)?;
-            if removed == 0 && vague > 0 && path.is_none() {
-                anyhow::bail!(
-                    "{}",
-                    t!(
-                        "未能定位 {image} 的过滤器：该盘符当前无法解析为设备路径，存储的规则无法安全确认；请接回该磁盘后重试，或用 unblock-all",
-                        "could not locate the filters for {image}: its drive does not resolve to a device path right now, so the stored rules cannot be confirmed safely. Reconnect the drive and release again, or use unblock-all"
-                    )
-                );
-            }
+                Plan::Delete { keys: ours, vague } => {
+                    let mut keys: Vec<GUID> = seeds.iter().map(|(s, _)| key_of(s)).collect();
+                    keys.extend(ours);
+                    let removed = self.delete_keys(&keys)?;
+                    if removed == 0 && vague > 0 && path.is_none() {
+                        anyhow::bail!(
+                            "{}",
+                            t!(
+                                "未能定位 {image} 的过滤器：该盘符当前无法解析为设备路径，存储的规则无法安全确认；请接回该磁盘后重试，或用 unblock-all",
+                                "could not locate the filters for {image}: its drive does not resolve to a device path right now, so the stored rules cannot be confirmed safely. Reconnect the drive and release again, or use unblock-all"
+                            )
+                        );
+                    }
+                    removed
+                }
+            };
             Ok(removed)
         })
     }
@@ -1185,16 +1519,17 @@ impl Guard {
     /// same handle to be called again for the rest, so this is a page size, not a limit.
     const ENUM_PAGE: u32 = 512;
 
-    /// Walk every filter carrying our provider key and keep what `parse` accepts. The engine
-    /// rejects a provider-scoped enum template (FWP_E_NEVER_MATCH), so ownership is matched here.
-    /// The returned array is a list of pointers to FWPM_FILTER0, not a struct array.
+    /// Walk every filter `keep` accepts and collect what `parse` returns. The engine rejects a
+    /// provider-scoped enum template (FWP_E_NEVER_MATCH), so ownership is matched here. The returned
+    /// array is a list of pointers to FWPM_FILTER0, not a struct array.
     ///
-    /// Paged: reading one page and stopping means every owned filter past entry `ENUM_PAGE` is
-    /// invisible to the sweep, which then reports a clean result while a persistent deny keeps
-    /// dropping traffic. Each page is its own allocation and has to be returned before the next
-    /// call.
-    fn enum_owned<T>(
+    /// Paged: reading one page and stopping means every filter past entry `ENUM_PAGE` is invisible to
+    /// the sweep, which then reports a clean result while a persistent deny keeps dropping traffic.
+    /// Each page is its own allocation and has to be returned before the next call, so `parse` has to
+    /// hand back owned data.
+    fn enum_rows<T>(
         &self,
+        mut keep: impl FnMut(&FWPM_FILTER0) -> bool,
         mut parse: impl FnMut(&FWPM_FILTER0) -> Option<T>,
     ) -> anyhow::Result<Vec<T>> {
         let mut out = Vec::new();
@@ -1223,12 +1558,7 @@ impl Guard {
                             },
                             None => continue,
                         };
-                        let owned = f
-                            .providerKey
-                            .as_ref()
-                            .map(|p| *p == PROVIDER)
-                            .unwrap_or(false);
-                        if owned {
+                        if keep(f) {
                             if let Some(v) = parse(f) {
                                 out.push(v);
                             }
@@ -1249,6 +1579,103 @@ impl Guard {
             None => Ok(out),
             Some(e) => Err(e),
         }
+    }
+
+    /// Whether the engine row is one of this tool's filters.
+    fn owned(f: &FWPM_FILTER0) -> bool {
+        unsafe { f.providerKey.as_ref() }
+            .map(|p| *p == PROVIDER)
+            .unwrap_or(false)
+    }
+
+    /// Every filter carrying our provider key, as far as `parse` accepts them.
+    fn enum_owned<T>(
+        &self,
+        parse: impl FnMut(&FWPM_FILTER0) -> Option<T>,
+    ) -> anyhow::Result<Vec<T>> {
+        self.enum_rows(Self::owned, parse)
+    }
+
+    /// Take back the exemption one slot of the cut would otherwise carry.
+    ///
+    /// Declining to write an override only protects a machine that never had one, so refusing a slot
+    /// also deletes the copy an earlier run left there — otherwise the refusal would apply to fresh
+    /// installs while the stale permit went on silencing the very deny the scan found.
+    fn retract(&self, label: &str, v6: bool, plane: Plane) -> anyhow::Result<()> {
+        let keys: Vec<GUID> = plane_layers(label, v6, plane)
+            .iter()
+            .map(|(seed, _)| key_of(seed))
+            .collect();
+        self.delete_keys(&keys).map(|_| ())
+    }
+
+    /// The exemptions this machine's own rules make unsafe, before a single one of them is written.
+    ///
+    /// A permit carrying `FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` does not merely outrank the deny this
+    /// tool wrote below it — it takes the action-write from *every* lower-precedence filter that
+    /// matches the same flow, including one an administrator or another product installed for that
+    /// traffic. Our sublayers sit near the top of the u16 weight range, so "lower precedence" means
+    /// in practice: anything that is not ours. The exemption is therefore ours to write only while
+    /// no foreign block reaches the flow it names, which is what this reads the store for.
+    ///
+    /// Judged per address family and per authorization layer: an inbound firewall rule cannot make
+    /// an outbound name lookup unsafe to permit, and a v4 rule has nothing to say about v6. What
+    /// cannot be read is treated as unreachable-by-assumption — the scan failing withholds both
+    /// exemptions rather than installing the hard permits nobody checked.
+    ///
+    /// Read at the moment the cut is written. A deny that somebody installs *after* one of our
+    /// permits is already in the store is not re-audited until this image's policy is written again
+    /// (`block`, `unblock` + `block`, or a `--force` re-apply), and lifting the cut wholesale removes
+    /// the override with it. Nothing here watches the store between writes: a periodic re-scan would
+    /// enumerate every filter on the machine on a timer, which is a cost this tool refuses to pay.
+    fn contested(&self, blob: &[u8]) -> Contested {
+        let layers: [([GUID; 2], bool); 2] = [
+            (
+                [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+                ],
+                false,
+            ),
+            (
+                [
+                    FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+                ],
+                true,
+            ),
+        ];
+        let mut out = Contested::default();
+        let rows = match self.enum_rows(
+            |f| !Self::owned(f) && f.action.r#type == FWP_ACTION_BLOCK,
+            |f| Some((f.layerKey, f.displayData.name, conds_of(f))),
+        ) {
+            Ok(rows) => rows,
+            Err(e) => {
+                out.failed = Some(e.to_string());
+                return out;
+            }
+        };
+        for (layer, pw, conds) in rows {
+            let Some((_, v6)) = layers.iter().find(|(l, _)| l.contains(&layer)) else {
+                continue;
+            };
+            let v6 = *v6;
+            let name = from_pwstr(pw);
+            for plane in [Plane::Connect, Plane::Accept] {
+                for flow in [Flow::Dns, Flow::Loop] {
+                    if contests(&conds, flow, blob) {
+                        out.hits.push(Hit {
+                            v6,
+                            plane,
+                            flow,
+                            name: name.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Every filter we own, as far as `status`, the enumerated release and the kill switch need
@@ -1319,6 +1746,82 @@ fn blob_ref(blob: &[u8]) -> FWP_BYTE_BLOB {
     }
 }
 
+/// The modelled clauses of a filter the engine handed back, copied out while its buffer is alive. A
+/// filter with no conditions is the widest rule there is, and an empty list is what says so.
+fn conds_of(f: &FWPM_FILTER0) -> Vec<Cond> {
+    let n = f.numFilterConditions as usize;
+    if n == 0 || f.filterCondition.is_null() {
+        return Vec::new();
+    }
+    unsafe { std::slice::from_raw_parts(f.filterCondition, n) }
+        .iter()
+        .map(cond_of)
+        .collect()
+}
+
+/// One condition as far as this analysis can read it. Everything surprising is `Cond::Opaque`, which
+/// counts against the permit: a clause the tool cannot interpret must not be quietly skipped, because
+/// skipping it is how an exemption ends up reversing a deny it was never meant to touch.
+fn cond_of(c: &FWPM_FILTER_CONDITION0) -> Cond {
+    let v = c.conditionValue;
+    let app = c.fieldKey == FWPM_CONDITION_ALE_APP_ID;
+    let proto = c.fieldKey == FWPM_CONDITION_IP_PROTOCOL;
+    let port = c.fieldKey == FWPM_CONDITION_IP_REMOTE_PORT;
+    let addr = c.fieldKey == FWPM_CONDITION_IP_REMOTE_ADDRESS;
+    if !app && !proto && !port && !addr {
+        return Cond::Opaque;
+    }
+    // Every clause below is modelled only in its positive form. A negated or ranged *address* clause,
+    // a set, a flags match: all of them describe a flow this tool cannot place, so none of them may
+    // be used to argue that a permit is safe.
+    let equal = c.matchType == FWP_MATCH_EQUAL;
+    if app {
+        return match (equal, v.r#type) {
+            (true, FWP_BYTE_BLOB_TYPE) => match unsafe { v.Anonymous.byteBlob.as_ref() } {
+                Some(b) if !b.data.is_null() && b.size > 0 => Cond::App(
+                    unsafe { std::slice::from_raw_parts(b.data, b.size as usize) }.to_vec(),
+                ),
+                _ => Cond::Opaque,
+            },
+            _ => Cond::Opaque,
+        };
+    }
+    if proto {
+        return match (equal, v.r#type) {
+            (true, FWP_UINT8) => Cond::Proto(unsafe { v.Anonymous.uint8 }),
+            _ => Cond::Opaque,
+        };
+    }
+    if port {
+        return match (c.matchType, v.r#type) {
+            (FWP_MATCH_EQUAL, FWP_UINT16) => {
+                let p = unsafe { v.Anonymous.uint16 };
+                Cond::Port(p, p)
+            }
+            (FWP_MATCH_RANGE, FWP_RANGE_TYPE) => match unsafe { v.Anonymous.rangeValue.as_ref() } {
+                Some(r) if r.valueLow.r#type == FWP_UINT16 && r.valueHigh.r#type == FWP_UINT16 => {
+                    let lo = unsafe { r.valueLow.Anonymous.uint16 };
+                    let hi = unsafe { r.valueHigh.Anonymous.uint16 };
+                    Cond::Port(lo.min(hi), lo.max(hi))
+                }
+                _ => Cond::Opaque,
+            },
+            _ => Cond::Opaque,
+        };
+    }
+    match (equal, v.r#type) {
+        (true, FWP_V4_ADDR_MASK) => match unsafe { v.Anonymous.v4AddrMask.as_ref() } {
+            Some(am) => Cond::V4(*am),
+            None => Cond::Opaque,
+        },
+        (true, FWP_BYTE_ARRAY16_TYPE) => match unsafe { v.Anonymous.byteArray16.as_ref() } {
+            Some(a) => Cond::V6(a.byteArray16),
+            None => Cond::Opaque,
+        },
+        _ => Cond::Opaque,
+    }
+}
+
 fn from_pwstr(p: PWSTR) -> String {
     if p.is_null() {
         return String::new();
@@ -1353,6 +1856,95 @@ fn tracing(code: u32, what: &str, ctx: &str) {
 mod tests {
     use super::*;
     use windows::Win32::NetworkManagement::WindowsFilteringPlatform::FWP_MATCH_NOT_EQUAL;
+
+    /// Whether a release with these inputs would delete a filter carrying this stored identity.
+    fn hits(stored: &str, tail: &str, base: &str, path: Option<&str>) -> bool {
+        matches!(
+            match_of(stored, tail, base, path),
+            Match::Legacy | Match::Resolved | Match::Tail(_)
+        )
+    }
+
+    /// Whether the same release saw the name but refused to act on it: a device term it cannot tie
+    /// to one volume is worth reporting, never worth deleting.
+    fn vague(stored: &str, tail: &str) -> bool {
+        matches!(match_of(stored, tail, "unrelated.exe", None), Match::Vague)
+    }
+
+    /// A stored identity and the key its label would hash to, for the sweep tests.
+    fn candidate(prefix: &str, id: &str) -> (String, GUID) {
+        (id.to_string(), key_of(&format!("{prefix}{id}")))
+    }
+
+    /// I7: a disconnected drive turns the tail sweep into the only evidence there is, and one tail
+    /// fits every volume that holds the same relative path. Two volumes means the release cannot say
+    /// which copy the operator named, so it deletes nothing at all — including the seeded keys,
+    /// which carry no volume either.
+    #[test]
+    fn a_tail_sweep_across_two_volumes_releases_nothing() {
+        let tail = "\\apps\\node.exe";
+        let c = "\\device\\harddiskvolume3\\apps\\node.exe";
+        let d = "\\device\\harddiskvolume7\\apps\\node.exe";
+
+        // One volume, however many of its filters match: still one image.
+        let one = sweep_ids(
+            [candidate(UDP_PREFIX, d), candidate(APP_PREFIX, d)]
+                .iter()
+                .map(|(id, k)| (id.as_str(), *k)),
+            tail,
+            "node.exe",
+            None,
+        );
+        assert!(
+            matches!(one.plan(), Plan::Delete { keys, vague: 0 } if keys.len() == 2),
+            "the same volume's two rules are not an ambiguity"
+        );
+
+        // Two volumes: nothing is deleted, and the report names both disks it found.
+        let two = sweep_ids(
+            [candidate(UDP_PREFIX, c), candidate(APP_PREFIX, d)]
+                .iter()
+                .map(|(id, k)| (id.as_str(), *k)),
+            tail,
+            "node.exe",
+            None,
+        );
+        match two.plan() {
+            Plan::Volumes(vols) => assert_eq!(vols, vec!["harddiskvolume3", "harddiskvolume7"]),
+            Plan::Delete { keys, .. } => {
+                panic!("a two-volume tail sweep deleted {} filters", keys.len())
+            }
+        }
+
+        // A legacy basename alongside one volume's tail does not create a second volume: it names no
+        // disk at all, and refusing it would strand the rules an older build left installed.
+        let mixed = sweep_ids(
+            [candidate(UDP_PREFIX, "Node.exe"), candidate(APP_PREFIX, d)]
+                .iter()
+                .map(|(id, k)| (id.as_str(), *k)),
+            tail,
+            "node.exe",
+            None,
+        );
+        assert!(
+            matches!(mixed.plan(), Plan::Delete { keys, vague: 0 } if keys.len() == 2),
+            "the basename sweep is the only way an old cut ever gets lifted"
+        );
+
+        // While the drive resolves, the exact path decides and no ambiguity can arise.
+        let live = sweep_ids(
+            [candidate(UDP_PREFIX, c), candidate(APP_PREFIX, d)]
+                .iter()
+                .map(|(id, k)| (id.as_str(), *k)),
+            tail,
+            "node.exe",
+            Some(c),
+        );
+        assert!(
+            matches!(live.plan(), Plan::Delete { keys, vague: 1 } if keys.len() == 1),
+            "a live mapping must not sweep by suffix"
+        );
+    }
 
     /// Two installs that used to collide: the same exe under different roots must not share a
     /// single filter key, or blocking one replaces the block on the other.
@@ -1486,13 +2078,13 @@ mod tests {
         ] {
             let id = name_identity(&name, prefix).unwrap_or_else(|| panic!("no peel: {name}"));
             assert!(
-                identity_names(id, tail, base, Some(path)),
+                hits(id, tail, base, Some(path)),
                 "{name} -> {id} did not name the image"
             );
         }
         // An endpoint rule must never answer to an app release, and vice versa.
         let remote = "pcdn-guard: block remote [203.0.113.7]:443 tcp connect";
-        assert!(!identity_names(
+        assert!(!hits(
             name_identity(remote, APP_PREFIX).unwrap(),
             tail,
             base,
@@ -1506,14 +2098,14 @@ mod tests {
     fn release_matching_cannot_eat_a_different_image() {
         let tail = "\\node.exe";
         // Two volumes' distinct paths that end the same way: only the exact one is ours.
-        assert!(identity_names(
+        assert!(hits(
             "\\device\\harddiskvolume3\\node.exe",
             tail,
             "node.exe",
             None
         ));
         assert!(
-            !identity_names(
+            !hits(
                 "\\device\\harddiskvolume3\\tools\\node.exe",
                 tail,
                 "node.exe",
@@ -1524,31 +2116,25 @@ mod tests {
         // A deeper tail matches its own image anywhere under a volume, and only vague under a
         // multi-segment (network) device the release cannot confirm.
         let deep = "\\apps\\node.exe";
-        assert!(identity_names(
+        assert!(hits(
             "\\device\\harddiskvolume3\\apps\\node.exe",
             deep,
             "node.exe",
             None
         ));
-        assert!(!identity_names(
+        assert!(!hits(
             "\\device\\mup\\server\\share\\apps\\node.exe",
             deep,
             "x.exe",
             None
         ));
-        assert!(identity_vague(
-            "\\device\\mup\\server\\share\\apps\\node.exe",
-            deep
-        ));
-        assert!(!identity_vague(
-            "\\device\\harddiskvolume3\\xnode.exe",
-            tail
-        ));
+        assert!(vague("\\device\\mup\\server\\share\\apps\\node.exe", deep));
+        assert!(!vague("\\device\\harddiskvolume3\\xnode.exe", tail));
         // Legacy basename names, either case.
-        assert!(identity_names("Node.exe", deep, "node.exe", None));
+        assert!(hits("Node.exe", deep, "node.exe", None));
     }
 
-    /// Finding #20: the drive-relative tail is a fallback for a dead mapping, not a second identity.
+    /// The drive-relative tail is a fallback for a dead mapping, not a second identity.
     /// `C:\Apps\Node.exe` and `D:\Apps\Node.exe` end the same way, so while the drive resolves the
     /// release has to match the whole device path it just rebuilt.
     #[test]
@@ -1556,22 +2142,22 @@ mod tests {
         let c = "\\device\\harddiskvolume3\\apps\\node.exe";
         let d = "\\device\\harddiskvolume7\\apps\\node.exe";
         let deep = "\\apps\\node.exe";
-        assert!(identity_names(c, deep, "node.exe", Some(c)));
+        assert!(hits(c, deep, "node.exe", Some(c)));
         assert!(
-            !identity_names(d, deep, "node.exe", Some(c)),
+            !hits(d, deep, "node.exe", Some(c)),
             "unblocking the C: image also deleted the D: filters"
         );
-        assert!(identity_names(d, deep, "node.exe", Some(d)));
+        assert!(hits(d, deep, "node.exe", Some(d)));
         // Case and separator survive the comparison, because both sides come out of
         // `ale_app_path` normalized and the stored name came out of it earlier.
-        assert!(identity_names(
+        assert!(hits(
             d,
             deep,
             "node.exe",
             Some("\\Device\\HarddiskVolume7\\Apps\\Node.exe")
         ));
         // Only an unmappable drive falls back to the tail sweep.
-        assert!(identity_names(d, deep, "node.exe", None));
+        assert!(hits(d, deep, "node.exe", None));
     }
 
     /// A UDP exemption must not outrank an independent remote block: the ordering lever between
@@ -1584,7 +2170,7 @@ mod tests {
         assert_ne!(SUBLAYER_EXEMPT, SUBLAYER_CUT);
     }
 
-    /// Finding #21: the cut's keeps win over the cut's own deny through the action-write right, not
+    /// The cut's keeps win over the cut's own deny through the action-write right, not
     /// through rank — so a permit carries `CLEAR_ACTION_RIGHT` and a deny never does, while the
     /// sublayer order that keeps them under an independent block stays untouched.
     #[test]
@@ -1608,6 +2194,159 @@ mod tests {
             assert!(BLOCK_SUB_WEIGHT > EXEMPT_SUB_WEIGHT);
             assert!(EXEMPT_SUB_WEIGHT > CUT_SUB_WEIGHT);
         };
+    }
+
+    /// A hard permit silences every lower-precedence deny on its flow, not only the cut's own, so an
+    /// exemption may be written only where nothing of somebody else's already denies that flow. This
+    /// is the judgement the tool must not guess at: a rule it cannot place counts as covering the flow.
+    #[test]
+    fn another_provider_s_denies_decide_where_an_exemption_may_land() {
+        let ours = blob_of(r"\device\harddiskvolume3\apps\node.exe");
+        let not_ours = blob_of(r"\device\harddiskvolume3\apps\other.exe");
+        let udp = Cond::Proto(IPPROTO_UDP);
+        let dns = Cond::Port(DNS_PORT, DNS_PORT);
+        let v4 = |o: [u8; 4], m: [u8; 4]| {
+            Cond::V4(FWP_V4_ADDR_AND_MASK {
+                addr: u32::from_be_bytes(o),
+                mask: u32::from_be_bytes(m),
+            })
+        };
+        // No conditions at all is the widest rule there is: it stops both exempted flows.
+        assert!(contests(&[], Flow::Dns, &ours));
+        assert!(contests(&[], Flow::Loop, &ours));
+        // A rule aimed at a different image never described this flow, and our permit is app-scoped
+        // too. Treating every foreign block as a collision would deny the exemption to most machines.
+        let other = [Cond::App(not_ours), udp.clone()];
+        assert!(!contests(&other, Flow::Dns, &ours));
+        assert!(!contests(&other, Flow::Loop, &ours));
+        // Same image, wrong protocol: a TCP deny is not about a UDP exception either way.
+        let tcp = [Cond::App(ours.clone()), Cond::Proto(IPPROTO_TCP)];
+        assert!(!contests(&tcp, Flow::Dns, &ours));
+        assert!(!contests(&tcp, Flow::Loop, &ours));
+        // A port clause excludes the DNS flow when 53 is outside it, and says nothing about loopback,
+        // whose exemption permits every port.
+        let off = [Cond::App(ours.clone()), udp.clone(), Cond::Port(80, 80)];
+        assert!(!contests(&off, Flow::Dns, &ours));
+        assert!(contests(&off, Flow::Loop, &ours));
+        for range in [Cond::Port(0, 52), Cond::Port(54, u16::MAX)] {
+            let split = [Cond::App(ours.clone()), udp.clone(), range];
+            assert!(
+                !contests(&split, Flow::Dns, &ours),
+                "a deny that cannot reach port 53 cannot need the DNS exemption"
+            );
+        }
+        assert!(contests(
+            &[dns.clone(), Cond::App(ours.clone())],
+            Flow::Dns,
+            &ours
+        ));
+        // An address clause excludes the loopback flow when it holds no 127/8 address, and never
+        // excludes a DNS query, whose resolver is anywhere.
+        let lan = [
+            Cond::App(ours.clone()),
+            udp.clone(),
+            v4([10, 0, 0, 0], [255, 0, 0, 0]),
+        ];
+        assert!(!contests(&lan, Flow::Loop, &ours));
+        assert!(contests(&lan, Flow::Dns, &ours));
+        let wide = [
+            Cond::App(ours.clone()),
+            udp.clone(),
+            v4([0, 0, 0, 0], [0, 0, 0, 0]),
+        ];
+        assert!(contests(&wide, Flow::Loop, &ours));
+        let host = [
+            Cond::App(ours.clone()),
+            udp.clone(),
+            v4([127, 0, 0, 1], [255, 255, 255, 255]),
+        ];
+        assert!(contests(&host, Flow::Loop, &ours));
+        let lo6 = [
+            Cond::App(ours.clone()),
+            udp.clone(),
+            Cond::V6(std::net::Ipv6Addr::LOCALHOST.octets()),
+        ];
+        assert!(contests(&lo6, Flow::Loop, &ours));
+        let other6 = [
+            Cond::App(ours.clone()),
+            udp.clone(),
+            Cond::V6(std::net::Ipv6Addr::new(2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets()),
+        ];
+        assert!(!contests(&other6, Flow::Loop, &ours));
+        // A field this analysis does not model constrains something the exemption does not name, so
+        // it cannot be used to argue the permit is safe.
+        let opaque = [Cond::App(ours.clone()), Cond::Opaque];
+        assert!(contests(&opaque, Flow::Dns, &ours));
+        assert!(contests(&opaque, Flow::Loop, &ours));
+    }
+
+    /// The refusal is per address family and per authorization layer, and an unreadable store
+    /// withholds every permit rather than assuming the ones nobody checked are fine.
+    #[test]
+    fn a_held_back_exemption_is_held_back_for_one_slot_only() {
+        let mut c = Contested::default();
+        assert!(!c.any());
+        assert!(c.allows(false, Plane::Connect, Flow::Dns));
+        c.hits.push(Hit {
+            v6: false,
+            plane: Plane::Accept,
+            flow: Flow::Dns,
+            name: "Block inbound UDP from the Internet".into(),
+        });
+        assert!(c.any());
+        assert!(!c.allows(false, Plane::Accept, Flow::Dns));
+        assert!(
+            c.allows(false, Plane::Connect, Flow::Dns),
+            "an inbound rule cannot make an outbound name lookup unsafe to permit"
+        );
+        assert!(c.allows(true, Plane::Accept, Flow::Dns));
+        assert!(c.allows(false, Plane::Accept, Flow::Loop));
+        assert_eq!(
+            c.listed(Flow::Dns),
+            vec!["Block inbound UDP from the Internet".to_string()]
+        );
+        assert!(c.listed(Flow::Loop).is_empty());
+        c.failed = Some("FwpmFilterEnum0: denied".into());
+        assert!(
+            !c.allows(true, Plane::Connect, Flow::Loop),
+            "a scan that could not run proves nothing safe"
+        );
+    }
+
+    /// Each permit slot is exactly one filter, and its name says which layer it belongs to: the tag
+    /// and the layer must agree, or a retraction would delete the other plane's permit and leave the
+    /// contested one installed. The seeds must also hash the same keys the installer writes.
+    #[test]
+    fn an_exemption_name_names_the_layer_it_was_written_for() {
+        let label = r"pcdn-guard: cut-udp \device\harddiskvolume3\node.exe keep-dns";
+        for (v6, connect, accept) in [
+            (
+                false,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+            ),
+            (
+                true,
+                FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+                FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+            ),
+        ] {
+            let full = udp_layers(label, v6);
+            for (plane, want) in [(Plane::Connect, connect), (Plane::Accept, accept)] {
+                let got = plane_layers(label, v6, plane);
+                assert_eq!(got.len(), 1, "{v6} {plane:?}");
+                assert_eq!(got[0].1, want);
+                // The same slot read out of the full pair hashes to the same key, so a permit written
+                // before this split still gets found and taken back.
+                let tag = if plane == Plane::Connect {
+                    "-connect"
+                } else {
+                    "-accept"
+                };
+                let seed = &full.iter().find(|(s, _)| s.ends_with(tag)).unwrap().0;
+                assert_eq!(key_of(seed), key_of(&got[0].0));
+            }
+        }
     }
 
     /// `--proto` values outside 6/17 are rules of their own: a named release must name the
@@ -1945,7 +2684,7 @@ mod tests {
         ));
     }
 
-    /// Finding #19: a rule this build wrote for *every* protocol is a rule of its own. Releasing TCP
+    /// A rule this build wrote for *every* protocol is a rule of its own. Releasing TCP
     /// may reach the first build's protocol-less spelling of the same endpoint, and must not spend
     /// the current any-protocol pin that a later `unblock --domain` still owes.
     #[test]

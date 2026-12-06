@@ -42,9 +42,10 @@ fn write_power(h: HANDLE, st: &PROCESS_POWER_THROTTLING_STATE) -> windows::core:
     }
 }
 
-/// What a pid looks like now, compared with the instance we recorded.
+/// What a pid looks like now, compared with the instance we recorded. Public because
+/// [`Target::retires_with`] takes it, and a caller with no live process must be able to name one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Instance {
+pub enum Instance {
     /// Still the process we measured.
     Same,
     /// We never read its creation time, so there is nothing to compare against.
@@ -80,6 +81,15 @@ pub struct Target {
     /// ignores it under no energy pressure, so this records the request, not the effect.
     #[serde(default)]
     pub power: bool,
+    /// Which application of the soft limit this row is the undo for, from [`crate::win::new_claim`].
+    ///
+    /// One instance can be acted on twice — the engine and a shell, or a release that never got its
+    /// record written — and every field above can come out identical for both. Contents therefore
+    /// cannot say whose release finished a row, which is how a completed release deletes a pending
+    /// record and leaves the next throttle at IDLE with nothing to read. `0` is a row this build
+    /// never stamped: an older file, or one hand-written, and matched the way it always was.
+    #[serde(default)]
+    pub claim: u64,
 }
 
 /// Reads both shapes the ledger has ever had.
@@ -129,6 +139,7 @@ impl<'de> serde::Deserialize<'de> for Target {
                     created: 0,
                     priority,
                     power: false,
+                    claim: 0,
                 })
             }
 
@@ -145,6 +156,7 @@ impl<'de> serde::Deserialize<'de> for Target {
                         "created" => out.created = a.next_value()?,
                         "priority" => out.priority = a.next_value()?,
                         "power" => out.power = a.next_value()?,
+                        "claim" => out.claim = a.next_value()?,
                         // A field this build does not know is still somebody's undo record: keep
                         // the row and the class it carries rather than calling the file corrupt.
                         _ => {
@@ -177,6 +189,7 @@ pub fn target(pid: u32) -> Target {
                 created: procs::created(pid),
                 priority: 0,
                 power: false,
+                claim: 0,
             }
         }
     };
@@ -188,6 +201,7 @@ pub fn target(pid: u32) -> Target {
         created,
         priority,
         power: false,
+        claim: 0,
     }
 }
 
@@ -263,23 +277,61 @@ pub fn priority(pid: u32) -> Option<u32> {
     }
 }
 
-/// Whether a ledger row still describes a live throttle, given what the process reads back.
+/// Whether an unstamped row reads back as spent: the live process answers at the class the row
+/// saved, which is what a finished restore leaves there.
 ///
-/// A release that finished leaves the pid at the class the row saved, so a different answer means
-/// the number is being held down right now — by us, or by a second writer that recorded its own
-/// undo against the same pid and stamp. A creation stamp cannot tell the two apart, and retiring
-/// their row would strand the process at IDLE with nothing left to read.
-///
-/// `None` is the process being gone, protected, or unreadable: no live throttle the row can still
-/// stand for, so keeping it would leave a phantom undo.
-fn applied_now(row: &Target, current: Option<u32>) -> bool {
-    matches!(current, Some(cur) if cur != row.priority)
+/// Only meaningful for a row nobody stamped, since a stamped row is retired by the release carrying
+/// the same claim. A `None` here is the OS refusing to say, and a refusal is not a release: the
+/// class may still be ours, and a row dropped on that reading is a throttle nobody can undo.
+fn reads_restored(row: &Target, current: Option<u32>) -> bool {
+    matches!(current, Some(cur) if cur == row.priority)
 }
 
 impl Target {
-    /// [`applied_now`] with the class read off the live process.
-    pub fn still_applied(&self) -> bool {
-        applied_now(self, priority(self.pid))
+    /// Whether a completed release of `self` retires the ledger row `row`.
+    ///
+    /// Two applications of the soft limit on one instance can agree on every field the ledger
+    /// stores, so a release that matches on contents retires whichever row reads the same — the
+    /// pending record a second writer journaled moments earlier included. The claim answers what
+    /// contents cannot: a stamped row is spent only for the release carrying the same claim, so the
+    /// other writer's undo stands until its own release finishes.
+    ///
+    /// `now` and `current` are what the OS says about the row's instance and its class; a caller
+    /// without a live process — a test — answers them by hand.
+    pub fn retires_with(&self, row: &Target, now: Instance, current: Option<u32>) -> bool {
+        if self.claim != 0 || row.claim != 0 {
+            return self.retires_by_record(row);
+        }
+        match now {
+            // Gone or handed to a stranger: whatever was set left with the process.
+            Instance::Gone | Instance::Reused => true,
+            // A protected process that will not identify itself may still be sitting on our class.
+            Instance::Unreadable => false,
+            Instance::Same | Instance::Unknown => {
+                self.still_ours(row) && reads_restored(row, current)
+            }
+        }
+    }
+
+    /// The rule that needs no live process: whether two rows name the same act.
+    ///
+    /// A row this build stamped is retired by the release carrying that stamp and nothing else, so
+    /// the caller can decide while it holds the ledger's lock, without opening every pid it is about
+    /// to prune. Where neither side was stamped — a file from an older build, or one written by hand
+    /// — the whole record is the identity, which is the rule this file had before claims existed.
+    pub fn retires_by_record(&self, row: &Target) -> bool {
+        if self.claim != 0 || row.claim != 0 {
+            return self.claim == row.claim && self.same_claim(row);
+        }
+        self == row
+    }
+
+    /// [`Self::retires_with`] with both answers read off the live process.
+    pub fn retires(&self, row: &Target) -> bool {
+        if self.claim != 0 || row.claim != 0 {
+            return self.retires_by_record(row);
+        }
+        self.retires_with(row, instance(*row), priority(row.pid))
     }
 }
 
@@ -340,12 +392,17 @@ fn set_as(t: Target, on: bool, now: Instance) -> anyhow::Result<Target> {
         // Nothing in this record identifies the instance it was written against, so no reading of
         // the live process can tell our IDLE from an IDLE somebody else chose: a different process
         // that legitimately runs idle passes the class check, and writing the dead process's saved
-        // class to it would be a privilege change dressed as a restore. The row stays on the ledger
-        // with the reason, and the operator decides — `throttle --off --pid N` after confirming who
-        // holds the number, or leave it and let the process' own lifetime settle it.
+        // class to it would be a privilege change dressed as a restore.
+        //
+        // Asking the operator to run the release again after checking the pid is no help: the same
+        // unstamped row is what that command reloads, so it refuses the same way. What settles it is
+        // outside this tool — confirm the process behind the number, then set the class the row
+        // names by hand, or leave the pid alone and let the process' own lifetime finish the
+        // question. The row stays on the ledger either way, with the class written out.
         anyhow::bail!(
-            "the creation time of pid {} is unknown, so its IDLE class cannot be tied to the process we throttled; leaving it alone",
-            t.pid
+            "the creation time of pid {} is unknown, so its IDLE class cannot be tied to the process we throttled; nothing was written. Its saved class is 0x{:04x}: confirm the process behind the pid and set that class yourself, or let the process exit",
+            t.pid,
+            t.priority
         );
     }
     let h = open(
@@ -401,6 +458,16 @@ fn set_as(t: Target, on: bool, now: Instance) -> anyhow::Result<Target> {
     if on {
         return Ok(Target {
             power: pw.is_ok(),
+            // The row's identity as one application of the limit. A caller that journaled the
+            // pending record before writing already named the application, and keeps that claim:
+            // the row on disk and the row this call returns have to be the same act, or the
+            // release that follows cannot find what it just undid. A bare `target()` probe is
+            // unstamped, so the act gets its name here.
+            claim: if t.claim == 0 {
+                crate::win::new_claim()
+            } else {
+                t.claim
+            },
             ..t
         });
     }
@@ -413,6 +480,64 @@ fn set_as(t: Target, on: bool, now: Instance) -> anyhow::Result<Target> {
         );
     }
     Ok(Target { power: false, ..t })
+}
+
+/// Lift a power-throttle request from a process this tool no longer has a record of.
+///
+/// Every release reads the ledger first, because the record is what names the class to put back. When
+/// a state write failed and its rollback restored the class but could not clear the power hint, the
+/// leftover is named nowhere: `throttle --off --pid N` reloads an empty ledger, has no class to
+/// restore, and the one lever still owed goes unreachable — while the operator is told to restore a
+/// priority class that is already correct. Clearing that request needs no class at all.
+///
+/// So this is offered only for the half of the job that is verifiably finished: the process must
+/// answer, must still be the stamped instance, and must not be sitting at the class this tool leaves
+/// behind. A pid still at IDLE is refused, because releasing it means inventing the original class
+/// nobody recorded, and a stranger's power policy is not this command's to rewrite.
+pub fn clear_power_only(t: Target) -> anyhow::Result<()> {
+    let now = instance(t);
+    if !pending(now) {
+        anyhow::bail!(
+            "pid {} is not the process this request was made against; nothing was written",
+            t.pid
+        );
+    }
+    let cur = priority(t.pid).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the priority class of pid {} could not be read, so it cannot be shown to be free of a throttle",
+            t.pid
+        )
+    })?;
+    if cur == IDLE_PRIORITY_CLASS.0 {
+        anyhow::bail!(
+            "pid {} is still at IDLE, so its release needs the original class this tool never recorded; nothing was written",
+            t.pid
+        );
+    }
+    let h = open(
+        t.pid,
+        PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
+    )?;
+    // Asked of the handle the write goes through, as everywhere else in this file: between the read
+    // above and this one the instance can exit and hand its number on.
+    if t.created != 0 {
+        let born = procs::created_of(h);
+        if born != t.created {
+            let _ = unsafe { CloseHandle(h) };
+            anyhow::bail!(
+                "pid {} is a different process now than the one that was throttled; nothing was written",
+                t.pid
+            );
+        }
+    }
+    let st = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: 0,
+        StateMask: 0,
+    };
+    let pw = write_power(h, &st);
+    let _ = unsafe { CloseHandle(h) };
+    pw.map_err(|e| anyhow::anyhow!("SetProcessInformation({}, power throttle off): {e}", t.pid))
 }
 
 /// What a release sweep achieved, per instance rather than per batch.
@@ -486,6 +611,7 @@ mod tests {
             created: 0,
             priority: 0,
             power: false,
+            claim: 0,
         };
         assert_eq!(instance(t), Instance::Unknown);
     }
@@ -499,6 +625,7 @@ mod tests {
             created: 1,
             priority: 0x0020,
             power: false,
+            claim: 0,
         };
         // Self is openable, so the honest reading of this record is Recused. A protected pid reads
         // as Unreadable, which the sweep keeps and `set()` refuses; the assertion that holds for
@@ -516,6 +643,7 @@ mod tests {
             created: 1,
             priority: 0,
             power: false,
+            claim: 0,
         };
         let now = instance(t);
         assert_eq!(now, Instance::Reused);
@@ -531,6 +659,7 @@ mod tests {
             created: 1,
             priority: 0,
             power: false,
+            claim: 0,
         };
         let now = instance(t);
         assert_eq!(now, Instance::Gone);
@@ -544,6 +673,7 @@ mod tests {
             created: 1,
             priority: 0x0020, // NORMAL_PRIORITY_CLASS
             power: false,
+            claim: 0,
         };
         let r = release_all(std::slice::from_ref(&t));
         assert_eq!(
@@ -563,6 +693,7 @@ mod tests {
             created: procs::created(std::process::id()),
             priority: 0,
             power: false,
+            claim: 0,
         };
         for on in [true, false] {
             let e = set(t, on).unwrap_err().to_string();
@@ -597,6 +728,57 @@ mod tests {
         assert_eq!(priority(std::process::id()), Some(t.priority));
     }
 
+    /// The leftover a failed ledger write can strand: the class is back where it was, and the row that
+    /// named the power request is gone with it. Lifting that request needs no saved class — but a
+    /// process still sitting at the class this tool leaves behind is a different debt, one this call
+    /// cannot pay without inventing an original nobody recorded.
+    #[test]
+    fn a_power_clear_only_lifts_a_request_it_can_see() {
+        let _g = solo();
+        let pid = std::process::id();
+        let live = target(pid);
+        assert_ne!(
+            live.priority, 0,
+            "the runner must be able to read its own class"
+        );
+        assert_ne!(
+            live.priority, IDLE_PRIORITY_CLASS.0,
+            "this test needs a process that is not sitting at idle"
+        );
+
+        let blind = Target {
+            pid,
+            created: live.created,
+            priority: 0,
+            power: true,
+            claim: 0,
+        };
+        clear_power_only(blind).expect("a recorded class is not what the request is made of");
+
+        let applied = set(live, true).unwrap();
+        assert_eq!(priority(pid), Some(IDLE_PRIORITY_CLASS.0));
+        let e = clear_power_only(applied).unwrap_err().to_string();
+        assert!(e.contains("IDLE"), "{e}");
+        assert_eq!(
+            priority(pid),
+            Some(IDLE_PRIORITY_CLASS.0),
+            "the refusal wrote nothing"
+        );
+        assert!(!set(applied, false).unwrap().power);
+        assert_eq!(priority(pid), Some(live.priority));
+
+        // A dead number has no request of ours to lift, and it may be somebody else's now.
+        let gone = Target {
+            pid: u16::MAX as u32,
+            created: 1,
+            priority: 0x0020,
+            power: true,
+            claim: 0,
+        };
+        let e = clear_power_only(gone).unwrap_err().to_string();
+        assert!(e.contains("nothing was written"), "{e}");
+    }
+
     /// A pid that cannot be opened gets a record with no original class, and every write path
     /// refuses such a record: the alternative is a throttle whose undo was never read.
     #[test]
@@ -626,6 +808,7 @@ mod tests {
             created: 0,
             priority: normalish(pid),
             power: false,
+            claim: 0,
         };
         let e = set(blind, true).unwrap_err().to_string();
         assert!(e.contains("creation time"), "{e}");
@@ -692,6 +875,7 @@ mod tests {
             created: 0,
             priority: 0x0080, // HIGH: not what we recorded, not what is running
             power: false,
+            claim: 0,
         };
         let r = release_all(std::slice::from_ref(&blind));
         assert!(
@@ -731,7 +915,7 @@ mod tests {
         assert!(instance(live) == Instance::Same);
     }
 
-    /// Finding #25: the branch the stale-stamp test cannot reach. A stamp read that was *refused* is
+    /// The branch the stale-stamp test cannot reach. A stamp read that was *refused* is
     /// neither a recycle nor an exit: the row has to survive, and the write must never start. Driven
     /// through the real release sweep by injecting the refusal, so a mis-map of `Stamp::Unknown` to
     /// `Reused` — which silently forgives a process still holding our class — fails here.
@@ -773,41 +957,67 @@ mod tests {
         );
     }
 
-    /// A finished release is what makes a row spent, and the only evidence for that is the class the
-    /// process carries now. A row whose pid reads back something else is a live throttle — possibly a
-    /// second writer's, recorded with the same stamp and the same saved class — so it cannot be
-    /// dropped as the tail of our own.
+    /// An unstamped row is only spent when the instance says so, and the class is the evidence it
+    /// can offer: an answer at the saved class means a restore landed, an answer at anything else is
+    /// a throttle still holding the process down, and no answer at all is not a release. A row that
+    /// carries a claim never reaches this reasoning — see
+    /// `a_release_only_spends_the_claim_it_holds`.
     #[test]
-    fn a_row_is_spent_only_at_the_class_it_saved() {
+    fn an_unstamped_row_is_spent_only_by_an_answered_restore() {
         let row = Target {
             pid: 5,
             created: 9,
             priority: 0x20,
             power: false,
+            claim: 0,
+        };
+        let ours = Target {
+            pid: 5,
+            created: 9,
+            priority: 0x20,
+            power: false,
+            claim: 0,
         };
         assert!(
-            !applied_now(&row, Some(0x20)),
+            ours.retires_with(&row, Instance::Same, Some(0x20)),
             "restored to NORMAL: nothing left for the row to undo"
         );
         assert!(
-            applied_now(&row, Some(0x40)),
+            !ours.retires_with(&row, Instance::Same, Some(0x40)),
             "held down at BELOW_NORMAL while the row says it was restored"
         );
         assert!(
-            applied_now(&row, Some(0x4000)),
+            !ours.retires_with(&row, Instance::Same, Some(0x4000)),
             "a class nobody chose is still a live throttle"
         );
         assert!(
-            !applied_now(&row, None),
-            "gone or protected: the row describes no live throttle"
+            !ours.retires_with(&row, Instance::Unreadable, None),
+            "a pid that will not identify itself may still hold our class"
+        );
+        assert!(
+            ours.retires_with(&row, Instance::Gone, None),
+            "the throttle left with the process"
+        );
+        assert!(
+            ours.retires_with(&row, Instance::Reused, None),
+            "a stranger holds the number, so our write is gone"
+        );
+        // A different saved class on the same instance is somebody else's undo, not ours to spend.
+        let other = Target {
+            priority: 0x40,
+            ..row
+        };
+        assert!(
+            !ours.retires_with(&other, Instance::Same, Some(0x20)),
+            "our release spent a row saved against a different class"
         );
     }
 
     /// The ledger is what `unblock-all` has to work from after a crash, so both shapes it has ever
-    /// had still load — and neither is allowed to borrow the other's fields. Finding #23: an old row
-    /// is the pair `[pid, original class]`, and reading it as a record whose trailing fields default
-    /// would hand the class to `created`, leave `priority` at 0, and turn a live throttle into a
-    /// pid that "changed hands" the moment anyone tried to release it.
+    /// had still load — and neither is allowed to borrow the other's fields. An old row is the pair
+    /// `[pid, original class]`, and reading it as a record whose trailing fields default would hand
+    /// the class to `created`, leave `priority` at 0, and turn a live throttle into a pid that
+    /// "changed hands" the moment anyone tried to release it.
     #[test]
     fn an_old_record_still_loads() {
         let t: Target = serde_json::from_str(r#"{"pid":1,"created":2,"priority":32}"#).unwrap();
@@ -817,7 +1027,8 @@ mod tests {
                 pid: 1,
                 created: 2,
                 priority: 32,
-                power: false
+                power: false,
+                claim: 0
             }
         );
         assert!(serde_json::from_str::<Target>(r#"{"pid":1}"#).is_ok());
@@ -829,7 +1040,8 @@ mod tests {
                 pid: 42,
                 created: 0,
                 priority: 32,
-                power: false
+                power: false,
+                claim: 0
             },
             "the legacy pair's class ended up in the stamp"
         );
@@ -839,6 +1051,7 @@ mod tests {
             created: 99,
             priority: 0x0040,
             power: true,
+            claim: 0x1_0000_0007,
         };
         let json = serde_json::to_string(&full).unwrap();
         assert_eq!(serde_json::from_str::<Target>(&json).unwrap(), full);
@@ -861,6 +1074,7 @@ mod tests {
             created: 10,
             priority: 0x20,
             power: false,
+            claim: 0x1_0000_0001,
         };
         // Same instance, throttled again by another command with a class we never saw.
         let rethrottled = Target {
@@ -868,11 +1082,16 @@ mod tests {
             created: 10,
             priority: 0x40,
             power: true,
+            claim: 0x1_0000_0002,
         };
         assert!(ours.same_claim(&rethrottled));
         assert!(
             !ours.still_ours(&rethrottled),
             "our release would delete the undo row somebody else saved"
+        );
+        assert!(
+            !ours.retires_with(&rethrottled, Instance::Same, Some(0x40)),
+            "a row stamped by the other application survived our release"
         );
         // A new process on the number is not our claim at all.
         let recycled = Target {
@@ -880,8 +1099,10 @@ mod tests {
             created: 99,
             priority: 0x20,
             power: false,
+            claim: 0x1_0000_0003,
         };
         assert!(!ours.same_claim(&recycled));
+        assert!(!ours.retires_with(&recycled, Instance::Reused, None));
         // A record from a run that could not read the class shares the number, and nothing else:
         // it is the same claim for dedup, and still no licence to delete a row that names a class.
         let blind = Target {
@@ -897,5 +1118,50 @@ mod tests {
             pid: 5,
             ..Default::default()
         }));
+    }
+
+    /// Two commands can throttle one instance, and every field the ledger stores for them can come
+    /// out the same: same pid, same stamp, same saved class. Whichever release finishes first used
+    /// to take the row with it, and the other command's throttle then ran on with no undo on disk —
+    /// which is worse than a leak, because nothing can name the class to put back. A row is
+    /// therefore spent by the claim it carries, and a claim is taken over by whoever records last, so
+    /// exactly one application owns the row at a time and the pending one is never pruned early.
+    #[test]
+    fn a_release_never_spends_another_applications_claim() {
+        let first = Target {
+            pid: 20,
+            created: 77,
+            priority: 0x20,
+            power: false,
+            claim: 0x1_0000_0010,
+        };
+        let second = Target {
+            claim: 0x1_0000_0011,
+            ..first
+        };
+        assert!(
+            !first.retires_with(&second, Instance::Same, Some(0x20)),
+            "the first release spent the row the second application is now owed"
+        );
+        assert!(
+            second.retires_with(&second, Instance::Same, Some(0x20)),
+            "a release that names its own claim must retire the row"
+        );
+        // A stamped row needs no reading of the process to be spent. Every row that reaches a
+        // caller's `done` list landed its restore or left with the instance, and a pid that has since
+        // stopped answering does not un-happen a write this command completed. What protects a row is
+        // a *different* claim, which is the whole reason for carrying one.
+        assert!(
+            first.retires_with(&first, Instance::Unreadable, None),
+            "our own claim spends our own row whatever the process will now answer"
+        );
+        // The two directions a legacy row and a stamped release can meet. Neither matches on claims,
+        // so neither spends the row: an unstamped release has no act to name, and a row this build
+        // stamped belongs to the application that stamped it. The unstamped side keeps its own
+        // evidence instead — `an_unstamped_row_is_spent_only_by_an_answered_restore`.
+        let legacy = Target { claim: 0, ..second };
+        assert!(!second.retires_with(&legacy, Instance::Same, Some(0x20)));
+        assert!(!legacy.retires_with(&second, Instance::Same, Some(0x20)));
+        assert!(legacy.retires_with(&legacy, Instance::Same, Some(0x20)));
     }
 }

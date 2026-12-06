@@ -686,31 +686,63 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .replace('/', "\\");
-        let Some(up1) = Path::new(&cwd)
-            .parent()
-            .map(|p| p.to_string_lossy().replace('/', "\\"))
-        else {
-            return; // a drive root as the working directory has no parent to walk into
-        };
+        let bytes = cwd.as_bytes();
+        if bytes.len() < 3 || bytes[1] != b':' || bytes[2] != b'\\' {
+            return; // a UNC or drive-relative working directory is not what this pins down
+        }
+        let (root, rel) = cwd.split_at(3);
+
+        // Each spelling is checked against the fold of the text, so a checkout one directory deeper
+        // cannot pass it by accident and one shallower cannot fail it by accident: a parent
+        // component has to walk out of the directory the name was typed in, however many there are.
+        for (spelled, ups) in [
+            (r"..\node.exe", 1),
+            (r".\..\node.exe", 1),
+            (r"sub\..\..\node.exe", 1),
+            (r"..\..\node.exe", 2),
+            (r"..\..\..\..\..\node.exe", 5),
+        ] {
+            assert_eq!(
+                resolved_image(spelled).unwrap(),
+                climbed(root, rel, ups),
+                "{spelled} was folded against the depth of this checkout"
+            );
+        }
+
+        // The same rule on an absolute name, where the checkout is not involved at all: past the
+        // volume there is nowhere left to go, so a runaway `..` collapses onto the root instead of
+        // escaping it — and it must not stop one directory short of that either.
         assert_eq!(
-            resolved_image(r"..\node.exe").unwrap(),
-            format!("{up1}\\node.exe")
+            resolved_image(r"C:\a\b\node.exe").unwrap(),
+            r"C:\a\b\node.exe"
         );
         assert_eq!(
-            resolved_image(r".\..\node.exe").unwrap(),
-            format!("{up1}\\node.exe"),
-            "a `.` anchor does not make the parent pop stop either"
+            resolved_image(r"C:\a\b\..\node.exe").unwrap(),
+            r"C:\a\node.exe"
         );
         assert_eq!(
-            resolved_image(r"sub\..\..\node.exe").unwrap(),
-            format!("{up1}\\node.exe")
+            resolved_image(r"C:\a\..\..\node.exe").unwrap(),
+            r"C:\node.exe",
+            "a drive root as the anchor has no parent to walk into"
         );
-        // Past the drive there is nowhere left to go, exactly as above a root: the runaway `..`
-        // collapses onto the volume rather than escaping it.
-        assert_eq!(
-            resolved_image(r"..\..\..\..\..\node.exe").unwrap(),
-            format!("{}node.exe", &cwd[..3])
-        );
+    }
+
+    /// The answer [`resolved_image`] owes a name typed with `ups` parent components in the working
+    /// directory `root` + `rel`: pop that many segments, stop at the volume, and name the file.
+    fn climbed(root: &str, rel: &str, ups: usize) -> String {
+        let mut parts: Vec<&str> = rel
+            .trim_end_matches('\\')
+            .split('\\')
+            .filter(|s| !s.is_empty())
+            .collect();
+        for _ in 0..ups {
+            parts.pop();
+        }
+        if parts.is_empty() {
+            format!("{root}node.exe")
+        } else {
+            format!("{root}{}\\node.exe", parts.join("\\"))
+        }
     }
 
     /// The gate has to refuse the forms a filter can never answer to, not just the traversal ones:

@@ -379,6 +379,32 @@ impl Drop for FileLock {
 /// two writers inside one process.
 static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A number naming one act of enforcement, distinct from every other act by this process.
+///
+/// The ledger rows that carry it are otherwise matched by contents — pid, instance stamp, the class
+/// read before the change — and every one of those can come out identical for two applications to
+/// one instance: the engine throttles a process, a shell throttles the same instance again. When
+/// the first release finishes, contents alone cannot say which undo it completed, and spending the
+/// row on that ambiguity deletes the record the second application still needs, stranding the
+/// instance at the changed class with nothing on disk naming what to put back. Rows therefore name
+/// the act they came from, and a release retires only its own.
+///
+/// The pid separates two processes, the counter separates two acts inside one process, and the
+/// counter starts off zero so a recycled pid cannot resume a claim an earlier process wrote. The
+/// result is never 0, which is the marker the readers use for "row nobody stamped".
+pub fn new_claim() -> u64 {
+    static SEQ: std::sync::OnceLock<std::sync::atomic::AtomicU64> = std::sync::OnceLock::new();
+    let seq = SEQ.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        std::sync::atomic::AtomicU64::new(u64::from(nanos))
+    });
+    let low = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFFFF_FFFF;
+    (u64::from(std::process::id()) << 32) | low
+}
+
 /// Write `bytes` where `target` lives, then move it into place.
 ///
 /// `File::create` truncates first, so a crash or a full disk between the truncate and the last byte
@@ -388,8 +414,17 @@ static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 /// per call so two writers of the *same* target never do either: with a target-only name, one
 /// rename can move the other's staged bytes while the first writer's success message still reads
 /// "written", and the file on disk then carries a config nobody confirmed.
+///
+/// Publishing as a *new* file has a second cost a truncating write does not pay, and [`carry_identity`]
+/// is where it is settled: a fresh file takes the directory's inherited permissions rather than the
+/// ones the file it replaces had.
 pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+    write_via_stage(target, &stage_path(target), bytes)
+}
+
+/// The staging slot [`replace_atomic`] will use for `target`: beside it, on its filesystem, named
+/// after it, unique per call.
+pub(crate) fn stage_path(target: &std::path::Path) -> std::path::PathBuf {
     let mut name = target
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -399,19 +434,278 @@ pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result
         std::process::id(),
         STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
-    let tmp = target.with_file_name(name);
+    target.with_file_name(name)
+}
+
+/// Park `bytes` in `stage`, then move it in for `target`.
+///
+/// The promise the whole sequence exists for: `target` keeps its previous bytes unless `stage`
+/// holds a complete copy of `bytes`, so no failure — a full disk, a reader holding the file open, a
+/// process killed mid-write — can leave it empty or half-written. Everything that can go wrong is
+/// finished before the live file is reachable at all.
+///
+/// `stage` is a parameter rather than derived here because a caller that wants to watch the sequence
+/// fail needs to point it at a slot that cannot hold the bytes.
+pub(crate) fn write_via_stage(
+    target: &std::path::Path,
+    stage: &std::path::Path,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write as _;
     let wrote = (|| -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::File::create(stage)?;
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, target)
+        let carried = carry_identity(target, stage);
+        if replace_file(target, stage).is_ok() {
+            return Ok(());
+        }
+        // A same-directory rename is the only other move that cannot strand the target half
+        // written, and it carries no identity over — so it runs only once the copy has been given
+        // one, and the reason it could not is what the operator is told instead of a silent
+        // permission downgrade.
+        carried?;
+        std::fs::rename(stage, target)
     })();
     if wrote.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(stage);
     }
     wrote
+}
+
+/// Give the staged copy what the live file has that its readers and writers depend on: the DACL,
+/// and the attributes apart from the read-only bit.
+///
+/// `hosts` is the case this was written for. It is read by the resolver's service account through an
+/// ACL of its own, and a file created in `drivers\etc` inherits the *directory's* — so a replacement
+/// that skipped this step would quietly re-permission the file every name on the machine resolves
+/// through. The owner and SACL are deliberately left alone: taking another principal's ownership
+/// needs `SeRestorePrivilege` and a SACL needs `SeSecurityPrivilege`, neither of which an ordinary
+/// elevated run is promised, and read access comes from the DACL.
+///
+/// The read-only bit is excluded because it is the lever a caller clears in order to write at all
+/// (`hosts::write_back`), and putting it back on the staged copy before the swap would be the
+/// caller's own bug: the bit belongs on the file that lands, which is what the caller restores
+/// afterwards.
+///
+/// A target that is not there yet — the first `state.json` — has no identity to carry, and that is
+/// not a failure.
+fn carry_identity(target: &std::path::Path, stage: &std::path::Path) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
+        FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+    };
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(wide_path(target).as_ptr())) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        let e = os_err(unsafe { windows::Win32::Foundation::GetLastError() }.0 as i32);
+        return if not_there(&e) { Ok(()) } else { Err(e) };
+    }
+    let keep = attrs & !(FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_NORMAL.0);
+    if keep != 0 {
+        // Attributes are the weaker half of the promise: a bit this file system will not take
+        // (a compression flag on an unformatted volume) must not strand the edit.
+        let _ = unsafe {
+            SetFileAttributesW(
+                PCWSTR(wide_path(stage).as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(keep),
+            )
+        };
+    }
+    if let Some(sd) = read_security(target)? {
+        write_security(stage, &sd)?;
+    }
+    Ok(())
+}
+
+/// The DACL of `path`, as a self-relative security descriptor ready to hand back. `None` when the
+/// path does not exist.
+fn read_security(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    let h = match open_access(path, READ_CONTROL_ACCESS) {
+        Err(e) if not_there(&e) => return Ok(None),
+        r => r?,
+    };
+    let out = read_dacl(h);
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+    }
+    out
+}
+
+fn read_dacl(h: windows::Win32::Foundation::HANDLE) -> std::io::Result<Option<Vec<u8>>> {
+    use windows::Win32::Security::{
+        GetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    // The size probe is documented to fail with ERROR_INSUFFICIENT_BUFFER; what matters is the
+    // length it writes, so a probe that reports no size at all is a refusal, not a hint.
+    // SAFETY: `h` is a handle the caller owns, and `need` is writable memory of its own.
+    let mut need = 0u32;
+    let sized =
+        unsafe { GetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION.0, None, 0, &mut need) };
+    if need == 0 {
+        return Err(match sized {
+            Ok(()) => std::io::Error::from_raw_os_error(87),
+            Err(e) => os_err(e.code().0),
+        });
+    }
+    let mut buf = vec![0u8; need as usize];
+    // SAFETY: `buf` is `need` writable bytes and stays alive across the call.
+    let got = unsafe {
+        GetKernelObjectSecurity(
+            h,
+            DACL_SECURITY_INFORMATION.0,
+            Some(PSECURITY_DESCRIPTOR(buf.as_mut_ptr() as *mut _)),
+            need,
+            &mut need,
+        )
+    };
+    got.map_err(|e| os_err(e.code().0))?;
+    buf.truncate(need as usize);
+    Ok(Some(buf))
+}
+
+/// Put `sd` on `path`, which the caller created and therefore owns — ownership is what makes
+/// `WRITE_DAC` available without a privilege.
+fn write_security(path: &std::path::Path, sd: &[u8]) -> std::io::Result<()> {
+    use windows::Win32::Security::{
+        SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    };
+    let h = open_access(path, WRITE_DAC_ACCESS)?;
+    // SAFETY: `sd` outlives the call and `h` is closed here on every path.
+    let r = unsafe {
+        SetKernelObjectSecurity(
+            h,
+            DACL_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR(sd.as_ptr() as *mut _),
+        )
+    };
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(h);
+    }
+    r.map_err(|e| os_err(e.code().0))
+}
+
+/// `READ_CONTROL`, the standard right that lets the DACL be read whatever else the file allows.
+const READ_CONTROL_ACCESS: u32 = 0x0002_0000;
+/// `WRITE_DAC`, the standard right that lets it be set.
+const WRITE_DAC_ACCESS: u32 = 0x0004_0000;
+
+fn open_access(
+    path: &std::path::Path,
+    access: u32,
+) -> std::io::Result<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    open_with(
+        path,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// Open `path` for `access` under `share`.
+fn open_with(
+    path: &std::path::Path,
+    access: u32,
+    share: windows::Win32::Storage::FileSystem::FILE_SHARE_MODE,
+) -> std::io::Result<windows::Win32::Foundation::HANDLE> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, OPEN_EXISTING,
+    };
+    let w = wide_path(path);
+    // `open_access` shares everything and asks for nothing but a standard right: this reads a file
+    // the operator is using, and it must not be the reason a resolver's query fails.
+    // SAFETY: `w` is a NUL-terminated UTF-16 buffer that outlives the call.
+    unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            access,
+            share,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+    }
+    .map_err(|e| os_err(e.code().0 & 0xFFFF))
+}
+
+/// A third-party reader: `path` open for reading, shared for reading, and refused to anybody who
+/// wants to write or *replace* it.
+///
+/// Test-only, and only as far as it needs to be. No `std` API can express a sharing mask (`File::open`
+/// always shares read, write *and* delete, so a rename lands straight through it), and the failures
+/// the write paths here are built against are exactly the ones a real reader produces: the DNS
+/// resolver's service and any editor with hosts open hold the file for reading, which does not stop
+/// them from reading it and does stop `ReplaceFileW`/`MoveFileEx` from taking it over.
+#[cfg(test)]
+pub(crate) struct ReadHold(windows::Win32::Foundation::HANDLE);
+
+#[cfg(test)]
+impl ReadHold {
+    /// `GENERIC_READ` with `FILE_SHARE_READ`: reads keep working, every move against the path fails
+    /// because DELETE is not in the share mask.
+    pub(crate) fn on(path: &std::path::Path) -> std::io::Result<ReadHold> {
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let h = open_with(path, GENERIC_READ, FILE_SHARE_READ)?;
+        Ok(ReadHold(h))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReadHold {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `CreateFileW` above and is closed exactly once, here.
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+/// Move the replacement in for the live file, taking its security and attributes with it.
+fn replace_file(target: &std::path::Path, stage: &std::path::Path) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{
+        ReplaceFileW, REPLACEFILE_WRITE_THROUGH, REPLACE_FILE_FLAGS,
+    };
+    let (t, s) = (wide_path(target), wide_path(stage));
+    // SAFETY: both buffers are NUL-terminated and outlive the call; the backup name is null, which
+    // is documented as "no backup copy", and the two ACL arguments are null defaults.
+    unsafe {
+        ReplaceFileW(
+            PCWSTR(t.as_ptr()),
+            PCWSTR(s.as_ptr()),
+            PCWSTR::null(),
+            REPLACE_FILE_FLAGS(REPLACEFILE_WRITE_THROUGH.0),
+            None,
+            None,
+        )
+    }
+    .map_err(|e| os_err(e.code().0 & 0xFFFF))
+}
+
+fn wide_path(path: &std::path::Path) -> Vec<u16> {
+    path.to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// A Win32 code, as the `std` error the caller returns.
+fn os_err(code: i32) -> std::io::Error {
+    std::io::Error::from_raw_os_error(code & 0xFFFF)
+}
+
+/// Whether an error says the path is not there rather than that it is locked out — the difference
+/// between "nothing to carry over" and "I could not read what is there". 2 is
+/// ERROR_FILE_NOT_FOUND, 3 ERROR_PATH_NOT_FOUND.
+fn not_there(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(2) | Some(3))
 }
 
 /// The calling thread's last Win32 error, named. APIs that report failure through a sentinel
@@ -454,7 +748,10 @@ pub fn win_err(code: u32) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{human_rate, replace_atomic, str_cols, trunc, with_held, FileLock, LockBusy};
+    use super::{
+        human_rate, new_claim, read_security, replace_atomic, str_cols, trunc, with_held,
+        write_via_stage, FileLock, LockBusy, ReadHold,
+    };
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -518,12 +815,15 @@ mod tests {
     }
 
     /// Child half of `a_foreign_process_holds_the_sidecar_until_it_exits`: spawned as its own
-    /// process by that test, it claims the sidecar, publishes the ready sentinel, holds the handle
-    /// briefly, then exits. Guarded by the env var and `#[ignore]` so an ordinary test run never
-    /// doubles as the holder.
+    /// process by that test, it claims the sidecar, publishes the ready sentinel, and then waits on
+    /// its stdin. The parent owns that pipe, so the handle is released when — and only when — the
+    /// parent is done looking at it. A sleep would be a race the suite loses whenever it is
+    /// descheduled. Guarded by the env var and `#[ignore]` so an ordinary test run never doubles as
+    /// the holder.
     #[test]
     #[ignore = "spawned as the locking child by a_foreign_process_holds_the_sidecar_until_it_exits"]
     fn pcdn_guard_lock_child_holder() {
+        use std::io::Read as _;
         let Ok(pair) = std::env::var("PCDN_GUARD_LOCK_CHILD") else {
             return;
         };
@@ -534,7 +834,62 @@ mod tests {
         )
         .expect("child takes the sidecar");
         std::fs::write(ready, "held").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1500));
+        // EOF on stdin is the parent saying "I am finished with your claim". A dead parent closes
+        // the pipe too, so a crashed run cannot strand the sidecar behind a forgotten sleep.
+        let mut sink = [0u8; 1];
+        let _ = std::io::stdin().read(&mut sink);
+    }
+
+    /// The spawned holder, reaped whatever happens to the test around it.
+    ///
+    /// Every path out of the test — an assert that fires, a deadline that expires, a panic in the
+    /// middle of the contention check — has to end the child, or the suite leaves an orphan holding
+    /// the sidecar that the *next* test run then trips over.
+    struct Holder {
+        child: std::process::Child,
+        reaped: bool,
+    }
+
+    impl Holder {
+        /// Let the child go and wait for it: closing its stdin is the release it is waiting for.
+        fn let_exit(&mut self) -> std::process::ExitStatus {
+            drop(self.child.stdin.take());
+            let until = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                match self.child.try_wait() {
+                    Ok(Some(st)) => return self.reap(st),
+                    Ok(None) if std::time::Instant::now() < until => {
+                        std::thread::sleep(Duration::from_millis(20))
+                    }
+                    // A child that will not take the hint is killed rather than waited on forever;
+                    // the caller's assertion about a clean exit is what reports it.
+                    _ => {
+                        let _ = self.child.kill();
+                        let st = self
+                            .child
+                            .wait()
+                            .expect("a killed child still reports its status");
+                        return self.reap(st);
+                    }
+                }
+            }
+        }
+
+        fn reap(&mut self, st: std::process::ExitStatus) -> std::process::ExitStatus {
+            self.reaped = true;
+            st
+        }
+    }
+
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            if self.reaped {
+                return;
+            }
+            drop(self.child.stdin.take());
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 
     /// Every in-process contender is answered from the claim registry
@@ -548,22 +903,31 @@ mod tests {
         let sidecar = FileLock::sidecar(&f);
         let ready = tmp("lock-foreign-ready");
         let _ = std::fs::remove_file(&sidecar);
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("win::tests::pcdn_guard_lock_child_holder")
-            .arg("--ignored")
-            .env(
-                "PCDN_GUARD_LOCK_CHILD",
-                format!("{}|{}", f.display(), ready.display()),
-            )
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .expect("spawn the test binary as the second process");
+        // A sentinel left by an earlier run would let the parent read a refusal before the child
+        // ever claimed anything.
+        let _ = std::fs::remove_file(&ready);
+        let mut holder = Holder {
+            child: std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("win::tests::pcdn_guard_lock_child_holder")
+                .arg("--ignored")
+                .env(
+                    "PCDN_GUARD_LOCK_CHILD",
+                    format!("{}|{}", f.display(), ready.display()),
+                )
+                // Piped, not null: the child blocks on this handle, so the parent decides when the
+                // claim ends instead of guessing how long a test takes to run.
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn the test binary as the second process"),
+            reaped: false,
+        };
         // Poll the ready sentinel, never the lock itself: a `try_acquire` here would take the
         // claim away from the very holder this test waits for.
         let until = std::time::Instant::now() + Duration::from_secs(20);
         while !ready.exists() {
-            if let Ok(Some(st)) = child.try_wait() {
+            if let Ok(Some(st)) = holder.child.try_wait() {
+                holder.reaped = true;
                 panic!("the child exited before claiming the sidecar: {st}");
             }
             assert!(
@@ -574,17 +938,22 @@ mod tests {
         }
         // This is the refusal the in-process tests cannot produce: `CreateFileW` answering the
         // other pid's open with a sharing violation. The pid comes from the sidecar body, written
-        // by the holder itself.
+        // by the holder itself. The child is still parked on its stdin here, so no amount of
+        // scheduling can make this check arrive after the claim was gone.
         let err = match FileLock::try_acquire(&f, Duration::ZERO) {
             Err(err) => err,
             Ok(_) => panic!("the child's claim was not visible to this process"),
         };
         assert!(
-            matches!(&err, LockBusy::Held(pid) if *pid == Some(child.id())),
+            matches!(&err, LockBusy::Held(pid) if *pid == Some(holder.child.id())),
             "the child's claim did not read as Held: {err:?}"
         );
-        let st = child.wait().expect("the child exits on its own");
-        assert!(st.success(), "the child died holding the lock: {st}");
+        let st = holder.let_exit();
+        assert!(
+            st.success(),
+            "the child died holding the lock: {st}
+the child must die on its own after EOF, so a clean run never sees a signal exit"
+        );
         assert!(
             FileLock::try_acquire(&f, Duration::ZERO).is_ok(),
             "the claim outlived the process that owned the handle"
@@ -592,6 +961,163 @@ mod tests {
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_file(&sidecar);
         let _ = std::fs::remove_file(&ready);
+    }
+
+    /// A staged write that cannot be published must leave the live file exactly as it was: the
+    /// whole reason for staging the bytes instead of opening the target is that no failure inside
+    /// the sequence can empty or half-write a document somebody else is reading.
+    #[test]
+    fn a_staged_write_that_cannot_land_leaves_the_target_alone() {
+        let target = tmp("stage-blocked");
+        let original = b"the operator's own bytes".to_vec();
+        std::fs::write(&target, &original).unwrap();
+        // A directory parked in the staging slot: the create that would hold the new bytes fails
+        // before anything near the target is attempted.
+        let stage = tmp("stage-blocked-slot");
+        std::fs::create_dir_all(&stage).unwrap();
+        assert!(write_via_stage(&target, &stage, b"new bytes").is_err());
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            original,
+            "a write that failed still changed the live file"
+        );
+        // And the swap alone failing (nothing at the stage slot to object to) is the same story:
+        // the staged copy is discarded, never merged into the target.
+        let fresh = tmp("stage-blocked-slot-fresh");
+        assert!(write_via_stage(&target, &fresh, b"more bytes").is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"more bytes");
+        let _ = std::fs::remove_dir_all(&stage);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(fresh);
+    }
+
+    /// The stand-in for a third-party holder has to actually hold. `std::fs::File::open` shares
+    /// delete — a rename lands straight through it — which is exactly why the hazard every write path
+    /// here is built against needs the sharing mask `std` refuses to express, and why a test that
+    /// claims "somebody has the file open" must not be faked with a plain handle.
+    #[test]
+    fn a_readers_hold_refuses_the_swap_and_keeps_the_reader() {
+        let f = tmp("hold-target");
+        std::fs::write(&f, b"keep me").unwrap();
+        let held = ReadHold::on(&f).unwrap();
+        // The other half of the shape: a reader in the way does not stop other readers. `write_back`
+        // reads the file it is about to replace, and the whole sequence depends on that still working.
+        assert_eq!(std::fs::read(&f).unwrap(), b"keep me");
+        let err = replace_atomic(&f, b"no").expect_err("the hold did not hold");
+        eprintln!("swap refused with {}", err.raw_os_error().unwrap_or(0));
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            b"keep me",
+            "the refused swap changed the file anyway"
+        );
+        drop(held);
+        replace_atomic(&f, b"yes").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"yes");
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// A descriptor reduced to what it *grants*: every ACE with the "I was inherited" flag cleared,
+    /// and the descriptor's own auto-inheritance bit with it.
+    ///
+    /// A swap that carries a DACL over lands in a directory that still has inheritable entries, so
+    /// the kernel re-marks them as inherited on the way in — same trustee, same mask, same order,
+    /// different bookkeeping. Asserting the raw bytes equal would fail on a replacement that
+    /// preserved everything the resolver's account actually needs; asserting on this shape fails only
+    /// when an access right itself moved.
+    fn grants(sd: &[u8]) -> Vec<u8> {
+        /// `ACE_FLAGS::INHERITED_ACE`.
+        const INHERITED: u8 = 0x10;
+        /// `SE_DACL_AUTO_INHERITED` / `SE_SACL_AUTO_INHERITED`, in the control word at bytes 2..4.
+        const AUTO: u16 = 0x0400 | 0x0800;
+        let mut out = sd.to_vec();
+        if let Some(c) = out.get_mut(2..4) {
+            let control = u16::from_le_bytes([c[0], c[1]]);
+            c.copy_from_slice(&(control & !AUTO).to_le_bytes());
+        }
+        // Self-relative SECURITY_DESCRIPTOR header: revision, sbz1, control, then the owner, group,
+        // SACL and DACL offsets — the DACL is the fourth.
+        let Some(off) = out.get(16..20) else {
+            return out;
+        };
+        let start = u32::from_le_bytes(off.try_into().unwrap()) as usize;
+        // Zero means no DACL was present, and a revision of 0 is not an ACL either.
+        if start + 8 > out.len() || out[start] == 0 {
+            return out;
+        }
+        // ACL header: revision, sbz1, AclSize, AceCount.
+        let Ok(count) = out[start + 4..start + 6].try_into() else {
+            return out;
+        };
+        let mut at = start + 8;
+        for _ in 0..u16::from_le_bytes(count) {
+            let Ok(size) = out[at + 2..at + 4].try_into() else {
+                break;
+            };
+            let size = u16::from_le_bytes(size) as usize;
+            // A zero or overlong ACE size ends the walk rather than the process.
+            if size == 0 || at + size > out.len() {
+                break;
+            }
+            out[at + 1] &= !INHERITED;
+            at += size;
+        }
+        out
+    }
+
+    /// Publishing new bytes as a *new* file is exactly what a truncating write never did, and it
+    /// costs the file's identity: a fresh file inherits the directory's permissions and comes out
+    /// plain. Both halves have to travel from the file being replaced to the one that lands, or
+    /// every `hosts` rewrite is also an un-permissioning of the machine's name file.
+    #[test]
+    fn a_replacement_carries_the_identity_its_readers_use() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+            FILE_FLAGS_AND_ATTRIBUTES,
+        };
+        let dir = tmp("stage-identity");
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        std::fs::write(&target, b"old").unwrap();
+        // An attribute no plain `File::create` would ever reproduce, and the DACL as the descriptor
+        // bytes `carry_identity` moves.
+        let wide: Vec<u16> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that outlives the call.
+        unsafe {
+            SetFileAttributesW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_HIDDEN.0),
+            )
+        }
+        .unwrap();
+        let before = read_security(&target).unwrap().expect("a file has a DACL");
+        replace_atomic(&target, b"new").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        let after = read_security(&target)
+            .unwrap()
+            .expect("so does the replacement");
+        assert_eq!(
+            grants(&after),
+            grants(&before),
+            "the replacement landed with different permissions than the file it replaced"
+        );
+        // SAFETY: `wide` still names the same live buffer.
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+        assert_ne!(attrs & FILE_ATTRIBUTE_HIDDEN.0, 0, "{attrs:#x}");
+        let strays: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".pcdn-guard.new"))
+            .collect();
+        assert!(
+            strays.is_empty(),
+            "a staging slot outlived its swap: {strays:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With a target-only staging name, two writers racing on one path
@@ -688,5 +1214,30 @@ mod tests {
     #[test]
     fn rates_stay_ascii() {
         assert_eq!(human_rate(1_500_000.0), "1.4 MiB/s");
+    }
+
+    /// Claims are what retire a ledger row, so two acts must never share one — not across threads,
+    /// not against the `0` that readers take to mean "this row was never stamped".
+    #[test]
+    fn claims_are_unique_and_never_the_unstamped_marker() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let c = new_claim();
+            assert_ne!(c, 0, "a claim of 0 reads as an unstamped row");
+            assert_eq!(
+                c >> 32,
+                u64::from(std::process::id()),
+                "the pid has to survive in the claim, or a recycled number reuses an old act"
+            );
+            assert!(seen.insert(c), "{c:x} handed out twice");
+        }
+        let threads: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| (0..200).map(|_| new_claim()).collect::<Vec<_>>()))
+            .collect();
+        for t in threads {
+            for c in t.join().unwrap() {
+                assert!(seen.insert(c), "{c:x} handed out by two threads");
+            }
+        }
     }
 }

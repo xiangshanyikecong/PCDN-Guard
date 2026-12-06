@@ -156,6 +156,10 @@ pub struct Verdict {
 struct Trend {
     ewma_up: f64,
     active: u32,
+    /// The same persistence counted on this process's own TCP bytes only. `active` grows on any
+    /// attributed window, and a window whose upload is entirely an apportioned UDP estimate says
+    /// nothing about how steady TCP has been — which is the one thing a full block is decided on.
+    tcp_active: u32,
     seen: u32,
 }
 
@@ -234,6 +238,15 @@ impl Judge {
                 t.active += 1;
             } else {
                 t.active = 0;
+            }
+            // The second count is the one a block is authorized from, and it moves on TCP alone. A
+            // window spent entirely off TCP does not acquit what the process proved on TCP — an idle
+            // second is a gap in a node's schedule — so it decays rather than resetting; but it earns
+            // nothing either. Eight of these is eight windows the kernel counted on this pid.
+            if p.tcp_up > 128.0 * KB {
+                t.tcp_active += 1;
+            } else {
+                t.tcp_active = t.tcp_active.saturating_sub(1);
             }
         }
 
@@ -557,6 +570,7 @@ impl Judge {
             Level::Clean
         };
         let tier = rule.map(|r| r.tier).unwrap_or(Tier::Observe);
+        let tcp_streak = t.tcp_active;
         let action = decide(
             level,
             rule.map(|r| r.tier),
@@ -564,7 +578,22 @@ impl Judge {
             is_proxy,
             udp_heavy,
             measured_up,
+            tcp_streak,
         );
+        if action == Action::Throttle
+            && rule.map(|r| r.tier) == Some(Tier::HardBlock)
+            && level >= Level::Likely
+            && measured_up
+            && tcp_streak < BLOCK_TCP_WINDOWS
+        {
+            // Say which half is missing: the operator sees a hard-block rule, a Likely score and a
+            // throttle, and nothing in the numbers explains why the strongest lever was held back.
+            let short = BLOCK_TCP_WINDOWS - tcp_streak;
+            evidence.push(t!(
+                "-  保持降速而非封断：TCP 实测持续 {tcp_streak} 个窗口，还需 {short} 个才够整体阻断（分摊出的 UDP 持续性不计入）",
+                "-  throttled rather than blocked: {tcp_streak} TCP-measured persistence windows, {short} short of a full block (an apportioned UDP streak does not count here)"
+            ));
+        }
         if action == Action::None
             && rule.map(|r| r.tier) == Some(Tier::Observe)
             && level >= Level::Suspect
@@ -626,11 +655,22 @@ impl Judge {
 /// warrant stopping the process outright. Where the volume is an apportionment of what TCP did not
 /// name, the strongest claim the judge owns is the cut.
 ///
+/// `tcp_streak` is that history rather than this window's reading, because the two authorize
+/// different things. A node can hold its score up on eight windows of estimated UDP share and then
+/// send one window of TCP: `measured_up` is true in that window and the streak behind the score is
+/// eight, so a full block would rest on a single confirmed TCP sample and seven windows the kernel
+/// never attributed to TCP. Only TCP-measured persistence earns the escalation; the estimate keeps
+/// its own lever, which is the cut.
+///
 /// The tier is what decides whether a cut is available at all. `Tier::SoftLimit` means "cap this
 /// app, do not cut it", and `--mode hard-block` is a ceiling on the *run*, not a licence to rewrite
 /// what the rule said about the app: a mode change must not silently escalate Xunlei's components
 /// from a throttle to a broken peer path. An operator who wants that cut raises the tier in
 /// `rules.json`, where it is visible in `rules --list` instead of arriving from a flag.
+/// How many TCP-measured windows a process has to hold before a full block is on the table — the
+/// same persistence the score ladder pays its top streak bonus for, counted on TCP.
+const BLOCK_TCP_WINDOWS: u32 = 8;
+
 fn decide(
     level: Level,
     rule_tier: Option<Tier>,
@@ -638,6 +678,7 @@ fn decide(
     is_proxy: bool,
     udp_heavy: bool,
     measured_up: bool,
+    tcp_streak: u32,
 ) -> Action {
     if is_proxy || level < Level::Suspect {
         return Action::None;
@@ -657,7 +698,11 @@ fn decide(
         // changes nothing the operator can measure on that path. `guard` escalates to a block when
         // bytes keep moving after the cut.
         Some(Tier::HardBlock) if udp_heavy => Action::CutUdp,
-        Some(Tier::HardBlock) if level >= Level::Likely && measured_up => Action::Block,
+        Some(Tier::HardBlock)
+            if level >= Level::Likely && measured_up && tcp_streak >= BLOCK_TCP_WINDOWS =>
+        {
+            Action::Block
+        }
         Some(Tier::HardBlock) => Action::Throttle,
     };
     match mode {
@@ -1145,8 +1190,28 @@ mod tests {
             Action::None,
             "an unmatched TCP case actioned: {best:?}"
         );
-        assert!(decide(Level::Act, None, Mode::HardBlock, false, false, true) == Action::Throttle);
-        assert!(decide(Level::Act, None, Mode::HardBlock, false, true, false) == Action::CutUdp);
+        assert!(
+            decide(
+                Level::Act,
+                None,
+                Mode::HardBlock,
+                false,
+                false,
+                true,
+                BLOCK_TCP_WINDOWS
+            ) == Action::Throttle
+        );
+        assert!(
+            decide(
+                Level::Act,
+                None,
+                Mode::HardBlock,
+                false,
+                true,
+                false,
+                BLOCK_TCP_WINDOWS
+            ) == Action::CutUdp
+        );
     }
 
     /// With the trace dead there is no TCP attribution to disagree with: a row's whole upload is the
@@ -1387,10 +1452,11 @@ mod tests {
     }
 
     /// The same ceiling read straight off the ladder, so a change to `one()`'s thresholds cannot
-    /// hide the fact that `decide` stopped distinguishing the two cases.
+    /// hide the fact that `decide` stopped distinguishing the two cases — and that the block reads its
+    /// persistence off TCP, not off the streak an apportioned estimate can hold up.
     #[test]
     fn the_block_needs_measured_bytes_and_the_cut_needs_the_fanout() {
-        let hard = |udp_heavy: bool, measured: bool| {
+        let hard = |udp_heavy: bool, measured: bool, streak: u32| {
             decide(
                 Level::Act,
                 Some(Tier::HardBlock),
@@ -1398,16 +1464,111 @@ mod tests {
                 false,
                 udp_heavy,
                 measured,
+                streak,
             )
         };
-        assert_eq!(hard(true, true), Action::CutUdp);
-        assert_eq!(hard(false, true), Action::Block);
-        assert_eq!(hard(false, false), Action::Throttle);
-        assert_eq!(hard(true, false), Action::CutUdp);
+        let steady = BLOCK_TCP_WINDOWS;
+        assert_eq!(hard(true, true, steady), Action::CutUdp);
+        assert_eq!(hard(false, true, steady), Action::Block);
+        assert_eq!(hard(false, false, steady), Action::Throttle);
+        assert_eq!(hard(true, false, steady), Action::CutUdp);
+        // One TCP window over a history of estimates is a sample, not a pattern: the cut and the
+        // throttle stay on the table, the block does not.
+        assert_eq!(
+            hard(false, true, steady - 1),
+            Action::Throttle,
+            "a first TCP window authorized a full block"
+        );
+        assert_eq!(hard(true, true, 0), Action::CutUdp);
         // An unnamed process keeps its ceiling whatever the bytes say.
         assert_eq!(
-            decide(Level::Act, None, Mode::HardBlock, false, false, true),
+            decide(
+                Level::Act,
+                None,
+                Mode::HardBlock,
+                false,
+                false,
+                true,
+                BLOCK_TCP_WINDOWS
+            ),
             Action::Throttle
+        );
+    }
+
+    /// The finding's shape: a named node spends eight windows entirely off TCP — the kernel names no
+    /// byte of it, and the whole 3.8 MB/s is a share of the NIC residual — then closes its datagram
+    /// sockets and sends 300 KB/s on TCP. The estimated streak has already carried the score past
+    /// Likely, so hard-block mode read that one measured window as the pattern and blocked. A block is
+    /// the lever that reaches TCP, so TCP has to have been the pattern; the estimate keeps the cut.
+    #[test]
+    fn an_estimated_streak_cuts_but_never_blocks() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let datagram_only = || ProcStat {
+            pid: 4242,
+            name: "wxk_pcdn_node.exe".into(),
+            image: "d:\\pcdn\\wxk_pcdn_node.exe".into(),
+            tcp_up: 0.0,
+            udp_est_up: 3_800_000.0,
+            udp_fanout: 40,
+            ..Default::default()
+        };
+        for w in 0..8 {
+            let v = j
+                .evaluate(&snap(3_800_000.0, datagram_only()), Mode::HardBlock)
+                .pop()
+                .unwrap()
+                .1;
+            assert!(v.score >= 45, "the fixture went ignored at {w}: {v:?}");
+            assert_ne!(
+                v.action,
+                Action::Block,
+                "a window with no TCP blocked: {v:?}"
+            );
+        }
+        // The sockets are gone and TCP carries the node now — one window of it.
+        let switched = ProcStat {
+            tcp_up: 300_000.0,
+            udp_est_up: 0.0,
+            udp_fanout: 0,
+            ..datagram_only()
+        };
+        let v = j
+            .evaluate(&snap(600_000.0, switched), Mode::HardBlock)
+            .pop()
+            .unwrap()
+            .1;
+        assert!(
+            v.level >= Level::Likely,
+            "the fixture no longer rests on the estimated streak: {v:?}"
+        );
+        assert_ne!(
+            v.action,
+            Action::Block,
+            "eight estimated windows plus one TCP sample became a full block: {v:?}"
+        );
+        assert_eq!(v.action, Action::Throttle, "{v:?}");
+        assert!(
+            v.evidence
+                .iter()
+                .any(|e| e.contains("TCP-measured") || e.contains("TCP 实测")),
+            "the withheld escalation went unexplained: {v:?}"
+        );
+
+        // Hold the TCP path and the same node does earn it, streak counted on TCP from then on.
+        let mut last = Action::None;
+        for _ in 0..BLOCK_TCP_WINDOWS {
+            let v = j
+                .evaluate(&snap(4_200_000.0, uploader()), Mode::HardBlock)
+                .pop()
+                .unwrap()
+                .1;
+            last = v.action;
+        }
+        assert_eq!(
+            last,
+            Action::Block,
+            "TCP persistence never earned the escalation back"
         );
     }
 
