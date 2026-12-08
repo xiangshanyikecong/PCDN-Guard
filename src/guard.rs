@@ -1969,8 +1969,20 @@ fn apply(
                             live.pid
                         ),
                     }),
-                    Soften::Restored { write } => errs.push(format!(
-                        "{}: state write failed, so its priority was put back: {write}",
+                    Soften::Restored { write, undo } => errs.push(match undo {
+                        None => format!(
+                            "{}: state write failed, so its priority was put back: {write}",
+                            live.pid
+                        ),
+                        Some(re) => format!(
+                            "{}: state write failed, so its priority was put back: {write} (and its spent record could not be cleared: {re})",
+                            live.pid
+                        ),
+                    }),
+                    // Not a success: the throttle this window asked for is not in force, whatever the
+                    // write achieved before the release read it.
+                    Soften::Released(why) => errs.push(format!(
+                        "{}: {why}, so its class is back where it started",
                         live.pid
                     )),
                     Soften::Stranded { row, restore, .. } => {
@@ -1991,14 +2003,22 @@ fn apply(
 /// How one application of the soft tier ended, in the terms its caller has to report.
 #[derive(Debug)]
 pub enum Soften {
-    /// IDLE is set and the row that undoes it is on disk.
+    /// IDLE is set and the row that undoes it is on disk. The row is the ledger's own, which is not
+    /// always the one this call wrote: a second application that landed in between owns the record,
+    /// and its contents are the union of both obligations.
     Applied(throttle::Target),
     /// The journal refused, so the process was never touched.
     Unrecorded(String),
     /// The write refused. `undo` is the further failure of taking the journal back out.
     Refused { write: String, undo: Option<String> },
-    /// The write landed, its row could not be finalised, and the class was put back.
-    Restored { write: String },
+    /// The write landed, its row could not be finalised, and the class was put back. `undo` is the
+    /// further failure of taking the journal row out with it, which leaves a spent record on disk.
+    Restored { write: String, undo: Option<String> },
+    /// The write landed, but a release spent this run's journal row before it could be finalised, so
+    /// the class is back on the process and no row is owed. Not a success to report: the throttle the
+    /// caller asked for is not in force, and counting the pid as softened is a claim about a record
+    /// that somebody else already paid off.
+    Released(String),
     /// The write landed, its row could not be finalised, and the class is still IDLE. `row` is what the
     /// ledger holds; `settled` is what it should hold, for a caller that wants to try again.
     Stranded {
@@ -2038,12 +2058,24 @@ pub fn soften(live: throttle::Target) -> Soften {
     match throttle::set(live, true) {
         Ok(t) => {
             let settled = settle_row(&t, prior);
-            if let Err(e) = record_throttled(std::slice::from_ref(&settled)) {
-                match throttle::set(rollback_row(&pending, &t, prior), false) {
+            // The row goes back only while the ledger still answers for this instance with this
+            // call's claim. A release that spent the journal row mid-write has already put the class
+            // back, and recreating it would leave an undo on disk for a throttle nobody is holding.
+            match finalise_throttled(std::slice::from_ref(&settled))
+                .map(|mut rows| rows.pop().flatten())
+            {
+                Ok(Some(row)) => Soften::Applied(row),
+                Ok(None) => Soften::Released(
+                    "its record was spent by a release while the write was in flight".into(),
+                ),
+                Err(e) => match throttle::set(rollback_row(&pending, &t, prior), false) {
                     Ok(_) => {
-                        let _ = forget_throttled(std::slice::from_ref(&pending));
+                        let undo = forget_throttled(std::slice::from_ref(&pending))
+                            .err()
+                            .map(|re| re.to_string());
                         Soften::Restored {
                             write: e.to_string(),
+                            undo,
                         }
                     }
                     Err(re) => {
@@ -2055,9 +2087,7 @@ pub fn soften(live: throttle::Target) -> Soften {
                             restore: re.to_string(),
                         }
                     }
-                }
-            } else {
-                Soften::Applied(settled)
+                },
             }
         }
         Err(e) => {
@@ -2068,9 +2098,20 @@ pub fn soften(live: throttle::Target) -> Soften {
             // journal only re-stamped it. So the row goes back as the ledger held it, class and claim
             // included, and a release of the application that put it there can still spend it —
             // provided nobody answered between the journal and this refusal, which is what our own
-            // claim on the row is there to prove.
+            // claim on the row is there to prove. Where it cannot be proved, the newer record is
+            // nobody else's to overwrite, and leaving it alone is the undo this call can honestly
+            // claim: the process was never touched, so the row that stands describes somebody else's
+            // throttle and stays answerable to its own release.
             let undone = match prior {
-                Some(p) => restore_throttled(&p, pending.claim),
+                Some(p) => restore_throttled(&p, pending.claim).and_then(|swapped| {
+                    if swapped {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!(
+                            "the row this attempt stamped had already moved on, so the newer record was left alone"
+                        ))
+                    }
+                }),
                 None => forget_throttled(std::slice::from_ref(&pending)),
             };
             Soften::Refused {
@@ -2110,10 +2151,13 @@ fn settle_row(written: &throttle::Target, prior: Option<throttle::Target>) -> th
 /// `written` is what this call's own write returned, and its class is the reading taken *before* it
 /// lowered the process — IDLE for an instance an earlier application had already throttled. Restoring
 /// to that leaves the process soft-limited and then reports the row spent, so the rollback is written
-/// against the ledger's row, which carries the class the first call found. The power lever is the
-/// union for the same reason: `set` only tries to clear a hint its record says is there, so a claim an
-/// earlier row carried would go un-cleared and the row retired with it — an obligation nobody
-/// mentioned and nothing left to release.
+/// against the ledger's row, which carries the class the first call found.
+///
+/// The power lever is the same union the ledger row is finalised with, for the same reason: `set` only
+/// tries to clear a hint its record says is there, so a lever an earlier row carried would go un-cleared
+/// and the row retired with it — an obligation nobody mentioned and nothing left to release. And it is
+/// inherited under the same restriction ([`settle_row`]), because a lever written on an unstamped row,
+/// or on a stamp that no longer matches, was never this instance's to carry back.
 fn rollback_row(
     pending: &throttle::Target,
     written: &throttle::Target,
@@ -2121,8 +2165,7 @@ fn rollback_row(
 ) -> throttle::Target {
     throttle::Target {
         priority: pending.priority,
-        power: written.power || prior.is_some_and(|p| p.power),
-        ..*written
+        ..settle_row(written, prior)
     }
 }
 
@@ -2434,6 +2477,38 @@ pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<Vec<thro
     })
 }
 
+/// Fold a finished write into the row the ledger already holds for that instance, and answer with what
+/// the ledger holds afterwards — or `None` when it holds nothing.
+///
+/// The no-append half is the point. [`record_throttled`] writes a row for a target it cannot find,
+/// which is right for a bulk writer describing an action it just took and wrong for the second half of
+/// [`soften`]: between the journal and the write a release can spend this very claim, and a row written
+/// back after that is an undo on disk for a process that is already at its own class. `None` is that
+/// answer, and the caller says the throttle was spent rather than applied.
+///
+/// A row that stands under a *different* claim is an application this run never saw. [`superpose`]
+/// unions this write's obligations into it and leaves the claim where it is: taking the row over would
+/// strand the newer run's release, which can still prove the row names its instance but no longer that
+/// the row is its own to delete.
+fn finalise_row(rows: &mut [throttle::Target], t: &throttle::Target) -> Option<throttle::Target> {
+    let i = rows.iter().position(|x| x.same_claim(t))?;
+    let merged = superpose(&rows[i], t);
+    rows[i] = merged;
+    Some(merged)
+}
+
+/// [`finalise_row`] against the ledger, for every target in the order they were given.
+pub fn finalise_throttled(
+    targets: &[throttle::Target],
+) -> anyhow::Result<Vec<Option<throttle::Target>>> {
+    with_state(|st| {
+        targets
+            .iter()
+            .map(|t| finalise_row(&mut st.throttled, t))
+            .collect()
+    })
+}
+
 /// Fold one row into a throttle list, replacing the row standing for the same instance, and answer
 /// with `(what the list holds now, what it held before)`.
 ///
@@ -2463,13 +2538,19 @@ fn fold_row(
 /// syscall, and the file does not stand still for it: a release that spent the row in between has
 /// already raised the process again, and an application that re-throttled it in between owns the
 /// record now. Writing the old row over either would resurrect an undo nobody owes — or hand a live
-/// throttle to a claim no process remembers issuing, which is a release nobody can make.
-fn restore_row(rows: &mut [throttle::Target], prior: throttle::Target, ours: u64) {
-    if let Some(i) = rows
+/// throttle to a claim no process remembers issuing, which is a release nobody can make. The answer
+/// says which of the two happened, because the caller's report differs: a row put back is this attempt
+/// leaving nothing behind, a row left alone belongs to a newer act that has its own undo to spend.
+fn restore_row(rows: &mut [throttle::Target], prior: throttle::Target, ours: u64) -> bool {
+    match rows
         .iter()
         .position(|x| x.same_claim(&prior) && x.claim == ours)
     {
-        rows[i] = prior;
+        Some(i) => {
+            rows[i] = prior;
+            true
+        }
+        None => false,
     }
 }
 
@@ -2518,8 +2599,9 @@ fn journal_throttled(
 }
 
 /// Write a row back verbatim, undoing the fold a refused attempt left on it. `ours` is the claim that
-/// attempt stamped, which is what makes the row still ours to take back.
-fn restore_throttled(t: &throttle::Target, ours: u64) -> anyhow::Result<()> {
+/// attempt stamped, which is what makes the row still ours to take back. Answers whether the row is
+/// actually back: a `false` means the record moved on underneath this attempt and was left alone.
+fn restore_throttled(t: &throttle::Target, ours: u64) -> anyhow::Result<bool> {
     let t = *t;
     with_state(|st| restore_row(&mut st.throttled, t, ours))
 }
@@ -2835,9 +2917,10 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_rows, earns_block, endpoints_to_cut, fold_row, fold_rows, handover_owned,
-        merge_record, orphaned_by_store, owes_catch_up, released_hosts, restore_outcome,
-        restore_row, retires_pin, rollback_row, row_survives, settle_row, wanted, Seen,
+        adopt_rows, earns_block, endpoints_to_cut, finalise_row, fold_row, fold_rows,
+        handover_owned, merge_record, orphaned_by_store, owes_catch_up, released_hosts,
+        restore_outcome, restore_row, retires_pin, rollback_row, row_survives, settle_row, wanted,
+        Seen,
     };
     use crate::collect::procs;
     use crate::enforce::throttle;
@@ -3697,7 +3780,10 @@ mod tests {
             "the fold overwrote the class the first call found"
         );
         assert_eq!(pending.claim, 0xB, "the journal could not name its own act");
-        restore_row(&mut rows, first, pending.claim);
+        assert!(
+            restore_row(&mut rows, first, pending.claim),
+            "the row this attempt stamped was reported as already gone"
+        );
         assert_eq!(
             rows,
             vec![first],
@@ -3708,7 +3794,10 @@ mod tests {
         // already raised the process again, so writing the record back would promise an undo of
         // something already done...
         rows.clear();
-        restore_row(&mut rows, first, 0xB);
+        assert!(
+            !restore_row(&mut rows, first, 0xB),
+            "a row nobody held was reported as restored"
+        );
         assert!(rows.is_empty(), "a spent row was brought back to life");
         // ...and a re-throttle that stamped it meanwhile owns a limit we never set.
         let elsewhere = throttle::Target {
@@ -3717,7 +3806,10 @@ mod tests {
             ..first
         };
         rows = vec![elsewhere];
-        restore_row(&mut rows, first, 0xB);
+        assert!(
+            !restore_row(&mut rows, first, 0xB),
+            "the undo claimed a row a newer application owns"
+        );
         assert_eq!(rows, vec![elsewhere], "the undo spent somebody else's act");
 
         // An instance nobody had recorded is ours alone to take back out: `prior` says there was
@@ -3733,6 +3825,96 @@ mod tests {
         let mut none: Vec<throttle::Target> = Vec::new();
         assert_eq!(fold_row(&mut none, fresh), (fresh, None));
         assert_eq!(none, vec![fresh]);
+    }
+
+    /// A write that finished is folded into the row the ledger holds for that instance, never appended
+    /// beside it. The journal wrote that row to *reserve* the undo, and a release can spend it while the
+    /// priority call is in flight: the process is back at its own class by the time the write returns, so
+    /// a row written afterwards is an undo for a throttle nothing is holding — the next `throttle --off`
+    /// would lower a healthy process in order to restore it. A row another run re-stamped in the same
+    /// window is not ours to take over either, but what this write still owes has to survive inside it.
+    #[test]
+    fn a_finished_write_finalises_the_row_it_journaled() {
+        let journaled = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xB,
+        };
+        // The same act, read back: the desktop refused the power hint, so nothing may keep owing its
+        // release. Finalising means replacing the speculation, not unioning it in.
+        let settled = throttle::Target {
+            power: false,
+            ..journaled
+        };
+        let mut rows = vec![journaled];
+        assert_eq!(finalise_row(&mut rows, &settled), Some(settled));
+        assert_eq!(
+            rows,
+            vec![settled],
+            "the ledger kept a lever the write proved was never set"
+        );
+
+        // The release that spent the row during the write: nothing to fold into, and nothing to add.
+        let mut spent: Vec<throttle::Target> = Vec::new();
+        assert_eq!(finalise_row(&mut spent, &settled), None);
+        assert!(
+            spent.is_empty(),
+            "an undo was written for a throttle nobody holds"
+        );
+
+        // A newer application of the same instance owns the row now. Its claim and the class it saved
+        // stand, and this write's power request joins them rather than replacing them: the lever is on
+        // the process whichever of the two acts landed it, and a release that never sees it running
+        // reports a throttle it cannot clear.
+        let newer = throttle::Target {
+            claim: 0xD,
+            priority: 0x40,
+            power: false,
+            ..journaled
+        };
+        let mut rows = vec![newer];
+        let answer = finalise_row(&mut rows, &journaled).expect("the instance is on the ledger");
+        assert_eq!(answer.claim, 0xD, "a foreign claim was taken over");
+        assert_eq!(
+            answer.priority, 0x40,
+            "the class the newer run saved was replaced"
+        );
+        assert!(
+            answer.power,
+            "a lever either run could have landed was dropped"
+        );
+        assert_eq!(rows, vec![answer]);
+        // A blank row the other run left behind — a pid it could not read — gains this write's class.
+        let blind = throttle::Target {
+            priority: 0,
+            ..newer
+        };
+        let mut rows = vec![blind];
+        let answer = finalise_row(&mut rows, &journaled).expect("the instance is on the ledger");
+        assert_eq!(
+            answer.priority, 0x20,
+            "the only saved class on either side was discarded"
+        );
+        assert_eq!(answer.claim, 0xD);
+
+        // A different lifetime on the same number is a different instance: no row to fold into, and no
+        // row to overwrite with the old process's business.
+        let mut rows = vec![newer];
+        let recycled = throttle::Target {
+            pid: 7,
+            created: 999,
+            priority: 0x20,
+            power: true,
+            claim: 0xE,
+        };
+        assert_eq!(finalise_row(&mut rows, &recycled), None);
+        assert_eq!(
+            rows,
+            vec![newer],
+            "one instance's write was recorded on another's row"
+        );
     }
 
     /// When the refresh of a row that landed fails, the attempt is rolled back. The rollback cannot be
