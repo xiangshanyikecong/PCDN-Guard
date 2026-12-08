@@ -109,7 +109,8 @@ enum Cmd {
         #[arg(long)]
         rules: Option<PathBuf>,
     },
-    /// Soft-limit a process by its CPU instead of cutting its network (needs admin)
+    /// Soft-limit a process by its CPU instead of cutting its network (needs admin). Applying refuses
+    /// system, conferencing and allow-listed names; --off releases any process.
     Throttle {
         #[arg(long)]
         pid: Option<u32>,
@@ -953,21 +954,45 @@ fn guard_filter(g: &enforce::wfp::Guard, a: IpAddr, port: Option<u16>, proto: Op
     }
 }
 
+/// Which policy floor, if any, a manual `throttle` target stands under.
+///
+/// The same question `block --image` asks before it writes a filter (`check_blockable`), answered the
+/// same way: the automatic path will not idle `csrss.exe` or a meeting client, and a command an
+/// operator types by hand has to be held to the list too, because `--name` fans out to every process
+/// that answers to it. Read off the snapshot when the process is in it and off the image path when it
+/// is not — the number can be one the walk missed, and the floor is keyed on name *and* directory.
+fn throttle_floor(
+    cfg: &Config,
+    table: &HashMap<u32, procs::ProcInfo>,
+    pid: u32,
+) -> Option<&'static str> {
+    let (name, image) = match table.get(&pid) {
+        Some(i) => (i.name.clone(), i.image.clone()),
+        None => {
+            let image = procs::image_path(pid).unwrap_or_default();
+            let name = std::path::Path::new(&image)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("<pid {pid}>"));
+            (name, image)
+        }
+    };
+    cfg.leave_alone_reason(&name, &image)
+}
+
 fn throttle_cmd(
     pid: Option<u32>,
     name: Option<String>,
     off: bool,
     force_power: bool,
 ) -> anyhow::Result<()> {
+    let table = procs::snapshot();
     let mut pids: Vec<u32> = Vec::new();
     if let Some(p) = pid {
         pids.push(p);
     }
     if let Some(n) = name {
-        for info in procs::snapshot()
-            .values()
-            .filter(|i| name_answers(&i.name, &n))
-        {
+        for info in table.values().filter(|i| name_answers(&i.name, &n)) {
             pids.push(info.pid);
         }
     }
@@ -976,6 +1001,13 @@ fn throttle_cmd(
     }
     pids.sort_unstable();
     pids.dedup();
+    // Only the direction that *applies* answers to the policy floors, and it reads them from the same
+    // file the guard uses: `--name svchost` is a fan-out over every service host on the machine, and
+    // a command written to quiet one node client would idle all of them. A release is never held to
+    // it — lifting a limit off a protected process is the safe way to be wrong.
+    let cfg = (!off)
+        .then(|| blockable_config(Config::default_path()))
+        .transpose()?;
     let (recorded, _) = guard::load_state();
     let mut done: Vec<enforce::throttle::Target> = Vec::new();
     let mut released: Vec<enforce::throttle::Target> = Vec::new();
@@ -1084,6 +1116,27 @@ fn throttle_cmd(
         }
         // The returned record is what was actually applied — it knows whether the power throttle
         // landed, which is the second lever a release has to lift.
+        if let Some(cfg) = cfg.as_ref() {
+            if let Some(why) = throttle_floor(cfg, &table, *p) {
+                let name = procs::name_of(&table, *p);
+                let pid = *p;
+                eprintln!(
+                    "[throttle] {}",
+                    t!(
+                        "pid {pid}（{name}）在保护名单里（{why}），未限流",
+                        "pid {pid} ({name}) is off limits ({why}), nothing was written"
+                    )
+                );
+                errs.push(format!(
+                    "pid {pid}: {}",
+                    t!(
+                        "{name} 属于受保护进程（{why}）",
+                        "{name} is protected ({why})"
+                    )
+                ));
+                continue;
+            }
+        }
         match enforce::throttle::set(enforce::throttle::target(*p), true) {
             Ok(applied) => {
                 ok += 1;
@@ -2310,7 +2363,8 @@ fn hex(b: &[u8]) -> String {
 mod tests {
     use super::{
         age_of_secs, blockable_config, keep_match, names_addr, pinnable, rank_target,
-        recorded_pins, recovery_hint, release_rows, same_endpoint, split_pins, throttle_row_owed,
+        recorded_pins, recovery_hint, release_rows, same_endpoint, split_pins, throttle_floor,
+        throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -2534,6 +2588,39 @@ mod tests {
             "a row whose own release succeeded must not be kept by its sibling's failure"
         );
         assert!(throttle_row_owed(&stuck, &cleared, &one_failed));
+    }
+
+    /// The floor `block --image` holds is this command's floor too: `--name svchost` is a fan-out
+    /// over every service host on the machine, and a meeting client idled by hand is a call nobody
+    /// can finish. An ordinary node client stays writable, and a number the table does not carry is
+    /// judged on the path it answers to rather than waved through.
+    #[test]
+    fn a_hand_written_throttle_answers_to_the_same_policy_as_block() {
+        let cfg = config::Config::default();
+        let mut table = std::collections::HashMap::new();
+        for (pid, name, image) in [
+            (10u32, "svchost.exe", r"C:\Windows\System32\svchost.exe"),
+            (
+                11,
+                "wemeetapp.exe",
+                r"C:\Program Files\WeMeet\wemeetapp.exe",
+            ),
+            (12, "pcdn-node.exe", r"C:\Apps\pcdn\pcdn-node.exe"),
+        ] {
+            table.insert(
+                pid,
+                crate::collect::procs::ProcInfo {
+                    pid,
+                    name: name.to_string(),
+                    image: image.to_string(),
+                    created: 1,
+                },
+            );
+        }
+        assert_eq!(throttle_floor(&cfg, &table, 10), Some("system process"));
+        assert_eq!(throttle_floor(&cfg, &table, 11), Some("conferencing"));
+        assert_eq!(throttle_floor(&cfg, &table, 12), None);
+        assert_eq!(throttle_floor(&cfg, &table, u32::MAX), None);
     }
 
     /// One number, two instances: the ledger keeps a row per throttled process, so a pid that was

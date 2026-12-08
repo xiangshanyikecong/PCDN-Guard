@@ -28,6 +28,7 @@
 //!   are matched byte-for-byte by `unblock-all`.
 //! * The `guard` banner and `status --json`, which a script or a support report parses.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// A display language. `Zh` is the default, so an unset config still speaks Chinese.
@@ -131,26 +132,28 @@ macro_rules! ts {
 
 /// Show a `leave_alone_reason` key. The key itself is what `Panel::spared` carries and what the
 /// log writes, so this maps rather than replaces it.
-pub fn spared(reason: &str) -> &'static str {
-    match reason {
+///
+/// Every key [`crate::config::Config::leave_alone_reason`] can hand back has an arm here, and the
+/// fallback is what says when one has been added without: a foreign key reads as foreign.
+pub fn spared(reason: &str) -> Cow<'static, str> {
+    Cow::Borrowed(match reason {
         "system process" => ts!("系统进程", "system process"),
         "conferencing" => ts!("会议软件", "conferencing"),
         "allow list" => ts!("白名单", "allow list"),
         "under %WINDIR%" => ts!("系统目录", "under %WINDIR%"),
-        other => {
-            // `static_assertions` are overkill; leaking a foreign key into a panel is louder
-            // than a wrong translation, and the key list is four entries long.
-            Box::leak(format!("«{other}»").into_boxed_str())
-        }
-    }
+        "unresolvable path" => ts!("路径无法解析", "unresolvable path"),
+        // Leaked, this ran once per paint of the spare list: a state file carrying a token no arm
+        // covers would grow the process a little on every frame, forever.
+        other => return Cow::Owned(format!("«{other}»")),
+    })
 }
 
 /// Show a `Level` token. `ProcRow.level` and `Panel` carry the `as_str` value, because that is
 /// what the decision log writes and what `theme::level_color` matches on, so the label is looked
 /// up through the enum rather than from a second table that could drift.
-pub fn level(token: &str) -> &'static str {
+pub fn level(token: &str) -> Cow<'static, str> {
     match crate::score::Level::parse(token) {
-        Some(l) => l.as_label(),
+        Some(l) => Cow::Borrowed(l.as_label()),
         None => spared(token),
     }
 }
@@ -198,6 +201,9 @@ mod tests {
         assert_eq!(en, ("cut 7 endpoint(s)".to_owned(), "suspect"));
     }
 
+    /// Every key `Config::leave_alone_reason` can hand back has a label, in both languages. The
+    /// producer's own tests (`config`) reach each of these by policy input, so a key added there
+    /// without an arm here shows up as the fallback bracket this test refuses.
     #[test]
     fn every_policy_key_has_a_label() {
         for key in [
@@ -205,6 +211,7 @@ mod tests {
             "conferencing",
             "allow list",
             "under %WINDIR%",
+            "unresolvable path",
         ] {
             let zh = with_lang(Lang::Zh, || super::spared(key));
             let en = with_lang(Lang::En, || super::spared(key));

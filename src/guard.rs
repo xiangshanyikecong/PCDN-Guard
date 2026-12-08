@@ -2587,6 +2587,12 @@ pub fn record_block(domain: &str, pins: &[Pin]) -> anyhow::Result<()> {
             if p.claim == 0 {
                 p.claim = crate::win::new_claim();
             }
+            // The name goes into the ledger in the one spelling every reader of it compares against:
+            // `unblock --domain`, `release_domains` and `forget_host` all match the field byte for
+            // byte, so a row written by a caller that had not folded its argument would be a filter
+            // no domain release can find. The command path folds before it calls; the row does not
+            // have to depend on that.
+            p.domain = p.domain.to_lowercase();
             match st
                 .pins
                 .iter_mut()
