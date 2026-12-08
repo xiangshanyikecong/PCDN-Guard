@@ -1364,11 +1364,18 @@ fn throttle_cmd(
                 ts!("优先级仍停在 IDLE", "the class is still IDLE")
             };
             // Printed per pid because the next step is a per-pid question: a row the ledger still
-            // holds releases with one more command, a row it provably dropped does not.
-            let lever = match row {
-                Row::Recorded => ts!("记录仍在账本", "its row is on the ledger"),
-                Row::Absent => ts!("账本已无记录", "no row is left on the ledger"),
-                Row::Unreadable => ts!(
+            // holds releases with one more command, a row it provably dropped does not. Naming the
+            // pid in the command is what keeps a rerun aimed at this process rather than every row.
+            let lever: String = match row {
+                Row::Recorded => {
+                    let pid = t.pid;
+                    t!(
+                        "记录仍在账本，重跑 `throttle --off --pid {pid}` 即可",
+                        "its row is on the ledger, so `throttle --off --pid {pid}` finishes it"
+                    )
+                }
+                Row::Absent => t!("账本已无记录", "no row is left on the ledger"),
+                Row::Unreadable => t!(
                     "账本未能读到，记录是否在账未知",
                     "the ledger could not be read"
                 ),
