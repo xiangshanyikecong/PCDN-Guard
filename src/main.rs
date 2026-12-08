@@ -1014,11 +1014,13 @@ fn throttle_floor(
 ///
 /// `--name` selects processes, not numbers: a client that exits and hands its pid to a helper would
 /// otherwise take the idle class the operator asked for against the client, under a name it never
-/// answered to. A number that cannot be stamped answers `true` — nothing can show it changed hands, and
-/// the write refuses an unstamped instance on its own grounds, which name the real reason instead of
-/// guessing here about which process the operator meant.
+/// answered to. The promise is the instance the number carried when the name was expanded, so a
+/// selection that could not be stamped cannot vouch for a later reading either — `born == 0` answers
+/// `false`, and the operator names the process by number once the table can read it. A number that
+/// cannot be stamped *now* answers `true`, because the write refuses an unstamped instance on its own
+/// grounds, which names the real reason instead of guessing here about which process the operator meant.
 fn name_instance_stands(born: u64, live: u64) -> bool {
-    born == 0 || live == 0 || born == live
+    born != 0 && (live == 0 || born == live)
 }
 
 fn throttle_cmd(
@@ -1181,10 +1183,17 @@ fn throttle_cmd(
         if let Some((born, n)) = named.get(p) {
             if !name_instance_stands(*born, live.created) {
                 let pid = *p;
-                let why = t!(
-                    "展开 {n} 时的那个进程已经不在了，pid {pid} 现在是另一个进程，未限流",
-                    "the {n} this name matched is gone and pid {pid} answers to a different process now, so nothing was written"
-                );
+                let why = if *born == 0 {
+                    t!(
+                        "展开 {n} 时读不到它的创建时间，无法确认 pid {pid} 还是同一个进程，未限流",
+                        "the {n} this name matched could not be stamped when the name was expanded, so pid {pid} cannot be shown to be that process still; nothing was written"
+                    )
+                } else {
+                    t!(
+                        "展开 {n} 时的那个进程已经不在了，pid {pid} 现在是另一个进程，未限流",
+                        "the {n} this name matched is gone and pid {pid} answers to a different process now, so nothing was written"
+                    )
+                };
                 eprintln!("[throttle] {why}");
                 errs.push(why);
                 continue;
@@ -1309,7 +1318,8 @@ fn throttle_cmd(
                     }
                     None => t!("优先级已读不到", "its class no longer reads back"),
                 };
-                eprintln!("[throttle] pid {pid}: {why} — {restore}（{state}）");
+                let tail = t!("（{state}）", " ({state})");
+                eprintln!("[throttle] pid {pid}: {why} — {restore}{tail}");
                 errs.push(format!("pid {pid}: {why} ({restore}; {state})"));
                 // `settled` is the row to write back, which names the class the record saved rather than
                 // the IDLE this call put on the process. Reading the other one back makes a process whose
@@ -1333,7 +1343,8 @@ fn throttle_cmd(
                     "进程仍停在 IDLE，请手动恢复为 {want}",
                     "the process is still at IDLE; restore it by hand to {want}"
                 );
-                eprintln!("[throttle] pid {pid}: {why} — {restore}；{detail}");
+                let tail = t!("；{detail}", "; {detail}");
+                eprintln!("[throttle] pid {pid}: {why} — {restore}{tail}");
                 errs.push(format!("pid {pid}: {why} ({restore}; {detail})"));
                 owed.push((row, restore));
                 record_err = Some(note_record_err(record_err, why));
@@ -2929,15 +2940,18 @@ mod tests {
 
     /// A name selects processes, not the numbers they happened to hold. When the instance the name
     /// matched has exited and something else stands on that pid, the throttle the operator asked for
-    /// belongs to nobody: the write would idle a program no name was given for. A side of the
-    /// comparison that cannot be stamped proves nothing about a change of hands — and the write refuses
-    /// an unstamped instance on its own grounds, which names the real reason for the refusal.
+    /// belongs to nobody: the write would idle a program no name was given for. The same answer goes the
+    /// other way round — a selection that could not be stamped has no identity to check a later reading
+    /// against, and accepting one would idle whatever replaced a process the name never answered for.
+    /// Only a number that cannot be stamped *now* passes, because the write refuses an unstamped
+    /// instance on its own grounds, which names the real reason for the refusal.
     #[test]
     fn a_name_answers_for_the_process_it_matched() {
         assert!(name_instance_stands(7, 7));
         assert!(!name_instance_stands(7, 8));
         assert!(name_instance_stands(7, 0));
-        assert!(name_instance_stands(0, 9));
+        assert!(!name_instance_stands(0, 9));
+        assert!(!name_instance_stands(0, 0));
     }
 
     /// One number, two instances: the ledger keeps a row per throttled process, so a pid that was
