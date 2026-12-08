@@ -1987,12 +1987,13 @@ fn apply(
                         // The write landed; the row is refreshed with what it actually did. The power flag
                         // is finalised against the ledger's row as it stood before this call journaled
                         // onto it, so an obligation an earlier claim left is not cleared by a hint this
-                        // one had refused (`settle_row`). A refresh that fails still has the pending row
-                        // on disk, so the priority is put back rather than held down by a record this run
-                        // cannot finish.
-                        if let Err(e) =
-                            record_throttled(std::slice::from_ref(&settle_row(&t, prior)))
-                        {
+                        // one had refused (`settle_row`). The settled row is what this call hands back
+                        // too: the track keeps it and the next flush writes the track, so pushing the raw
+                        // reading would fold the same obligation out again one write later. A refresh that
+                        // fails still has the pending row on disk, so the priority is put back rather than
+                        // held down by a record this run cannot finish.
+                        let settled = settle_row(&t, prior);
+                        if let Err(e) = record_throttled(std::slice::from_ref(&settled)) {
                             match throttle::set(rollback_row(&pending, &t, prior), false) {
                                 Ok(_) => {
                                     let _ = forget_throttled(std::slice::from_ref(&pending));
@@ -2013,7 +2014,7 @@ fn apply(
                                 }
                             }
                         } else {
-                            done.push(t);
+                            done.push(settled);
                         }
                     }
                     Err(e) => {
@@ -3756,6 +3757,49 @@ mod tests {
         assert!(
             !settle_row(&written, None).power,
             "the speculative flag survived its own finalisation"
+        );
+    }
+
+    /// The flag has to survive the write *and* the one after it. `apply` hands its row to the track, and
+    /// the next flush folds the track back over the ledger as the same claim — which finalises rather
+    /// than unions — so the raw reading would clear on that later write exactly what the refresh had
+    /// just settled. The settled row is the one that has to travel; this is the fold that says so.
+    #[test]
+    fn a_refresh_hands_the_settled_row_to_the_flush_that_follows() {
+        let earlier = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xA,
+        };
+        let journal = throttle::Target {
+            priority: 0x40,
+            power: true,
+            claim: 0xB,
+            ..earlier
+        };
+        let mut rows = vec![earlier];
+        let (pending, prior) = fold_row(&mut rows, journal);
+        let written = throttle::Target {
+            priority: 0x40,
+            power: false,
+            claim: 0xB,
+            ..earlier
+        };
+        let settled = settle_row(&written, prior);
+        let refreshed = merge_record(pending, settled);
+        assert!(refreshed.power, "the refresh itself lost the flag");
+        // Same claim, so the fold finalises: handed the raw reading, the flush empties the ledger row
+        // that the refresh had just filled. Nothing in `merge_record` can be changed to fix that — the
+        // raw reading is a false answer about this claim, and the settled row is the true one.
+        assert!(
+            !merge_record(refreshed, written).power,
+            "the trap this test exists for: a same-claim flush of the raw reading clears the obligation"
+        );
+        assert!(
+            merge_record(refreshed, settled).power,
+            "the row `apply` hands back has to be the settled one"
         );
     }
 
