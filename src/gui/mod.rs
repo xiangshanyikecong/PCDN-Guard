@@ -965,14 +965,22 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
                         Some(u) => human_rate(u.max(0.0)),
                         None => t!("不可用", "unavailable"),
                     },
-                    sub: match panel.unattributed_up {
-                        Some(_) => t!(
+                    sub: match (panel.unattributed_up, panel.n) {
+                        (Some(_), _) => t!(
                             "QUIC、UDP 与隧道 —— 内核事件看不到这些",
                             "quic / udp / tunnel — kernel events miss these"
                         ),
-                        None => t!(
-                            "本窗口无法给出这个上界：某个适配器中途上下线",
-                            "this window cannot bound it: an interface came or went mid-window"
+                        // The two `None`s are different news. Before the first window closes, nothing
+                        // has failed; after one has, the uplink figures refused to reconcile — and
+                        // which of the two it is decides whether the operator should wait or check
+                        // the adapters.
+                        (None, 0) => t!(
+                            "还没有采到一个完整窗口",
+                            "no completed window has been measured yet"
+                        ),
+                        (None, _) => t!(
+                            "本窗口的上行拆分数没能对上，给不出上界",
+                            "this window's uplink figures did not reconcile, so there is no bound to show"
                         ),
                     },
                     accent: match panel.unattributed_up {
@@ -1015,13 +1023,10 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
 
             ui.add_space(12.0);
             let w = ui.available_width();
-            card(
-                ui,
-                p,
-                &t!("上行总量与可归因量", "uplink against what we can attribute"),
-                w,
-                |ui| plot(ui, p, &hist),
-            );
+            // The residual lines borrow the card's own title. The legend groups by name, so a series
+            // drawn in pieces still reads as the one figure the card is about.
+            let title = t!("上行总量与可归因量", "uplink against what we can attribute");
+            card(ui, p, &title, w, |ui| plot(ui, p, &hist, &title));
 
             ui.add_space(12.0);
             let gap = 12.0;
@@ -1187,7 +1192,44 @@ fn slid<T: Copy + PartialEq>(
     false
 }
 
-fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>) {
+/// One drawable stretch of the residual series: a run of windows that actually bounded their
+/// uplink, plus the legend entry it belongs to.
+struct Segment {
+    name: String,
+    points: PlotPoints<'static>,
+}
+
+/// The residual series, in megabits, broken into runs of windows that were actually measured.
+///
+/// egui_plot joins whatever points it is handed, so dropping the unbounded windows out of one
+/// continuous series draws a straight line across the hole: two windows that say nothing at all end up
+/// represented as a trend, and a residual that fell to a measured zero looks like a claim the collector
+/// never made. Each uninterrupted run of `Some` becomes its own line instead, and the lines carry the
+/// same name — which the legend groups into one entry rather than one per break.
+fn gap_series(hist: &VecDeque<Sample>, name: &str) -> Vec<Segment> {
+    let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut run: Vec<[f64; 2]> = Vec::new();
+    for s in hist {
+        match s.unattr {
+            Some(u) => run.push([s.t, u.max(0.0) * 8.0 / 1e6]),
+            None if run.is_empty() => (),
+            None => {
+                runs.push(std::mem::take(&mut run));
+            }
+        }
+    }
+    if !run.is_empty() {
+        runs.push(run);
+    }
+    runs.into_iter()
+        .map(|points| Segment {
+            name: name.to_string(),
+            points: PlotPoints::new(points),
+        })
+        .collect()
+}
+
+fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>, name: &str) {
     if hist.len() < 2 {
         ui.label(
             RichText::new(t!("正在采集前几个窗口…", "collecting the first windows…"))
@@ -1200,12 +1242,9 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>) {
     // in. The panel stores bytes/second, so the conversion belongs here and not in the label.
     let up: PlotPoints = hist.iter().map(|s| [s.t, s.up * 8.0 / 1e6]).collect();
     let tcp: PlotPoints = hist.iter().map(|s| [s.t, s.tcp * 8.0 / 1e6]).collect();
-    // A window that could not bound its residual contributes no point: the series steps over it
-    // rather than drawing the zero the panel had no measurement to stand behind.
-    let gap: PlotPoints = hist
-        .iter()
-        .filter_map(|s| s.unattr.map(|u| [s.t, u.max(0.0) * 8.0 / 1e6]))
-        .collect();
+    // A window that could not bound its residual contributes no point, and the line stops there: one
+    // series drawn across the hole would turn two windows that measured nothing into a trend.
+    let gap = gap_series(hist, name);
     Plot::new("uplink")
         .height(180.0)
         .show_x(false)
@@ -1244,9 +1283,11 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>) {
                 Line::new(t!("已归因到进程", "attributed to a pid"), tcp)
                     .stroke(Stroke::new(1.6, p.success)),
             );
-            pl.line(
-                Line::new(t!("未归因", "unattributed"), gap).stroke(Stroke::new(1.2, p.caution)),
-            );
+            // One line per measured run, all under the same name: the legend groups by name, so a
+            // break in the series costs a segment rather than an extra legend row.
+            for g in gap {
+                pl.line(Line::new(&g.name, g.points).stroke(Stroke::new(1.2, p.caution)));
+            }
         });
 }
 
@@ -2107,13 +2148,14 @@ fn toast(ctx: &egui::Context, p: &Palette, msg: String, kind: Kind) {
 #[cfg(test)]
 mod tests {
     use super::{
-        armed_matches, close_outcome, dry_idle_notice, dry_notice, endpoint_tokens, lock,
-        pending_mode, restore_all_hint, save_bounced, save_needs_confirm, write_config, App, Armed,
-        Cmd, Refused, Shared, CONFIRM_TTL,
+        armed_matches, close_outcome, dry_idle_notice, dry_notice, endpoint_tokens, gap_series,
+        lock, pending_mode, restore_all_hint, save_bounced, save_needs_confirm, write_config, App,
+        Armed, Cmd, Refused, Sample, Segment, Shared, CONFIRM_TTL,
     };
     use crate::enforce::hosts;
     use crate::i18n::{with_lang, Lang};
     use crate::score::Mode;
+    use std::collections::VecDeque;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex};
@@ -2131,6 +2173,64 @@ mod tests {
             mode,
             at: Instant::now(),
         }
+    }
+
+    /// A window whose adapter subtraction came back void has no residual to say anything about, and
+    /// egui_plot joins whatever points it is handed: dropping the hole from one continuous series draws
+    /// a straight line across it, so two windows that measured nothing end up shown as a trend and a
+    /// residual that fell to a measured zero reads as a claim the collector never made. Each run of
+    /// measured windows has to be its own line — and all of them the same legend entry, or the plot
+    /// grows a row per outage.
+    #[test]
+    fn an_unmeasured_window_breaks_the_residual_line_rather_than_joining_it() {
+        let sample = |t: f64, unattr: Option<f64>| Sample {
+            t,
+            up: 10.0,
+            tcp: 4.0,
+            unattr,
+        };
+        let segs = |hist: &[Sample]| {
+            let deq: VecDeque<Sample> = hist.iter().copied().collect();
+            gap_series(&deq, "未归因")
+        };
+
+        assert!(segs(&[]).is_empty(), "nothing collected draws nothing");
+        let measured = segs(&[
+            sample(1.0, Some(2e6)),
+            sample(2.0, Some(0.0)),
+            sample(3.0, Some(1e6)),
+        ]);
+        assert_eq!(measured.len(), 1, "a full window was split for no reason");
+        let ys = |s: &Segment| s.points.points().iter().map(|p| p.y).collect::<Vec<f64>>();
+        // Megabits, because that is what the axis label says.
+        assert_eq!(ys(&measured[0]), vec![16.0, 0.0, 8.0]);
+
+        let holes = segs(&[
+            sample(1.0, None),
+            sample(2.0, Some(1e6)),
+            sample(3.0, None),
+            sample(4.0, Some(2e6)),
+            sample(5.0, None),
+        ]);
+        assert_eq!(
+            holes.len(),
+            2,
+            "the unmeasured windows were joined into one line across them"
+        );
+        assert_eq!(
+            holes.iter().map(&ys).collect::<Vec<_>>(),
+            vec![vec![8.0], vec![16.0]],
+            "a void window leaked a point, or the runs were merged in the wrong order"
+        );
+        assert!(
+            holes.iter().all(|h| h.name == "未归因"),
+            "each break added its own legend row"
+        );
+
+        // A residual that went negative is an overshoot in the subtraction, not a value under the
+        // axis the card claims to start at zero.
+        let over = segs(&[sample(1.0, Some(-5e6))]);
+        assert_eq!(ys(&over[0]), vec![0.0]);
     }
 
     /// The header keeps showing the mode a press asked for until the worker says it applied *that*

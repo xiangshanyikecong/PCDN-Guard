@@ -593,8 +593,8 @@ impl Judge {
                 ));
             }
             None if !snap.uplink_ok() => evidence.push(t!(
-                "?   本窗口给不出未归因的上界：某个网卡中途上下线，上行拆分不可信",
-                "?   this window cannot bound the unattributed share: an adapter came or went mid-window, so the uplink split is not trustworthy"
+                "?   本窗口给不出未归因的上界：上行拆分数没能对上，上面的百分比别当真",
+                "?   this window cannot bound the unattributed share: its uplink figures did not reconcile, so read the percentages above with that in mind"
             )),
             None => {}
         }
