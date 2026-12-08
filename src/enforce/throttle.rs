@@ -298,9 +298,16 @@ impl Target {
     ///
     /// `now` and `current` are what the OS says about the row's instance and its class; a caller
     /// without a live process — a test — answers them by hand.
+    ///
+    /// Both answers describe one process, so a row under another pid is refused before either is
+    /// consulted: a legacy release whose number has been freed reports `Gone`, and the throttle a
+    /// still-running second process is carrying is not spent by a reading of the first one.
     pub fn retires_with(&self, row: &Target, now: Instance, current: Option<u32>) -> bool {
         if self.claim != 0 || row.claim != 0 {
             return self.retires_by_record(row);
+        }
+        if self.pid != row.pid {
+            return false;
         }
         match now {
             // Gone or handed to a stranger: whatever was set left with the process.
@@ -1036,6 +1043,36 @@ mod tests {
             !ours.retires_with(&other, Instance::Same, Some(0x20)),
             "our release spent a row saved against a different class"
         );
+    }
+
+    /// The instance answers describe one process, and an unstamped row carries no claim to say whose
+    /// it is. A release for a pid that has exited reads `Gone` — which spends its own row and nothing
+    /// else: the number being free is not evidence about a throttle some other live process is under.
+    #[test]
+    fn a_finished_legacy_release_spends_no_other_pids_row() {
+        let gone = Target {
+            pid: 5,
+            created: 9,
+            priority: 0x20,
+            power: false,
+            claim: 0,
+        };
+        let neighbour = Target {
+            pid: 6,
+            created: 9,
+            priority: 0x20,
+            power: false,
+            claim: 0,
+        };
+        for now in [Instance::Gone, Instance::Reused] {
+            assert!(
+                !gone.retires_with(&neighbour, now, None),
+                "{gone:?} retired {neighbour:?} on a reading of its own pid"
+            );
+        }
+        // The same row is still spendable by a release that names it.
+        let same = Target { pid: 6, ..gone };
+        assert!(same.retires_with(&neighbour, Instance::Gone, None));
     }
 
     /// The ledger is what `unblock-all` has to work from after a crash, so both shapes it has ever

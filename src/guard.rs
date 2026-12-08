@@ -528,7 +528,7 @@ impl Engine {
             // window, so it is read against the same persistence the judge requires of a block.
             let escalated = earns_block(
                 cut_already,
-                act,
+                self.cfg.mode,
                 tcp_still_loud,
                 v.rule.is_some(),
                 v.tier,
@@ -1643,16 +1643,24 @@ impl Engine {
 /// on its own. Without that, a process with no history could be blocked by the single window the cut
 /// happened to produce — a different, stricter policy depending on which branch of the ladder it
 /// climbed.
+///
+/// The state of the enforcement ledger, not this window's verdict, is what says a cut is in place.
+/// Reading the verdict instead made the branch unreachable: a cut works, so the next window's residual
+/// is quiet, so `udp_heavy` is false, so the judge stops offering `CutUdp` and asks for a throttle —
+/// the process that is uploading on TCP *because* the cut held was the one the escalation could no
+/// longer see. `cut_already` is the fact; `act` was only ever a report about the same fact.
 fn earns_block(
     cut_already: bool,
-    act: Action,
+    mode: Mode,
     tcp_still_loud: bool,
     named: bool,
     tier: Tier,
     tcp_streak: u32,
 ) -> bool {
     cut_already
-        && act == Action::CutUdp
+        // `decide` clamps a cut below hard-block mode, so an escalation has to answer to the same
+        // ceiling: `--mode soft-limit` means nothing in the run may break the process.
+        && mode == Mode::HardBlock
         && tcp_still_loud
         && named
         && tier == Tier::HardBlock
@@ -1976,10 +1984,15 @@ fn apply(
                 };
                 match throttle::set(live, true) {
                     Ok(t) => {
-                        // The write landed; the row is refreshed with what it actually did, power flag
-                        // included. A refresh that fails still has the pending row on disk, so the
-                        // priority is put back rather than held down by a record this run cannot finish.
-                        if let Err(e) = record_throttled(std::slice::from_ref(&t)) {
+                        // The write landed; the row is refreshed with what it actually did. The power flag
+                        // is finalised against the ledger's row as it stood before this call journaled
+                        // onto it, so an obligation an earlier claim left is not cleared by a hint this
+                        // one had refused (`settle_row`). A refresh that fails still has the pending row
+                        // on disk, so the priority is put back rather than held down by a record this run
+                        // cannot finish.
+                        if let Err(e) =
+                            record_throttled(std::slice::from_ref(&settle_row(&t, prior)))
+                        {
                             match throttle::set(rollback_row(&pending, &t, prior), false) {
                                 Ok(_) => {
                                     let _ = forget_throttled(std::slice::from_ref(&pending));
@@ -2030,6 +2043,23 @@ fn apply(
             (!done.is_empty() || errs.is_empty(), errs.join("; "), done)
         }
         Action::None => (true, String::new(), throttled.to_vec()),
+    }
+}
+
+/// The row a completed write leaves on disk.
+///
+/// A same-claim refresh *finalises* the speculative power flag rather than adding to it
+/// ([`merge_record`]), which is right about this call's own request and wrong about one it inherited.
+/// A journal written under claim B carries claim A's obligation into B's row, and a power request that
+/// B then had refused would clear the flag for both: the class stays on the ledger, and the lever some
+/// earlier act set is left running with no record mentioning it, so the next release restores the
+/// priority, reports success, and retires the row. The value to finalise against is the row as it stood
+/// *before* this call journaled onto it — not the journal, whose flag is this call's own speculation and
+/// keeping it is what would leave a desktop owing a release for a hint nobody set.
+fn settle_row(written: &throttle::Target, prior: Option<throttle::Target>) -> throttle::Target {
+    throttle::Target {
+        power: written.power || prior.is_some_and(|p| p.power),
+        ..*written
     }
 }
 
@@ -2281,6 +2311,19 @@ fn row_names_addr(row: &str, addr: &str) -> bool {
     row == addr || row.parse::<IpAddr>().is_ok_and(|a| a.to_string() == addr)
 }
 
+/// Whether the engine proves the filter behind this row is gone.
+///
+/// A row whose endpoint cannot be named is not proven orphaned, and neither is any row while the
+/// machine holds an endpoint rule whose conditions could not be read back: with one of those on the
+/// machine every row might name it.
+fn orphaned_by_store(
+    p: &Pin,
+    installed: &HashSet<(String, Option<u16>, Option<u8>)>,
+    opaque: usize,
+) -> bool {
+    opaque == 0 && pin_endpoint(p).is_some_and(|k| !installed.contains(&k))
+}
+
 /// The pin rows a completed filter sweep leaves in the ledger.
 ///
 /// The sweep deletes every rule this program owns, whichever shell installed it, so what may come out
@@ -2288,22 +2331,14 @@ fn row_names_addr(row: &str, addr: &str) -> bool {
 /// ledger and its walk of the store came off with the older copy, and the row kept for it would sit as
 /// the owner of an address nothing cuts any more — the next domain to pin that endpoint would defer to
 /// it and leave its own filter installed. A row whose endpoint the store still holds is the undo of a
-/// rule this sweep never saw, and stays. `opaque` counts our endpoint rules whose conditions could not
-/// be read back: with one of those on the machine every row might name it, so no row is proven
-/// orphaned and none comes out.
+/// rule this sweep never saw, and stays.
 fn pins_after_sweep(
     rows: &[Pin],
     installed: &HashSet<(String, Option<u16>, Option<u8>)>,
     opaque: usize,
 ) -> Vec<Pin> {
-    if opaque > 0 {
-        return rows.to_vec();
-    }
     rows.iter()
-        .filter(|p| match pin_endpoint(p) {
-            Some(k) => installed.contains(&k),
-            None => true,
-        })
+        .filter(|p| !orphaned_by_store(p, installed, opaque))
         .cloned()
         .collect()
 }
@@ -2677,7 +2712,7 @@ fn retire_rows(st: &mut StateFile, domain: &str, done: &[Pin]) {
         .retain(|p| !(p.domain == domain && done.iter().any(|q| retires_pin(q, p))))
 }
 
-/// Drop the endpoint rows whose filters an address-wide release just deleted.
+/// Drop the endpoint rows of one address whose filters the engine no longer holds.
 ///
 /// An orphan row is not a harmless leftover here. [`shared_live`] reads a surviving row as the claim
 /// that keeps another domain's release from deleting a shared filter, so a row whose filter is gone
@@ -2685,16 +2720,34 @@ fn retire_rows(st: &mut StateFile, domain: &str, done: &[Pin]) {
 /// `unblock --ip` deletes filters by name sweep, whoever recorded them, so the rows it outranks go
 /// with them; a port-scoped release leaves the whole-address rows alone because it left their
 /// filters installed.
-pub fn retire_endpoint(ip: std::net::IpAddr, port: Option<u16>) -> anyhow::Result<usize> {
+///
+/// The store, not the count of filters this call removed, is what says a row is spendable — for two
+/// reasons. A `block --domain` that lands between the sweep and this prune records a row for a filter
+/// the sweep never saw, and a row deleted behind a live filter is a cut nobody can lift. And the retry
+/// of a release whose state write failed removes nothing (`n == 0`), so a prune keyed to the lift never
+/// runs again while the rows it left behind are exactly the orphans this command was re-run to clear.
+pub fn retire_endpoint(
+    guard: &Guard,
+    ip: std::net::IpAddr,
+    port: Option<u16>,
+) -> anyhow::Result<usize> {
     let addr = ip.to_string();
     with_state(|st| {
-        st.pins
-            .retain(|p| !(row_names_addr(&p.ip, &addr) && port.is_none_or(|w| p.port == Some(w))));
-        st.pins
+        // Under the ledger's lock, for the same reason `sweep_pins` walks it there: an install writes
+        // its filter before it can take this lock to write its row, so the enumeration sees every rule
+        // the file can be describing.
+        let live = guard.live_pins()?;
+        st.pins.retain(|p| {
+            !(row_names_addr(&p.ip, &addr)
+                && port.is_none_or(|w| p.port == Some(w))
+                && orphaned_by_store(p, &live.installed, live.opaque.len()))
+        });
+        Ok(st
+            .pins
             .iter()
             .filter(|p| row_names_addr(&p.ip, &addr))
-            .count()
-    })
+            .count())
+    })?
 }
 
 /// Drop a domain from the record once its hosts entry is gone.
@@ -2707,11 +2760,11 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 mod tests {
     use super::{
         adopt_rows, earns_block, endpoints_to_cut, fold_row, fold_rows, handover_owned,
-        merge_record, owes_catch_up, released_hosts, restore_outcome, restore_row, retires_pin,
-        rollback_row, wanted, Seen,
+        merge_record, orphaned_by_store, owes_catch_up, released_hosts, restore_outcome,
+        restore_row, retires_pin, rollback_row, settle_row, wanted, Seen,
     };
     use crate::enforce::throttle;
-    use crate::score::Action;
+    use crate::score::{Action, Mode};
     use std::collections::HashSet;
 
     /// Two throttles of one instance must not turn the undo into a no-op: the second reads
@@ -2957,63 +3010,42 @@ mod tests {
     /// The cut is the evidence-gathering step, so the window after it is worth reading — but it is one
     /// window. An escalation that ignores the judge's persistence requirement blocks a process the judge
     /// would only have throttled, which makes the ladder's shape depend on which rung it climbed.
+    ///
+    /// Whether a cut is in force is read from the ledger the enforcement keeps, not from this window's
+    /// verdict: the cut works, the residual goes quiet, and the judge stops offering `CutUdp` at all. An
+    /// escalation keyed to that verdict was unreachable precisely in the windows it exists for — the
+    /// process still moving on TCP after its datagram path closed.
     #[test]
     fn a_cut_earns_a_block_at_the_same_persistence_as_the_judge() {
         use crate::rules::Tier;
         let need = crate::score::BLOCK_TCP_WINDOWS;
+        let hard = Mode::HardBlock;
         assert!(
-            !earns_block(true, Action::CutUdp, true, true, Tier::HardBlock, need - 1),
+            !earns_block(true, hard, true, true, Tier::HardBlock, need - 1),
             "one loud window after a cut bought a block"
         );
-        assert!(earns_block(
-            true,
-            Action::CutUdp,
-            true,
-            true,
-            Tier::HardBlock,
-            need
-        ));
+        assert!(earns_block(true, hard, true, true, Tier::HardBlock, need));
         // The rest of the gate still holds at a full streak.
-        assert!(!earns_block(
-            true,
-            Action::Throttle,
-            true,
-            true,
-            Tier::HardBlock,
-            need
-        ));
-        assert!(!earns_block(
-            false,
-            Action::CutUdp,
-            true,
-            true,
-            Tier::HardBlock,
-            need
-        ));
-        assert!(!earns_block(
-            true,
-            Action::CutUdp,
-            false,
-            true,
-            Tier::HardBlock,
-            need
-        ));
-        assert!(!earns_block(
-            true,
-            Action::CutUdp,
-            true,
-            false,
-            Tier::HardBlock,
-            need
-        ));
-        assert!(!earns_block(
-            true,
-            Action::CutUdp,
-            true,
-            true,
-            Tier::SoftLimit,
-            need
-        ));
+        assert!(
+            !earns_block(false, hard, true, true, Tier::HardBlock, need),
+            "a block came from a cut that was never applied"
+        );
+        assert!(
+            !earns_block(true, Mode::SoftLimit, true, true, Tier::HardBlock, need),
+            "a run that may degrade but never break the process escalated to a block"
+        );
+        assert!(
+            !earns_block(true, hard, false, true, Tier::HardBlock, need),
+            "silence after a cut bought a block"
+        );
+        assert!(
+            !earns_block(true, hard, true, false, Tier::HardBlock, need),
+            "a process no rule named was blocked outright"
+        );
+        assert!(
+            !earns_block(true, hard, true, true, Tier::SoftLimit, need),
+            "a soft-limit rule was escalated past what it says"
+        );
     }
 
     /// The half-release contract: a press that lifted the filters but could not restore the throttle
@@ -3258,6 +3290,35 @@ mod tests {
         assert!(super::row_names_addr("2001:db8::1", "2001:db8::1"));
         assert!(!super::row_names_addr("2001:db8::2", "2001:db8::1"));
         assert!(!super::row_names_addr("not-an-address", "2001:db8::1"));
+    }
+
+    /// What `unblock --ip` prunes its rows against: the engine, not the list it read beforehand. A row
+    /// whose endpoint the store still holds is the undo of a filter this release never saw — a
+    /// `block --domain` that installed it after the sweep began — and an endpoint rule whose conditions
+    /// could not be read back means no row on the file is provably an orphan.
+    #[test]
+    fn a_row_is_only_spent_when_the_store_agrees_its_filter_is_gone() {
+        let live: HashSet<(String, Option<u16>, Option<u8>)> =
+            [("1.2.3.4".to_string(), Some(443u16), Some(6u8))]
+                .into_iter()
+                .collect();
+        let standing = pin("a.cdn", "1.2.3.4", Some(443));
+        assert!(
+            !orphaned_by_store(&standing, &live, 0),
+            "a row behind a live filter was retired with the sweep that never touched it"
+        );
+        let gone = pin("b.cdn", "1.2.3.4", Some(80));
+        assert!(
+            orphaned_by_store(&gone, &live, 0),
+            "the address has no port rule left and the row still parks the endpoint"
+        );
+        assert!(
+            !orphaned_by_store(&gone, &live, 1),
+            "an unreadable rule on the machine made a row provably orphaned"
+        );
+        // A row whose own text is not an address cannot be matched to a rule at all, so it survives.
+        let broken = pin("c.cdn", "not-an-address", Some(80));
+        assert!(!orphaned_by_store(&broken, &live, 0));
     }
 
     #[test]
@@ -3642,6 +3703,60 @@ mod tests {
         // restore this call itself needs.
         let alone = rollback_row(&journal, &written, None);
         assert_eq!((alone.priority, alone.power), (0x40, false));
+    }
+
+    /// A refresh finalises the flag this call speculated, and no more than that. The row it journaled
+    /// onto can already owe a power request to an earlier claim, and a hint this call had refused is not
+    /// that obligation's release: the class survives in the ledger, and so does the lever, or the next
+    /// release restores the priority, reports success, and retires a row that leaves the process sitting
+    /// on a power throttle nothing mentions.
+    #[test]
+    fn a_refresh_finalises_its_own_flag_not_the_one_it_inherited() {
+        let earlier = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xA,
+        };
+        let journal = throttle::Target {
+            priority: 0x40,
+            power: true,
+            claim: 0xB,
+            ..earlier
+        };
+        let mut rows = vec![earlier];
+        let (pending, prior) = fold_row(&mut rows, journal);
+        assert!(
+            pending.power && pending.claim == 0xB,
+            "the journal did not carry the earlier obligation into this claim: {pending:?}"
+        );
+        // This call read a process already throttled, and its own power request was refused.
+        let written = throttle::Target {
+            priority: 0x40,
+            power: false,
+            claim: 0xB,
+            ..earlier
+        };
+        let settled = settle_row(&written, prior);
+        assert!(
+            settled.power,
+            "a refresh cleared an obligation the earlier claim left behind"
+        );
+        assert_eq!(settled.claim, 0xB);
+        // Folded back over the journal it is the same claim as, the row still owes both levers and keeps
+        // the class the ledger held rather than this call's reading of an already-lowered process.
+        let row = merge_record(pending, settled);
+        assert!(
+            row.power,
+            "the union the ledger writes lost the inherited flag"
+        );
+        assert_eq!(row.priority, 0x20);
+        // With nothing before it, the refresh is the whole story: a hint nobody set is not owed.
+        assert!(
+            !settle_row(&written, None).power,
+            "the speculative flag survived its own finalisation"
+        );
     }
 
     /// A hold is the operator's press over an image, and it stands until something is re-applied.

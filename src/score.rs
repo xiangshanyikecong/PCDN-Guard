@@ -163,26 +163,20 @@ struct Trend {
     /// The same persistence counted on this process's own TCP bytes only. `active` grows on any
     /// attributed window, and a window whose upload is entirely an apportioned UDP estimate says
     /// nothing about how steady TCP has been — which is the one thing a full block is decided on.
+    ///
+    /// Capped at [`BLOCK_TCP_WINDOWS`], because a balance worth more than the gate can spend is one a
+    /// process can carry on readings it stopped producing. The ceiling is what makes silence cost the
+    /// pile instead of merely trimming it: eight windows without a TCP reading empty the balance however
+    /// it was built, and every window between readings costs a point of the same short supply.
     tcp_active: u32,
-    /// Consecutive windows that said nothing on this process's TCP: a measured window under the floor,
-    /// or a window with no trace behind it. Once it reaches `BLOCK_TCP_WINDOWS` it erases `tcp_active`
-    /// instead of trimming it, so a balance cannot be parked through an interruption and spent on the
-    /// first loud sample after it.
-    tcp_gap: u32,
 }
 
 impl Trend {
-    /// Charge one window of silence to the TCP balance: trim it for a short gap, erase it once the gap
-    /// is as long as the persistence a full block is authorized from. A brief idle second is a node's
-    /// own schedule and costs one window; an interruption the length of the whole requirement is a
-    /// different run of traffic and has to be measured as one.
+    /// Charge one window of silence to the TCP balance: a brief idle second is a node's own schedule and
+    /// costs one window, and since the balance never exceeds the requirement, a stretch of silence as
+    /// long as the requirement is out of it entirely.
     fn tcp_quiet(&mut self) {
-        self.tcp_gap = self.tcp_gap.saturating_add(1).min(BLOCK_TCP_WINDOWS);
-        self.tcp_active = if self.tcp_gap >= BLOCK_TCP_WINDOWS {
-            0
-        } else {
-            self.tcp_active.saturating_sub(1)
-        };
+        self.tcp_active = self.tcp_active.saturating_sub(1);
     }
 }
 
@@ -269,10 +263,9 @@ impl Judge {
             // The second count is the one a block is authorized from, and it moves on TCP alone. A
             // window spent entirely off TCP does not acquit what the process proved on TCP — an idle
             // second is a gap in a node's schedule — so it decays rather than resetting; but it earns
-            // nothing either. Eight of these is eight windows the kernel counted on this pid.
+            // nothing either, and it cannot bank more than the requirement can spend.
             if p.tcp_up > 128.0 * KB {
-                t.tcp_active += 1;
-                t.tcp_gap = 0;
+                t.tcp_active = (t.tcp_active + 1).min(BLOCK_TCP_WINDOWS);
             } else {
                 t.tcp_quiet();
             }
@@ -308,7 +301,12 @@ impl Judge {
         // The same sanity test the sampler applies to its residual: if the TCP attribution in
         // total already exceeds what the adapter carried, the adapter is not carrying it, and
         // every flow's "share" is a division by the wrong denominator.
-        let on_wire = snap.tcp_up_total <= snap.nic_up * 1.25;
+        // The sampler's own verdict on that denominator comes first: a window whose subtraction was
+        // void could not bound what its *other* adapters moved, so this counter is not the whole
+        // uplink either. Its `tcp_up_total <= nic_up * 1.25` can still pass there — a quiet
+        // second with a stalled tunnel counter looks exactly like a clean one — and the share would
+        // then be a fraction of a number the collector has already refused to divide by.
+        let on_wire = snap.uplink_ok && snap.tcp_up_total <= snap.nic_up * 1.25;
         let share = if on_wire && snap.nic_up > 16.0 * KB {
             (up / snap.nic_up).min(1.0)
         } else {
@@ -710,13 +708,15 @@ impl Judge {
 /// How many TCP-measured windows a process has to hold before a full block is on the table — the
 /// same persistence the score ladder pays its top streak bonus for, counted on TCP.
 ///
-/// That count is also the freshness bound, and it cuts both ways: the same number of windows without a
-/// TCP reading erases a balance however large it was, whether the process was measured and silent or the
-/// trace was dead (`Trend::tcp_quiet`), and a process missing from a window's sample loses its history
-/// outright (`Judge::evaluate`). An interruption of eight windows — forty seconds at the default cadence
-/// — therefore costs the whole balance, so the persistence a block is authorized from can never be older
-/// than the requirement itself. `guard` reads the same figure through `Verdict::tcp_streak` before it
-/// escalates a cut, which is why that field carries the bounded balance and not the raw counter.
+/// The balance is capped at this number rather than allowed to grow, and the cap is what lets the count
+/// be read as an age bound at all. Uncapped, a pile earned in the first minute of a long run holds the
+/// gate open through whatever came after it: ninety windows of silence on a hundred measured ones left
+/// ten, and ten is over the requirement. Capped, the requirement is also the whole balance, so silence
+/// costs one window each and a stretch of it as long as the requirement — forty seconds at the default
+/// cadence — empties it however it was earned (`Trend::tcp_active`), while a process missing from a
+/// window's sample loses its history outright (`Judge::evaluate`). `guard` reads the same figure through
+/// `Verdict::tcp_streak` before it escalates a cut, which is why that field carries the bounded balance
+/// and not a raw counter.
 pub(crate) const BLOCK_TCP_WINDOWS: u32 = 8;
 
 fn decide(
@@ -776,6 +776,7 @@ mod tests {
             tcp_up_total: nic_up,
             unproven_up: 0.0,
             unattributed_up: 0.0,
+            uplink_ok: true,
             procs: vec![p],
             etw_ok: true,
             etw_err: None,
@@ -907,20 +908,27 @@ mod tests {
 
     /// A balance earned over a long run used to sit parked through whatever the process was doing:
     /// ninety quiet windows on a hundred measured ones left ten, and ten is over the gate, so the next
-    /// loud sample was authorized to block by history nobody had re-checked. A short gap still costs one
-    /// window each — an idle second is a node's own schedule — but a gap as long as the requirement is a
-    /// different run of traffic and has to be measured as one.
+    /// loud sample was authorized to block by history nobody had re-checked. The balance now stops at
+    /// the requirement, so what a gap costs is all the gap can cost, and a stretch of silence as long as
+    /// the requirement is a different run of traffic measured as one.
     #[test]
     fn an_interruption_erases_the_balance_a_block_is_authorized_from() {
         let reg = std::sync::Arc::new(Registry::builtin());
         let mut j = Judge::new(reg.clone());
         for _ in 0..20 {
             let sn = snap(4_200_000.0, uploader());
-            j.evaluate(&sn, Mode::HardBlock);
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert!(
+                v.tcp_streak <= BLOCK_TCP_WINDOWS,
+                "the balance grew past what the gate can spend: {v:?}"
+            );
         }
         let sn = snap(4_200_000.0, uploader());
         let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
-        assert_eq!(v.tcp_streak, 21, "the balance stopped growing: {v:?}");
+        assert_eq!(
+            v.tcp_streak, BLOCK_TCP_WINDOWS,
+            "the balance stopped growing: {v:?}"
+        );
         assert_eq!(v.action, Action::Block, "the block gate moved: {v:?}");
         let quiet = || {
             let mut p = uploader();
@@ -932,7 +940,7 @@ mod tests {
             let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
             assert_eq!(
                 v.tcp_streak,
-                21 - spent,
+                BLOCK_TCP_WINDOWS - spent,
                 "a {spent}-window gap cost more than one window each"
             );
         }
@@ -947,6 +955,35 @@ mod tests {
             "a twenty-window balance survived an eight-window interruption: {v:?}"
         );
         assert_ne!(v.action, Action::Block, "{v:?}");
+    }
+
+    /// The cap is what turns the count into an age bound. A process that goes loud and quiet by turns
+    /// never offers eight windows of silence in a row, so the old arithmetic let a pile of readings from
+    /// the first minute of a run keep the gate open in the last; capped, the eight points that authorize
+    /// a block have to have been earned inside the windows the balance can still span.
+    #[test]
+    fn an_alternating_run_cannot_bank_more_evidence_than_the_gate_spends() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        for _ in 0..60 {
+            let sn = snap(4_200_000.0, uploader());
+            j.evaluate(&sn, Mode::HardBlock);
+        }
+        let quiet = || {
+            let mut p = uploader();
+            p.tcp_up = 1_000.0;
+            p
+        };
+        for _ in 0..60 {
+            let sn = snap(4_200_000.0, quiet());
+            j.evaluate(&sn, Mode::HardBlock);
+            let sn = snap(4_200_000.0, uploader());
+            let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
+            assert!(
+                v.tcp_streak <= BLOCK_TCP_WINDOWS,
+                "a hundred-and-twenty-window pile still backs the gate: {v:?}"
+            );
+        }
     }
 
     /// A blind stretch is the reader's failure, not the process's, so it earns nothing — but it cannot
@@ -1033,6 +1070,7 @@ mod tests {
             tcp_up_total: 42_000_000.0,
             unproven_up: 0.0,
             unattributed_up: 0.0,
+            uplink_ok: true,
             procs: vec![p],
             etw_ok: true,
             etw_err: None,
@@ -1043,6 +1081,39 @@ mod tests {
             !v.1.evidence.iter().any(|e| e.contains('%')),
             "phantom share credited: {:?}",
             v.1.evidence
+        );
+    }
+
+    /// The collector refuses its own residual before the score ever sees it, and a share is divided by
+    /// the same counter. A window whose subtraction was void passes the 125% sanity test on its face —
+    /// 32 Mbps of named TCP under 42 Mbps of uplink is arithmetically tidy — but the uplink number it
+    /// divides by belongs to a window that could not say what its *other* adapters moved, so "share of
+    /// the uplink" is a share of a fraction of the traffic.
+    #[test]
+    fn a_window_that_voided_its_subdivision_is_not_a_denominator() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let share = |uplink_ok: bool| {
+            let mut j = Judge::new(reg.clone());
+            // 4 Mbps of named TCP under 4.2 Mbps of uplink: 95% of the wire, and a ratio the sanity
+            // test is happy with. Only the collector's own verdict on the counter separates them.
+            let mut sn = snap(4_200_000.0, uploader());
+            sn.uplink_ok = uplink_ok;
+            let v = j.evaluate(&sn, Mode::Observe).pop().unwrap().1;
+            v.evidence
+                .iter()
+                .filter(|e| e.contains('%'))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            !share(true).is_empty(),
+            "the control case lost its share, so the flag does nothing: {:?}",
+            share(true)
+        );
+        assert!(
+            share(false).is_empty(),
+            "a void uplink still bought share points: {:?}",
+            share(false)
         );
     }
 

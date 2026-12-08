@@ -379,6 +379,11 @@ impl Drop for FileLock {
 /// two writers inside one process.
 static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// How many slot names one staging attempt asks for before it gives up. Enough to step over every
+/// survivor an earlier run under the same process id left behind, and a directory that refuses the
+/// create is worth reporting rather than hunting around forever.
+const STAGE_SLOTS: usize = 8;
+
 /// A number naming one act of enforcement, distinct from every other act by this process.
 ///
 /// The ledger rows that carry it are otherwise matched by contents — pid, instance stamp, the class
@@ -471,7 +476,14 @@ fn self_born() -> u64 {
 /// is where it is settled: a fresh file takes the directory's inherited permissions rather than the
 /// ones the file it replaces had.
 pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_via_stage(target, &stage_path(target), bytes)
+    let stage = stage_bytes(target, bytes)?;
+    match publish_staged(target, &stage) {
+        Ok(()) => Ok(()),
+        Err(fail) => {
+            fail.discard_stage(&stage);
+            Err(fail.err)
+        }
+    }
 }
 
 /// The staging slot [`replace_atomic`] will use for `target`: beside it, on its filesystem, named
@@ -501,14 +513,11 @@ pub(crate) fn stage_path(target: &std::path::Path) -> std::path::PathBuf {
 
 /// Park `bytes` in `stage`, then move it in for `target`.
 ///
-/// The promise the whole sequence exists for: `target` keeps its previous bytes unless `stage`
-/// holds a complete copy of `bytes`, so no failure — a full disk, a reader holding the file open, a
-/// process killed mid-write — can leave it empty or half-written. Everything that can go wrong is
-/// finished before the live file is reachable at all.
-///
-/// `stage` is a parameter rather than derived here because a caller that wants to watch the sequence
-/// fail needs to point it at a slot that cannot hold the bytes. A caller that has to look at the live
-/// file *between* the two steps goes to [`stage_bytes`] and [`publish_staged`] instead.
+/// The test route into the sequence: `stage` is a parameter rather than derived here because a caller
+/// that wants to watch the sequence fail needs to point it at a slot that cannot hold the bytes. A
+/// caller that has to look at the live file *between* the two steps goes to [`stage_bytes`] and
+/// [`publish_staged`], and an ordinary write goes to [`replace_atomic`].
+#[cfg(test)]
 pub(crate) fn write_via_stage(
     target: &std::path::Path,
     stage: &std::path::Path,
@@ -546,20 +555,62 @@ impl PublishErr {
 }
 
 /// Write `bytes` into a fresh staging slot for `target` and hand the slot back, fsynced and unread by
-/// anybody yet. The slot is derived here, unlike [`write_via_stage`], whose caller picks a slot it can
-/// point at something that cannot hold the bytes.
+/// anybody yet. The slot is derived here; the test helper `write_via_stage` is the one whose caller
+/// picks a slot it can point at something that cannot hold the bytes.
+///
+/// The slot is *created* here, never opened over: [`publish_staged`] can leave one on disk on purpose,
+/// holding the only copy of a document, and a run that inherited the previous one's process id restarts
+/// the sequence number in [`stage_path`]. A truncating create would then destroy the very bytes the
+/// failed write's error message told the operator to recover, so a taken name moves on to the next one.
 pub(crate) fn stage_bytes(
     target: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<std::path::PathBuf> {
-    let stage = stage_path(target);
-    if let Err(e) = write_stage(&stage, bytes) {
-        let _ = std::fs::remove_file(&stage);
-        return Err(e);
+    let mut stuck: Option<std::io::Error> = None;
+    for _ in 0..STAGE_SLOTS {
+        let stage = stage_path(target);
+        let mut f = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)
+        {
+            Ok(f) => f,
+            // Somebody else's slot, under this name. Nothing of ours was written, so nothing of ours
+            // comes back out either: try the next name.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                stuck = Some(e);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = fill_stage(&mut f, bytes) {
+            drop(f);
+            // Created on the line above, so deleting it can only take back this call's own work.
+            let _ = std::fs::remove_file(&stage);
+            return Err(e);
+        }
+        return Ok(stage);
     }
-    Ok(stage)
+    let why = stuck.unwrap_or_else(|| std::io::Error::other("no slot was attempted"));
+    Err(std::io::Error::new(
+        why.kind(),
+        format!(
+            "{}: all {STAGE_SLOTS} staging slots beside it already exist ({why})",
+            target.display()
+        ),
+    ))
 }
 
+/// Write, flush and fsync into a slot this call just created, so the bytes are complete before any
+/// reader can reach the name.
+fn fill_stage(f: &mut std::fs::File, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    f.write_all(bytes)?;
+    f.flush()?;
+    f.sync_all()
+}
+
+#[cfg(test)]
 fn write_stage(stage: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut f = std::fs::File::create(stage)?;
@@ -904,10 +955,11 @@ pub fn win_err(code: u32) -> String {
 mod tests {
     use super::{
         claim_space, claim_space_of, human_rate, new_claim, read_security, replace_atomic,
-        self_born, stage_is_all_that_survives, str_cols, trunc, with_held, write_via_stage,
-        FileLock, LockBusy, ReadHold,
+        self_born, stage_bytes, stage_is_all_that_survives, str_cols, trunc, with_held,
+        write_via_stage, FileLock, LockBusy, ReadHold, STAGE_SEQ,
     };
     use std::path::PathBuf;
+    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     fn tmp(name: &str) -> PathBuf {
@@ -1144,6 +1196,59 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
         let _ = std::fs::remove_dir_all(&stage);
         let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(fresh);
+    }
+
+    /// A slot that already exists is not this call's to reuse. `publish_staged` leaves a survivor when
+    /// it holds the only copy of a document, and a run that inherited the dead process' id restarts the
+    /// sequence number that names it — so the next write of that target would park its bytes on top of
+    /// the recovery copy and delete the file the last error message said to recover.
+    #[test]
+    fn a_taken_slot_is_stepped_over_not_truncated() {
+        let target = tmp("stage-survivor");
+        std::fs::write(&target, b"the live document").unwrap();
+        // The names the next few `stage_path` calls will hand out. Pre-creating a run of them rather
+        // than one keeps the test honest when another thread advances the counter in between: the
+        // stage name carries the target's own file name, so no other test can reach these paths.
+        let mut taken = Vec::new();
+        for _ in 0..3 {
+            let name = format!(
+                ".{}.{}.pcdn-guard.new",
+                std::process::id(),
+                STAGE_SEQ.load(Ordering::Relaxed)
+            );
+            let path = target.with_file_name(
+                target
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned() + &name)
+                    .unwrap_or_default(),
+            );
+            std::fs::write(&path, b"the only copy left").unwrap();
+            taken.push(path);
+        }
+
+        let stage = stage_bytes(&target, b"new bytes").unwrap();
+        assert!(
+            !taken.contains(&stage),
+            "a fresh write reused a slot it did not create"
+        );
+        for survivor in &taken {
+            assert_eq!(
+                std::fs::read(survivor).unwrap(),
+                b"the only copy left",
+                "the staging path truncated somebody else's recovery copy"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"the live document",
+            "staging reached into the live file"
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), b"new bytes");
+        for survivor in &taken {
+            let _ = std::fs::remove_file(survivor);
+        }
+        let _ = std::fs::remove_file(&stage);
+        let _ = std::fs::remove_file(&target);
     }
 
     /// The publish error path decides whether the staging slot is trash or the last copy of the

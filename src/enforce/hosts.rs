@@ -203,15 +203,16 @@ fn render(domains: &[String]) -> Vec<u8> {
 /// the resolver sees as one long NUL-padded line. Refusing is honest; appending is a block that
 /// silently does nothing, and the operator has no way to tell.
 ///
-/// A BOM-less UTF-16LE file is caught by the NUL between the first two ASCII characters, which is what
-/// `# ` looks like in that encoding; a stock ANSI/UTF-8 hosts has no NUL anywhere in its preamble.
+/// A BOM-less UTF-16LE document opens with a printable ASCII character and a NUL between the first two
+/// of them, which is what `# ` looks like in that encoding; big-endian mirrors the NULs to the other
+/// side of each character. A stock ANSI/UTF-8 hosts has no NUL anywhere in its preamble, so both
+/// patterns are unambiguous whatever the first line says.
 fn utf16(text: &[u8]) -> bool {
     if matches!(text, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
         return true;
     }
-    // A UTF-16 document opens with a printable ASCII character and a NUL in its first two bytes; a
-    // single-byte file's first two bytes are both non-NUL, whatever the first line says.
     matches!(text, [a, 0x00, b, 0x00, ..] if *a != 0 && *b != 0)
+        || matches!(text, [0x00, a, 0x00, b, ..] if *a != 0 && *b != 0)
 }
 
 /// Splice `domains` into `text`, creating the region if it has none. Pure, so the round-trip
@@ -355,6 +356,19 @@ fn write_back_with(
         // Nothing has touched the live file, so the staged copy is the duplicate of an edit that simply
         // did not happen.
         let _ = std::fs::remove_file(&stage);
+        // The bit was cleared for a swap that is not going to run, and a hosts left writable is a state
+        // nobody asked for. The refusal keeps its own class — a conflict still reads as retryable
+        // through the context chain — and a bit that will not come back is added to it, not swapped
+        // for it. `BitPending` stays reserved for an edit whose bytes really landed.
+        if readonly {
+            if let Err(b) = set_readonly_bit(path, true) {
+                let why = t!(
+                    "只读位也没能恢复：文件现在可写（{b}）",
+                    "the read-only bit did not come back either: the file is writable now ({b})"
+                );
+                return Err(e.context(why));
+            }
+        }
         return Err(e);
     }
     if let Err(fail) = crate::win::publish_staged(path, &stage) {
@@ -655,6 +669,18 @@ mod tests {
         }
     }
 
+    /// Take the read-only attribute off a test file so the directory beside it can be deleted.
+    ///
+    /// Windows refuses to rewrite or remove a read-only file, which is the whole hazard the shipped
+    /// code is written around; the Unix-side lint that objects to `false` here has no meaning for an
+    /// NTFS attribute.
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn unlock(file: &Path) {
+        let mut p = std::fs::metadata(file).unwrap().permissions();
+        p.set_readonly(false);
+        std::fs::set_permissions(file, p).unwrap();
+    }
+
     /// The stock file: two comments, a localhost pair, CRLF. Nothing in it is ours to change.
     fn stock() -> Vec<u8> {
         b"# Copyright (c) 1993-2009 Microsoft Corp.\r\n#\r\n127.0.0.1\tlocalhost\r\n::1\t\tlocalhost\r\n"
@@ -683,6 +709,15 @@ mod tests {
         assert!(utf16(&body), "BOM-less UTF-16 read as single-byte");
         assert!(!utf16(&stock()), "the stock file read as UTF-16");
 
+        // Big-endian with no marker is the mirrored shape: `# ` is `00 23 00 20` there, so a test that
+        // only looks for a NUL on the odd offsets edits it as if it were ANSI.
+        let bed: Vec<u8> = "# Copyright\r\n127.0.0.1\tlocalhost\r\n"
+            .encode_utf16()
+            .flat_map(|c| c.to_be_bytes())
+            .collect();
+        assert_eq!(&bed[..4], &[0x00, 0x23, 0x00, 0x20]);
+        assert!(utf16(&bed), "BOM-less UTF-16BE read as single-byte");
+
         let f = tmp("utf16");
         std::fs::write(&f, &body).unwrap();
         let e = apply(&f, &["a.com".to_string()]).unwrap_err();
@@ -691,6 +726,17 @@ mod tests {
             std::fs::read(&f).unwrap(),
             body,
             "the refused edit changed the file anyway"
+        );
+        cleanup(&f);
+
+        let f = tmp("utf16be");
+        std::fs::write(&f, &bed).unwrap();
+        let e = apply(&f, &["a.com".to_string()]).unwrap_err();
+        assert!(e.to_string().contains("UTF-16"), "{e}");
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            bed,
+            "a refused big-endian edit changed the file anyway"
         );
         cleanup(&f);
     }
@@ -1109,15 +1155,7 @@ mod tests {
         // is reported instead of unwinding an edit that did land. The bit has to come off first:
         // Windows refuses to delete or rewrite a read-only file, which is the whole hazard the
         // pending case describes.
-        // Windows-only: this is literally the read-only attribute being taken off, which is the
-        // case the test is about. The Unix lint has no meaning for a file attribute on NTFS.
-        #[allow(clippy::permissions_set_readonly_false)]
-        let off = |file: &Path| {
-            let mut p = std::fs::metadata(file).unwrap().permissions();
-            p.set_readonly(false);
-            std::fs::set_permissions(file, p).unwrap();
-        };
-        off(&f);
+        unlock(&f);
         std::fs::remove_file(&f).unwrap();
         assert_eq!(restore_bit(&f), Written::BitPending);
         std::fs::write(&f, stock()).unwrap();
@@ -1158,6 +1196,37 @@ mod tests {
             vec!["a.com".to_string()]
         );
         assert!(String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains("printer.local"));
+        cleanup(&f);
+    }
+
+    /// A refused commit cleared the read-only bit for a swap that is not going to happen, and a hosts
+    /// left writable is not the state the operator asked for. The refusal also keeps its own class: a
+    /// conflict has to stay retryable after the extra sentence is hung on it.
+    #[test]
+    fn a_refused_commit_puts_the_read_only_bit_back() {
+        let f = tmp("hosts-bitback");
+        std::fs::write(&f, stock()).unwrap();
+        let mut p = std::fs::metadata(&f).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&f, p).unwrap();
+        // Snapshot taken against bytes that are no longer on disk, so `recheck` refuses.
+        let stale = splice(&stock(), &["gone.example".to_string()]);
+        let err = commit(&f, &stale, &splice(&stale, &["a.com".to_string()])).unwrap_err();
+        assert!(
+            err.downcast_ref::<Conflict>().is_some(),
+            "a refused commit stopped reading as a conflict: {err}"
+        );
+        assert!(
+            std::fs::metadata(&f).unwrap().permissions().readonly(),
+            "the commit cleared the read-only bit and never put it back"
+        );
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "a refused commit changed the machine's name file"
+        );
+        // The sidecar and the directory have to be deletable, so the bit goes back off for cleanup.
+        unlock(&f);
         cleanup(&f);
     }
 

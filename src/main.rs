@@ -118,8 +118,8 @@ enum Cmd {
         /// Lift the limit again
         #[arg(long)]
         off: bool,
-        /// With --off: clear a power-throttle request the ledger has no record of
-        #[arg(long, requires = "pid")]
+        /// With --off and an explicit --pid: clear a power-throttle request the ledger has no record of
+        #[arg(long, requires_all = ["pid", "off"])]
         force_power: bool,
     },
     /// Kill-switch: remove every filter this tool installed and release its throttles
@@ -1025,9 +1025,14 @@ fn throttle_cmd(
                     // cannot claim to be undoing. Only an operator who has decided otherwise overrides
                     // that, and the override reports the instance it was aimed at, so a pid that changed
                     // hands since the throttle is visible in the log rather than silently rewritten.
+                    //
+                    // The override is aimed at one number, so it is honoured for one number: `--name`
+                    // fans out to every process that answers to it, and a flag set for the run would
+                    // otherwise clear the power policy of helpers the operator never pointed at.
+                    let aimed = force_power && pid == Some(t.pid);
                     if !recorded_row {
                         let (pid, ask) = (t.pid, t.pid);
-                        if !force_power {
+                        if !aimed {
                             println!(
                                 "  pid {pid}: {}",
                                 t!(
@@ -1657,6 +1662,18 @@ fn unblock_cmd(
             // operator after filters that are already gone.
             if pruned && kept > 0 {
                 println!("state: kept {kept} pin(s) for {d}; release the rest with a wider `unblock --domain {d}`");
+                // A port-scoped release is *meant* to leave the whole-address rows standing, so the
+                // line above is the whole of it. An unscoped one asked for the name to be open again:
+                // rows that survive its own prune name endpoints it could not account for, and every
+                // one of them is a filter the store still holds — the retire was made against this
+                // sweep's list, and `retire_pins` re-checks the handover before it drops a row. A
+                // script reading exit 0 takes the name released, which is the claim the line below is
+                // the only place left to contradict.
+                if port.is_none() {
+                    owed.push(format!(
+                        "{kept} endpoint(s) for {d} still recorded after an unscoped release"
+                    ));
+                }
             }
         } else {
             println!("state: kept {kept} pin(s) for {d}; re-run once the engine is reachable");
@@ -1683,16 +1700,19 @@ fn unblock_cmd(
         // The rows come out with the filters. Leaving them behind is what made the row-only claim
         // rule in `guard::shared_live` strand an endpoint: a release of the *other* name that
         // resolves there keeps refusing to delete a filter that is already gone.
+        //
+        // Asked of the engine rather than of `n`, and every time: a `block --domain` that installs this
+        // address again while this command runs has its row kept, because the row's filter is standing,
+        // and the retry of a release that lost its state write has its cleanup finished even though the
+        // sweep found nothing left to delete.
         let mut stale: Option<String> = None;
-        if n > 0 {
-            match guard::retire_endpoint(a, port) {
-                Ok(0) => {}
-                Ok(left) => println!("state: {left} row(s) still recorded for {a}"),
-                Err(e) => {
-                    let why = e.to_string();
-                    println!("state: {why} — endpoint rows for {a} may still be recorded");
-                    stale = Some(why);
-                }
+        match guard::retire_endpoint(&guard, a, port) {
+            Ok(0) => {}
+            Ok(left) => println!("state: {left} row(s) still recorded for {a}"),
+            Err(e) => {
+                let why = e.to_string();
+                println!("state: {why} — endpoint rows for {a} may still be recorded");
+                stale = Some(why);
             }
         }
         println!(

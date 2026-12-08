@@ -59,8 +59,15 @@ pub struct Snapshot {
     /// dropping them there would hand the same traffic to the residual and then to whoever happens
     /// to hold a UDP socket.
     pub unproven_up: f64,
-    /// NIC minus attributed TCP: QUIC/UDP, tunnel and frame overhead all hide here.
+    /// NIC minus attributed TCP: QUIC/UDP, tunnel and frame overhead all hide here. Zero also means
+    /// "nothing was proven" — [`Snapshot::uplink_ok`] is the half that says whether it means the
+    /// adapter carried no more than TCP named.
     pub unattributed_up: f64,
+    /// Whether this window's uplink counter is a denominator at all: the subtraction behind
+    /// [`Snapshot::unattributed_up`] was bounded, so a zero in it is a measurement rather than a
+    /// refusal. Share scoring divides by `nic_up`, and a window whose other adapters could not be
+    /// sized has no answer to give either way.
+    pub uplink_ok: bool,
     pub procs: Vec<ProcStat>,
     /// Whether the kernel reader was alive for this window — not whether it had anything to say. An
     /// alive reader on a UDP-only machine reports no TCP events at all, and its residual is the whole
@@ -209,28 +216,52 @@ fn carry_credit(carried: u64, nic_up_bytes: u64) -> Option<u64> {
 /// upload to go, that subtraction has an error bar the size of the difference — see [`residual`].
 /// Mirrored bindings and tunnels are skipped for the same reason the uplink choice skips them: their
 /// bytes are this adapter's bytes, counted twice.
-/// Returns `None` when some other uplink has no delta row at all: an adapter that came up between the
-/// two snapshots has no previous counter to subtract, so this window cannot say it was idle. That is
-/// the window a VPN or a dongle steals the TCP the subtraction is about to blame on UDP, and the honest
-/// answer is an unbounded error bar rather than a zero one.
+/// Returns `None` when some other uplink's window cannot be measured at all: an adapter that came up
+/// between the two snapshots has no previous counter to subtract, and one that has left the table —
+/// unplugged, disabled, uninstalled — has no final counter either. That is the window a VPN or a
+/// dongle steals the TCP the subtraction is about to blame on UDP, and the honest answer is an
+/// unbounded error bar rather than a zero one.
+///
+/// `now` is the adapter table this window read and `prior` the one the last window read. Eligibility
+/// is judged on both: an adapter that carried traffic and then went down inside the window still
+/// moved bytes that never touched the counter being read, and its final `OperStatus` says nothing
+/// about the traffic that came before it.
 fn other_uplink_bytes(
-    ifaces: &[nic::Iface],
+    now: &[nic::Iface],
+    prior: &[nic::Iface],
     up_delta: &HashMap<u32, u64>,
     uplink: Option<u32>,
 ) -> Option<u64> {
     let mut sum = 0u64;
-    for i in ifaces
-        .iter()
-        .filter(|i| i.counts_as_uplink() && Some(i.index) != uplink)
-    {
+    for i in now.iter().filter(|i| Some(i.index) != uplink) {
+        if !carried_traffic(i, prior) {
+            continue;
+        }
         // A row that is missing is not a row that measured nothing, and the difference is what the
         // caller is told: `?` here is the unbounded case, not an error.
         sum += *up_delta.get(&i.index)?;
     }
+    // An adapter that has left the table entirely cannot be measured either way: no final counter, so
+    // no delta. It is exactly the somewhere-else the bar exists to bound.
+    for p in prior.iter().filter(|p| Some(p.index) != uplink) {
+        if p.counts_as_uplink() && !now.iter().any(|i| i.index == p.index) {
+            return None;
+        }
+    }
     Some(sum)
 }
 
-/// What this window may report as unattributed upload, or 0 when the subtraction proves nothing.
+/// Whether this adapter could have carried the window's traffic: up at the end of it, or up at the
+/// start. A link that dropped mid-window is not a link that was idle for the whole of it.
+fn carried_traffic(i: &nic::Iface, prior: &[nic::Iface]) -> bool {
+    i.counts_as_uplink()
+        || prior
+            .iter()
+            .any(|p| p.index == i.index && p.counts_as_uplink())
+}
+
+/// What this window may report as unattributed upload, plus whether its uplink counter may be divided
+/// by at all: `None` means the subtraction proved nothing, `Some(0)` means it proved the gap is zero.
 ///
 /// `gap` is the UDP estimate: one adapter's delta minus the host's named TCP. The bytes that could
 /// have gone out through a *different* adapter are the error bar on it — at most `elsewhere_up`, and
@@ -240,19 +271,27 @@ fn other_uplink_bytes(
 /// not fit the window voids the subtraction too ([`carry_credit`]), and so does an error bar that
 /// cannot be bounded at all: no gap is attributable when the window cannot say what the other
 /// adapters moved.
-fn residual(credit: Option<u64>, nic_up: f64, tcp_up_total: f64, elsewhere_up: Option<f64>) -> f64 {
+///
+/// The two answers are separate because a caller needs them separately. A zeroed residual from a void
+/// window and a genuinely quiet one look identical as a number, and the score reads both: one is a
+/// window with no UDP, the other is a window whose uplink is not a denominator.
+fn residual(
+    credit: Option<u64>,
+    nic_up: f64,
+    tcp_up_total: f64,
+    elsewhere_up: Option<f64>,
+) -> Option<f64> {
     // An aggregate that exceeds the wire leaves no gap to report, which is the same answer the
-    // separate 125% sanity test used to reach by a longer route.
+    // separate 125% sanity test reaches by a longer route.
     let gap = (nic_up - tcp_up_total).max(0.0);
-    if credit.is_none() {
-        return 0.0;
-    }
+    // A carry that does not fit the window says nothing about what the counter is made of.
+    credit?;
     match elsewhere_up {
         // Nothing bounds what the other adapters moved, so none of this adapter's gap is theirs to
         // explain away: the subtraction proves nothing this window.
-        None => 0.0,
-        Some(bar) if bar.min(tcp_up_total) > gap => 0.0,
-        Some(_) => gap,
+        None => None,
+        Some(bar) if bar.min(tcp_up_total) > gap => None,
+        Some(_) => Some(gap),
     }
 }
 /// Whether a non-outbound TCP row is a *reachable* listener. A socket bound to loopback has no way
@@ -390,8 +429,10 @@ impl Sampler {
             .unwrap_or(0);
         let nic_up = nic_up_bytes as f64 / secs;
         // Counted on an adapter this window is *not* reading. The subtraction below is host-wide TCP
-        // against one counter, so this is how much of that TCP may not be in it.
-        let other_up_bytes = other_uplink_bytes(&ifaces, &up_delta, self.uplink);
+        // against one counter, so this is how much of that TCP may not be in it. The previous table is
+        // part of the question: an adapter that went down inside the window carried traffic that the
+        // one being read never saw.
+        let other_up_bytes = other_uplink_bytes(&ifaces, &self.last_nic, &up_delta, self.uplink);
         let nic_down = self
             .uplink
             .and_then(|i| down_delta.get(&i).copied())
@@ -507,7 +548,9 @@ impl Sampler {
 
         let other_up = other_up_bytes.map(|b| b as f64 / secs);
         let unattributed = residual(credit, nic_up, tcp_up_total, other_up);
-        spread_residual(&mut stats, unattributed);
+        // A void window apportions nothing, which is the same number a quiet one reports; `uplink_ok`
+        // below is what tells the two apart for anybody reading the rates back.
+        spread_residual(&mut stats, unattributed.unwrap_or(0.0));
 
         let mut procs: Vec<ProcStat> = stats.into_values().collect();
         procs.sort_by(|a, b| {
@@ -539,7 +582,8 @@ impl Sampler {
             nic_down,
             tcp_up_total,
             unproven_up,
-            unattributed_up: unattributed,
+            unattributed_up: unattributed.unwrap_or(0.0),
+            uplink_ok: unattributed.is_some(),
             procs,
             // The reader's own state, not the window's traffic: an empty delta on a live reader is a
             // machine that is not sending TCP, which is when the residual matters most.
@@ -570,6 +614,13 @@ mod tests {
             out_octets: out,
             tx_link_bps: 1_000_000_000,
             flags: 1 << 5,
+        }
+    }
+
+    fn down_iface(index: u32, alias: &str, out: u64) -> nic::Iface {
+        nic::Iface {
+            oper_up: false,
+            ..iface(index, alias, out)
         }
     }
 
@@ -675,24 +726,25 @@ mod tests {
     #[test]
     fn a_residual_the_other_adapter_could_explain_is_no_evidence_at_all() {
         // 6 MB/s on the read adapter, 1 MB/s named TCP: the 5 MB/s gap stands on its own.
-        assert_eq!(residual(Some(0), 6e6, 1e6, Some(0.0)), 5e6);
+        assert_eq!(residual(Some(0), 6e6, 1e6, Some(0.0)), Some(5e6));
         // Background chatter elsewhere cannot relocate a gap of this size.
-        assert_eq!(residual(Some(0), 6e6, 1e6, Some(200e3)), 5e6);
+        assert_eq!(residual(Some(0), 6e6, 1e6, Some(200e3)), Some(5e6));
         // The reviewer's split: 6 MB/s on the read adapter is all unexplained, but the 5 MB/s of TCP
         // could have gone out through the *other* one, and then this window carried no UDP at all.
-        assert_eq!(residual(Some(0), 6e6, 5e6, Some(5e6)), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 5e6, Some(5e6)), None);
         // Past the point where the bar is the gap, the gap belongs to the other adapter's story.
-        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2.5e6)), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2.5e6)), None);
         // Exactly as large as the gap is still an answer this window may give.
-        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2e6)), 2e6);
-        // A TCP total bigger than the wire leaves no gap, however quiet everywhere else was.
-        assert_eq!(residual(Some(0), 4e6, 9e6, Some(0.0)), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2e6)), Some(2e6));
+        // A TCP total bigger than the wire leaves no gap, however quiet everywhere else was: that is a
+        // measured zero, and the score's own 125% test is what refuses the denominator after it.
+        assert_eq!(residual(Some(0), 4e6, 9e6, Some(0.0)), Some(0.0));
         // An unplaceable carry voids the subtraction whatever the traffic looked like.
-        assert_eq!(residual(None, 6e6, 1e6, Some(0.0)), 0.0);
+        assert_eq!(residual(None, 6e6, 1e6, Some(0.0)), None);
         // An adapter this window has no counter for is the same void: a bar of unknown size bounds
         // nothing, and the gap is what a UDP cut would be decided from.
-        assert_eq!(residual(Some(0), 6e6, 1e6, None), 0.0);
-        assert_eq!(residual(Some(0), 6e6, 0.0, None), 0.0);
+        assert_eq!(residual(Some(0), 6e6, 1e6, None), None);
+        assert_eq!(residual(Some(0), 6e6, 0.0, None), None);
     }
 
     /// The doubt is only counted where it could actually have gone: a mirrored binding, a tunnel, an
@@ -711,10 +763,7 @@ mod tests {
             if_type: 131,
             ..iface(11, "tun", 7_000)
         };
-        let down = nic::Iface {
-            oper_up: false,
-            ..iface(12, "eth2", 8_000)
-        };
+        let down = down_iface(12, "eth2", 8_000);
         let ifaces = vec![
             iface(7, "eth0", 5_000),
             iface(8, "wlan0", 4_000),
@@ -724,17 +773,72 @@ mod tests {
             down,
         ];
         let up: HashMap<u32, u64> = ifaces.iter().map(|i| (i.index, i.out_octets)).collect();
-        assert_eq!(other_uplink_bytes(&ifaces, &up, Some(7)), Some(4_000));
-        assert_eq!(other_uplink_bytes(&ifaces, &up, Some(8)), Some(5_000));
+        let fresh: Vec<nic::Iface> = Vec::new();
+        assert_eq!(
+            other_uplink_bytes(&ifaces, &fresh, &up, Some(7)),
+            Some(4_000)
+        );
+        assert_eq!(
+            other_uplink_bytes(&ifaces, &fresh, &up, Some(8)),
+            Some(5_000)
+        );
         // Nothing selected yet: every adapter that could carry is still "somewhere else".
-        assert_eq!(other_uplink_bytes(&ifaces, &up, None), Some(9_000));
+        assert_eq!(other_uplink_bytes(&ifaces, &fresh, &up, None), Some(9_000));
         // An adapter with no counter row is not an idle one: it may have come up between the two
         // snapshots, and this window has no bound at all on what it moved.
         let quiet: HashMap<u32, u64> = [(7u32, 5_000u64)].into();
-        assert_eq!(other_uplink_bytes(&ifaces, &quiet, Some(7)), None);
+        assert_eq!(other_uplink_bytes(&ifaces, &fresh, &quiet, Some(7)), None);
         // A row of zero is the measured answer, and it is a bounded one.
         let idle: HashMap<u32, u64> = [(7u32, 5_000u64), (8u32, 0u64)].into();
-        assert_eq!(other_uplink_bytes(&ifaces, &idle, Some(7)), Some(0));
+        assert_eq!(other_uplink_bytes(&ifaces, &fresh, &idle, Some(7)), Some(0));
+    }
+
+    /// An adapter is somewhere-else for the whole window, not only for the moment the snapshot was read.
+    #[test]
+    fn an_adapter_that_went_down_midwindow_still_bounds_the_residual() {
+        let now = vec![iface(7, "eth0", 5_000), down_iface(12, "eth2", 8_000)];
+        let prior = vec![iface(7, "eth0", 4_000), iface(12, "eth2", 0)];
+        let delta: HashMap<u32, u64> = [(7u32, 1_000u64), (12, 8_000)].into();
+        // Read against a table that has no memory of the link, the downed adapter is invisible and the
+        // bar says the other adapters moved nothing, which hands the whole gap to the UDP estimate.
+        let fresh: Vec<nic::Iface> = Vec::new();
+        assert_eq!(
+            other_uplink_bytes(&now, &fresh, &delta, Some(7)),
+            Some(0),
+            "a snapshot alone cannot tell a dead link from an idle one"
+        );
+        // With the previous window's table it is the same counter read that says 8 kB left that way.
+        assert_eq!(
+            other_uplink_bytes(&now, &prior, &delta, Some(7)),
+            Some(8_000)
+        );
+        // And that bound is the one the judge needs: the gap here is 1 kB of a 4 kB TCP total, so an
+        // 8 kB error bar from the fallen link reaches past it and the window stops being an answer.
+        assert_eq!(
+            residual(Some(0), 5_000.0, 4_000.0, Some(0.0)),
+            Some(1_000.0)
+        );
+        assert_eq!(residual(Some(0), 5_000.0, 4_000.0, Some(8_000.0)), None);
+    }
+
+    /// An adapter that leaves the table while it is up takes the bound with it.
+    #[test]
+    fn an_adapter_that_vanished_leaves_no_bound_at_all() {
+        let read = iface(7, "eth0", 5_000);
+        let prior = vec![iface(7, "eth0", 4_000), iface(12, "eth2", 0)];
+        let delta: HashMap<u32, u64> = [(7u32, 1_000u64)].into();
+        assert_eq!(
+            other_uplink_bytes(&[iface(7, "eth0", 5_000)], &prior, &delta, Some(7)),
+            None,
+            "eth2 was carrying at the start of the window and has no final counter now"
+        );
+        // One that was already down and then disappeared had nothing to carry, so the table beside it
+        // still bounds the window.
+        let prior = vec![iface(7, "eth0", 4_000), down_iface(12, "eth2", 0)];
+        assert_eq!(
+            other_uplink_bytes(&[read], &prior, &delta, Some(7)),
+            Some(0)
+        );
     }
 
     /// Purging a pid throws away bytes the *next* window's NIC counter still contains.
@@ -757,7 +861,7 @@ mod tests {
         // the function the decision reads, which is how the old clamping bug stayed green.
         assert_eq!(
             residual(Some(6_000_000), 8_000_000.0, total, Some(0.0)),
-            4_000_000.0
+            Some(4_000_000.0)
         );
     }
 
@@ -998,6 +1102,7 @@ mod tests {
             tcp_up_total: 0.0,
             unproven_up: 0.0,
             unattributed_up: 3_800_000.0,
+            uplink_ok: true,
             procs: Vec::new(),
             etw_ok,
             etw_err: etw_err.map(str::to_string),
