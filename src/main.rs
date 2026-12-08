@@ -428,6 +428,19 @@ fn registry(path: Option<PathBuf>) -> std::sync::Arc<Registry> {
     std::sync::Arc::new(reg)
 }
 
+/// A residual rate for an operator's line, or the phrase that says there was no rate to read.
+///
+/// Zero is a measurement: a window whose adapters all answered and moved nothing unexplained really
+/// did have nothing left over. A window that could not subtract its secondary adapters has an unknown
+/// remainder, and printing `0 B/s` for it is the one report an operator reads as a clean bill of
+/// health — the number is the least informative thing this field can be asked for.
+fn human_residual(unattributed: Option<f64>) -> String {
+    match unattributed {
+        Some(v) => human_rate(v),
+        None => t!("无法测量", "not measurable"),
+    }
+}
+
 fn top_cmd(
     interval: f64,
     windows: u32,
@@ -450,6 +463,7 @@ fn top_cmd(
         let snap = sampler.sample(interval);
         n += 1;
         let verdicts = judge.evaluate(&snap, mode);
+        let residual = human_residual(snap.unattributed_up);
         println!(
             "\n[{}] uplink {} · up {} ({}) · down {} · tcp-attributed {} · unattributed {}",
             n,
@@ -458,7 +472,7 @@ fn top_cmd(
             human_mbps(snap.nic_up),
             human_rate(snap.nic_down),
             human_rate(snap.tcp_up_total),
-            human_rate(snap.unattributed_up),
+            residual,
         );
         println!(
             "{} {:<22} {:>10} {:>10} {:>7} {:>6} {:>6} {:>6} {:>6} {:<8} {:<8} rule",
@@ -1012,6 +1026,12 @@ fn throttle_cmd(
     let mut done: Vec<enforce::throttle::Target> = Vec::new();
     let mut released: Vec<enforce::throttle::Target> = Vec::new();
     let mut ok = 0usize;
+    // What the per-pid sequence in `guard::soften` left behind: `restored` counts the pids whose class
+    // came back because its row could not be finalised, `owed` the ones still at IDLE with an
+    // unfinished row, and `record_err` keeps the sentences the exit error is built from.
+    let mut restored = 0usize;
+    let mut owed: Vec<(enforce::throttle::Target, String)> = Vec::new();
+    let mut record_err: Option<String> = None;
     // Every refusal, kept rather than only printed: a command that touched none of the pids it was
     // given has not produced the state the operator asked for, and a script reading the exit code
     // cannot see that in a line already scrolled past.
@@ -1114,8 +1134,7 @@ fn throttle_cmd(
             }
             continue;
         }
-        // The returned record is what was actually applied — it knows whether the power throttle
-        // landed, which is the second lever a release has to lift.
+        // The policy floors answer for this direction only: a release is never held to them.
         if let Some(cfg) = cfg.as_ref() {
             if let Some(why) = throttle_floor(cfg, &table, *p) {
                 let name = procs::name_of(&table, *p);
@@ -1137,44 +1156,85 @@ fn throttle_cmd(
                 continue;
             }
         }
-        match enforce::throttle::set(enforce::throttle::target(*p), true) {
-            Ok(applied) => {
+        // The returned record is what was actually applied — it knows whether the power throttle
+        // landed, which is the second lever a release has to lift.
+        //
+        // One pid at a time, in the engine's order ([`guard::soften`]): journal, write, finalise. A
+        // batch that applied every pid and recorded afterwards kept its undo only as long as the
+        // process did — killed or interrupted halfway, the pids already at IDLE carried their original
+        // class in this command's memory and nowhere else, and `throttle --off` refuses to restore a
+        // class nothing recorded.
+        match guard::soften(enforce::throttle::target(*p)) {
+            guard::Soften::Applied(t) => {
                 ok += 1;
-                done.push(applied);
+                done.push(t);
             }
-            Err(e) => {
-                eprintln!("[throttle] pid {p}: {e}");
-                errs.push(format!("pid {p}: {e}"));
+            guard::Soften::Unrecorded(e) => {
+                let pid = *p;
+                let why = t!(
+                    "原始优先级未能记账，因此未改动它",
+                    "its original class could not be recorded, so it was left alone"
+                );
+                eprintln!("[throttle] pid {pid}: {why}: {e}");
+                errs.push(format!("pid {pid}: {why}: {e}"));
+            }
+            guard::Soften::Refused { write, undo } => {
+                let pid = *p;
+                eprintln!("[throttle] pid {pid}: {write}");
+                let detail = match undo {
+                    Some(re) => {
+                        let why = t!(
+                            "它的账本行也没能放回去",
+                            "and its ledger row could not be put back"
+                        );
+                        format!("{write} ({why}: {re})")
+                    }
+                    None => write,
+                };
+                errs.push(format!("pid {pid}: {detail}"));
+            }
+            guard::Soften::Restored { write } => {
+                let pid = *p;
+                let why = t!(
+                    "撤销记录未能写入，已把优先级恢复",
+                    "the undo record could not be written, so its priority was put back"
+                );
+                eprintln!("[throttle] pid {pid}: {why}: {write}");
+                errs.push(format!("pid {pid}: {why}"));
+                restored += 1;
+                record_err = Some(note_record_err(record_err, why));
+            }
+            guard::Soften::Stranded {
+                settled, restore, ..
+            } => {
+                let pid = *p;
+                let why = t!(
+                    "撤销记录未能写入，且优先级无法恢复",
+                    "the undo record could not be written and the priority could not be restored"
+                );
+                eprintln!("[throttle] pid {pid}: {why} — {restore}");
+                errs.push(format!("pid {pid}: {why} ({restore})"));
+                owed.push((settled, restore));
+                record_err = Some(note_record_err(record_err, why));
             }
         }
     }
-    // The record has to survive before the change is worth keeping. A process left at IDLE with no
-    // ledger row is stranded: neither `throttle --off` nor `unblock-all` can know what to restore
-    // it to, so a write that fails rolls the changes back rather than reporting an undo nobody has.
-    let mut record_err: Option<String> = None;
-    let mut owed: Vec<(enforce::throttle::Target, String)> = Vec::new();
     let mut re_recorded = false;
     if !off {
-        if let Err(e) = guard::record_throttled(&done) {
-            record_err = Some(e.to_string());
-            for t in &done {
-                if let Err(re) = enforce::throttle::set(*t, false) {
-                    owed.push((*t, re.to_string()));
+        // Nothing is re-applied here: every pid above already carries its row on disk, and a write
+        // that could not finalise one has been rolled back by `soften` itself. Only the pids still
+        // sitting at IDLE with an unfinished row get one more attempt at being recorded, because a
+        // recorded row is the difference between `throttle --off` and the task manager.
+        if !owed.is_empty() {
+            let keep: Vec<enforce::throttle::Target> = owed.iter().map(|(t, _)| *t).collect();
+            match guard::record_throttled(&keep) {
+                Ok(rows) => {
+                    re_recorded = !rows.is_empty();
+                    // The retry recorded these rows, so this run is no longer the only thing that
+                    // knows how to finish them — the message below sends the operator back to
+                    // `throttle --off` instead of to the task manager.
                 }
-            }
-            if !owed.is_empty() {
-                // A pid still at IDLE has to stay recoverable, so the write is retried for exactly
-                // those rows; if it refuses again the error below hands the class to the operator.
-                let keep: Vec<enforce::throttle::Target> = owed.iter().map(|(t, _)| *t).collect();
-                match guard::record_throttled(&keep) {
-                    Ok(rows) => {
-                        re_recorded = !rows.is_empty();
-                        // The retry recorded these rows, so this run is no longer the only thing that
-                        // knows how to finish them — the message below sends the operator back to
-                        // `throttle --off` instead of to the task manager.
-                    }
-                    Err(re) => eprintln!("[state] {re}"),
-                }
+                Err(re) => eprintln!("[state] {re}"),
             }
         }
     } else if let Err(e) = guard::forget_throttled(&released) {
@@ -1218,10 +1278,22 @@ fn throttle_cmd(
         return Ok(());
     };
     if owed.is_empty() {
-        let rolled = done.len();
+        // Each pid is finalised on its own now, so a row that could not be written says nothing about
+        // the ones that were: the sentence has to name what came back and what is still limited, or it
+        // sends the operator to undo a throttle this run never left in place.
+        let rolled = restored;
+        let kept = if done.is_empty() {
+            t!("，本次没有限流", "; nothing is throttled")
+        } else {
+            let n = done.len();
+            t!(
+                "；另有 {n} 个已限流且记录完整",
+                "; {n} more are throttled with their row recorded"
+            )
+        };
         return Err(anyhow::anyhow!(t!(
-            "{e} — 未能写入撤销记录，已将 {rolled} 个进程恢复为原来的优先级，本次没有限流",
-            "{e} — the undo record could not be written, so {rolled} pid(s) were restored to their original class; nothing is throttled"
+            "{e} — 未能写入撤销记录，已将 {rolled} 个进程恢复为原来的优先级{kept}",
+            "{e} — the undo record could not be written, so {rolled} pid(s) were restored to their original class{kept}"
         )));
     }
     let owed_n = owed.len();
@@ -1281,6 +1353,17 @@ fn throttle_cmd(
         "{e} — 已回滚，但有 {owed_n} 个进程未完全恢复：{detail}；{next}",
         "{e} — rollback left {owed_n} pid(s) unfinished: {detail}; {next}"
     )))
+}
+
+/// Add one more unfinished pid to the sentence the exit error is built from.
+///
+/// The batch used to have a single state write and therefore one error for it; each pid is finalised
+/// on its own now, so two pids can fail the same step for two reasons and the operator has to see both.
+fn note_record_err(prev: Option<String>, e: String) -> String {
+    match prev {
+        None => e,
+        Some(p) => format!("{p}; {e}"),
+    }
 }
 
 /// What it takes to undo a throttle without the ledger: the pid and the class it had before we
@@ -1971,7 +2054,9 @@ struct StatusReport {
     procs_moving_bytes: usize,
     uplink_mbps: f64,
     attributed_mbps: f64,
-    unattributed_mbps: f64,
+    /// `null` when the window could not bound its own residual — a void subtraction, not a quiet
+    /// line. Zero here would be read by a support script as "nothing unexplained".
+    unattributed_mbps: Option<f64>,
     rules: usize,
     vendor_rules: usize,
     vendor_domains: usize,
@@ -2033,7 +2118,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let mut etw = "unavailable";
     let mut etw_error: Option<String> = None;
     let mut moving = 0usize;
-    let (mut nic_up, mut tcp_up, mut unattr) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut nic_up, mut tcp_up, mut unattr) = (0.0f64, 0.0f64, None::<f64>);
     match Sampler::start() {
         Ok(mut s) => {
             let snap = s.sample(2.0);
@@ -2104,7 +2189,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 procs_moving_bytes: moving,
                 uplink_mbps: nic_up * 8.0 / 1e6,
                 attributed_mbps: tcp_up * 8.0 / 1e6,
-                unattributed_mbps: unattr * 8.0 / 1e6,
+                unattributed_mbps: unattr.map(|u| u * 8.0 / 1e6),
                 rules: reg.rules.len(),
                 vendor_rules: reg
                     .rules
@@ -2179,7 +2264,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     println!(
         "  attributed {} · unattributed {} — UDP/QUIC is not covered by the TCP/IP provider",
         human_rate(tcp_up),
-        human_rate(unattr)
+        human_residual(unattr)
     );
     println!(
         "wfp: {}{}",

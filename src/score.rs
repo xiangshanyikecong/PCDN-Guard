@@ -306,7 +306,7 @@ impl Judge {
         // uplink either. Its `tcp_up_total <= nic_up * 1.25` can still pass there — a quiet
         // second with a stalled tunnel counter looks exactly like a clean one — and the share would
         // then be a fraction of a number the collector has already refused to divide by.
-        let on_wire = snap.uplink_ok && snap.tcp_up_total <= snap.nic_up * 1.25;
+        let on_wire = snap.uplink_ok() && snap.tcp_up_total <= snap.nic_up * 1.25;
         let share = if on_wire && snap.nic_up > 16.0 * KB {
             (up / snap.nic_up).min(1.0)
         } else {
@@ -581,12 +581,22 @@ impl Judge {
                 "?   {unproven:.1} Mbps came from a pid this window could not name: in the total, never in a row"
             ));
         }
-        if snap.unattributed_up > 256.0 * KB {
-            let gap = snap.unattributed_up * 8.0 / 1e6;
-            evidence.push(t!(
-                "?   上行中有 {gap:.1} Mbps 不在 TCP 事件覆盖内（UDP/QUIC 或隧道）",
-                "?   {gap:.1} Mbps of the uplink is not covered by TCP events (UDP/QUIC or tunnels)"
-            ));
+        // The residual is a bound or it is nothing, and the two get said differently: a window that
+        // could not subtract its other adapters has an unknown remainder, which the operator reading
+        // this evidence needs to know before trusting the percentages above it.
+        match snap.unattributed_up.filter(|g| *g > 256.0 * KB) {
+            Some(g) => {
+                let gap = g * 8.0 / 1e6;
+                evidence.push(t!(
+                    "?   上行中有 {gap:.1} Mbps 不在 TCP 事件覆盖内（UDP/QUIC 或隧道）",
+                    "?   {gap:.1} Mbps of the uplink is not covered by TCP events (UDP/QUIC or tunnels)"
+                ));
+            }
+            None if !snap.uplink_ok() => evidence.push(t!(
+                "?   本窗口给不出未归因的上界：某个网卡中途上下线，上行拆分不可信",
+                "?   this window cannot bound the unattributed share: an adapter came or went mid-window, so the uplink split is not trustworthy"
+            )),
+            None => {}
         }
 
         let score = score.clamp(0, 130) as u16;
@@ -775,8 +785,7 @@ mod tests {
             nic_down: 0.0,
             tcp_up_total: nic_up,
             unproven_up: 0.0,
-            unattributed_up: 0.0,
-            uplink_ok: true,
+            unattributed_up: Some(0.0),
             procs: vec![p],
             etw_ok: true,
             etw_err: None,
@@ -1069,8 +1078,7 @@ mod tests {
             nic_down: 0.0,
             tcp_up_total: 42_000_000.0,
             unproven_up: 0.0,
-            unattributed_up: 0.0,
-            uplink_ok: true,
+            unattributed_up: Some(0.0),
             procs: vec![p],
             etw_ok: true,
             etw_err: None,
@@ -1097,7 +1105,7 @@ mod tests {
             // 4 Mbps of named TCP under 4.2 Mbps of uplink: 95% of the wire, and a ratio the sanity
             // test is happy with. Only the collector's own verdict on the counter separates them.
             let mut sn = snap(4_200_000.0, uploader());
-            sn.uplink_ok = uplink_ok;
+            sn.unattributed_up = uplink_ok.then_some(0.0);
             let v = j.evaluate(&sn, Mode::Observe).pop().unwrap().1;
             v.evidence
                 .iter()
@@ -1542,7 +1550,7 @@ mod tests {
             p.udp_fanout = 40;
             let mut s = snap(3_800_000.0, p);
             s.tcp_up_total = 0.0;
-            s.unattributed_up = 3_800_000.0;
+            s.unattributed_up = Some(3_800_000.0);
             s
         };
         let mut best = (0u16, Action::None);
@@ -1582,7 +1590,7 @@ mod tests {
                 p
             });
             sn.tcp_up_total = 12_000.0;
-            sn.unattributed_up = 3_800_000.0;
+            sn.unattributed_up = Some(3_800_000.0);
             sn.etw_err = Some("ProcessTrace: the trace is not running".into());
             let v = j.evaluate(&sn, Mode::HardBlock).pop().unwrap().1;
             assert!(v.score <= 40, "a window whose pump failed scored {v:?}");

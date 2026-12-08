@@ -477,17 +477,17 @@ fn self_born() -> u64 {
 /// ones the file it replaces had.
 pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     let stage = stage_bytes(target, bytes)?;
+    // A publish that had to finish with a plain rename did land its bytes; only the permission copy
+    // refused, and these targets are the program's own files in its own directory, where what the
+    // directory hands out is the intended ACL.
     match publish_staged(target, &stage) {
         Ok(()) => Ok(()),
-        Err(fail) => {
-            fail.discard_stage(&stage);
-            Err(fail.err)
-        }
+        Err(fail) => fail.finish(&stage),
     }
 }
 
-/// The staging slot [`replace_atomic`] will use for `target`: beside it, on its filesystem, named
-/// after it, unique per call.
+/// The name of the staging slot at sequence number `seq` for `target`: beside it, on its filesystem,
+/// named after it, unique per (process, sequence number).
 ///
 /// Beside it because a move across volumes is a copy, and a copy is a window in which the target does not
 /// exist. Named after it because a slot that outlives its call has to be recognizable as what it was
@@ -498,17 +498,20 @@ pub fn replace_atomic(target: &std::path::Path, bytes: &[u8]) -> std::io::Result
 /// The uniqueness is also what makes the survivor of [`publish_staged`] recoverable: it is the one case
 /// where a slot has to stay on disk, and the next write of the same target must not land in it and
 /// overwrite the bytes the error message just told the operator to recover from.
-pub(crate) fn stage_path(target: &std::path::Path) -> std::path::PathBuf {
-    let mut name = target
+///
+/// Every candidate name comes through this one function, including the ones a test pre-occupies: the
+/// sequence number is an argument rather than a counter read inside, so "the name this call would try
+/// first" is a question with one answer.
+fn stage_named(target: &std::path::Path, seq: u64) -> std::path::PathBuf {
+    let stem = target
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "pcdn-guard".into());
-    name.push_str(&format!(
-        ".{}.{}.pcdn-guard.new",
+    target.with_file_name(format!(
+        "{stem}.{}.{}.pcdn-guard.new",
         std::process::id(),
-        STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    target.with_file_name(name)
+        seq
+    ))
 }
 
 /// Park `bytes` in `stage`, then move it in for `target`.
@@ -529,10 +532,7 @@ pub(crate) fn write_via_stage(
     }
     match publish_staged(target, stage) {
         Ok(()) => Ok(()),
-        Err(fail) => {
-            fail.discard_stage(stage);
-            Err(fail.err)
-        }
+        Err(fail) => fail.finish(stage),
     }
 }
 
@@ -541,6 +541,13 @@ pub(crate) struct PublishErr {
     pub err: std::io::Error,
     /// The slot is the only copy of the document that still exists, so nothing may delete it.
     pub keep: bool,
+    /// The caller's bytes *are* the target now, and what failed afterwards is the identity copy.
+    ///
+    /// One branch can say that: `ReplaceFileW` removed the target, failed, and the hand-finished rename
+    /// put the slot in its place. A caller that treats this as a refused edit unwinds or re-offers an
+    /// effect the machine is already living with, which is a worse report than the permission downgrade
+    /// it is trying to surface.
+    pub landed: bool,
 }
 
 impl PublishErr {
@@ -552,6 +559,21 @@ impl PublishErr {
             let _ = std::fs::remove_file(stage);
         }
     }
+
+    /// Clean up after a failed publish and answer for the write itself.
+    ///
+    /// Bytes that reached the target are a success whatever the identity copy did afterwards: the only
+    /// thing that branch can leave behind is a permission worth printing, and a caller told "this write
+    /// failed" reacts by undoing or re-offering an edit the machine is already living with.
+    pub(crate) fn finish(self, stage: &std::path::Path) -> std::io::Result<()> {
+        let landed = self.landed;
+        self.discard_stage(stage);
+        if landed {
+            Ok(())
+        } else {
+            Err(self.err)
+        }
+    }
 }
 
 /// Write `bytes` into a fresh staging slot for `target` and hand the slot back, fsynced and unread by
@@ -560,15 +582,28 @@ impl PublishErr {
 ///
 /// The slot is *created* here, never opened over: [`publish_staged`] can leave one on disk on purpose,
 /// holding the only copy of a document, and a run that inherited the previous one's process id restarts
-/// the sequence number in [`stage_path`]. A truncating create would then destroy the very bytes the
+/// the sequence number in [`stage_named`]. A truncating create would then destroy the very bytes the
 /// failed write's error message told the operator to recover, so a taken name moves on to the next one.
 pub(crate) fn stage_bytes(
     target: &std::path::Path,
     bytes: &[u8],
 ) -> std::io::Result<std::path::PathBuf> {
+    // The whole candidate range is claimed before the first name is written, so two staging calls
+    // inside one process own disjoint ranges instead of racing for each number.
+    let first = STAGE_SEQ.fetch_add(STAGE_SLOTS as u64, std::sync::atomic::Ordering::Relaxed);
+    stage_bytes_at(target, bytes, first)
+}
+
+/// [`stage_bytes`] with the first sequence number supplied instead of drawn from the counter. Production
+/// calls want the counter; a caller that has to know which names the attempt will use wants the argument.
+fn stage_bytes_at(
+    target: &std::path::Path,
+    bytes: &[u8],
+    first: u64,
+) -> std::io::Result<std::path::PathBuf> {
     let mut stuck: Option<std::io::Error> = None;
-    for _ in 0..STAGE_SLOTS {
-        let stage = stage_path(target);
+    for seq in first..first.saturating_add(STAGE_SLOTS as u64) {
+        let stage = stage_named(target, seq);
         let mut f = match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -649,11 +684,18 @@ pub(crate) fn publish_staged(
         if std::fs::rename(stage, target).is_ok() {
             // The document is live again. What is still owed is the identity, which is reported rather
             // than swallowed: a hosts file that landed with the directory's inherited ACL is a condition
-            // the operator has to know about.
-            return carried.map_err(|err| PublishErr { keep: false, err });
+            // the operator has to know about. `landed` is what tells a caller which kind it is — the
+            // bytes are the ones it asked for, so the report goes to the warning channel and not to the
+            // code path that unwinds a write that never happened.
+            return carried.map_err(|err| PublishErr {
+                keep: false,
+                landed: true,
+                err,
+            });
         }
         return Err(PublishErr {
             keep: true,
+            landed: false,
             err: std::io::Error::other(format!(
                 "ReplaceFileW removed {} and then failed ({err}); the rename back failed too, so the \
                  bytes that would have replaced it are kept at {}",
@@ -666,7 +708,11 @@ pub(crate) fn publish_staged(
     // carries no identity over — so it runs only once the copy has been given one, and the reason it
     // could not is what the operator is told instead of a silent permission downgrade.
     let moved = carried.and_then(|()| std::fs::rename(stage, target));
-    moved.map_err(|err| PublishErr { keep: false, err })
+    moved.map_err(|err| PublishErr {
+        keep: false,
+        landed: false,
+        err,
+    })
 }
 
 /// The one failure a staged write cannot walk away from: `ReplaceFileW` took the live file out of the
@@ -676,6 +722,10 @@ pub(crate) fn publish_staged(
 /// A target that was never there has no previous version to strand — that is the first `state.json`,
 /// where the rename below is the normal route in — and a target that is still there kept its bytes, so
 /// the staged copy is a duplicate of a write that simply did not happen.
+///
+/// The survivor is the one case where the live path holds neither version, so a caller of `hosts` may
+/// not read "the file was not touched" out of it: until a fresh look at the bytes says otherwise, the
+/// edit it staged has to be treated as the state the machine is living with.
 fn stage_is_all_that_survives(had_target: bool, target_after_move: bool) -> bool {
     had_target && !target_after_move
 }
@@ -955,11 +1005,10 @@ pub fn win_err(code: u32) -> String {
 mod tests {
     use super::{
         claim_space, claim_space_of, human_rate, new_claim, read_security, replace_atomic,
-        self_born, stage_bytes, stage_is_all_that_survives, str_cols, trunc, with_held,
-        write_via_stage, FileLock, LockBusy, ReadHold, STAGE_SEQ,
+        self_born, stage_bytes_at, stage_is_all_that_survives, stage_named, str_cols, trunc,
+        with_held, write_via_stage, FileLock, LockBusy, PublishErr, ReadHold,
     };
     use std::path::PathBuf;
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
 
     fn tmp(name: &str) -> PathBuf {
@@ -1206,30 +1255,22 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
     fn a_taken_slot_is_stepped_over_not_truncated() {
         let target = tmp("stage-survivor");
         std::fs::write(&target, b"the live document").unwrap();
-        // The names the next few `stage_path` calls will hand out. Pre-creating a run of them rather
-        // than one keeps the test honest when another thread advances the counter in between: the
-        // stage name carries the target's own file name, so no other test can reach these paths.
-        let mut taken = Vec::new();
-        for _ in 0..3 {
-            let name = format!(
-                ".{}.{}.pcdn-guard.new",
-                std::process::id(),
-                STAGE_SEQ.load(Ordering::Relaxed)
-            );
-            let path = target.with_file_name(
-                target
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned() + &name)
-                    .unwrap_or_default(),
-            );
-            std::fs::write(&path, b"the only copy left").unwrap();
-            taken.push(path);
+        // A range of the sequence this call is *told* to start from, so the candidate names are known
+        // before it runs instead of guessed from a counter another test may move: the names carry the
+        // target's own file name, so nothing else in the suite can reach them.
+        let first = 900_000;
+        let taken: Vec<_> = (0..3).map(|k| stage_named(&target, first + k)).collect();
+        for name in &taken {
+            std::fs::write(name, b"the only copy left").unwrap();
         }
 
-        let stage = stage_bytes(&target, b"new bytes").unwrap();
-        assert!(
-            !taken.contains(&stage),
-            "a fresh write reused a slot it did not create"
+        let stage = stage_bytes_at(&target, b"new bytes", first).unwrap();
+        // Only a failed create on each of the first three can arrive at the fourth, so this says the
+        // occupied slots were *attempted* — not merely that the returned path happens to differ.
+        assert_eq!(
+            stage,
+            stage_named(&target, first + taken.len() as u64),
+            "staging opened a new slot before walking the ones it was given"
         );
         for survivor in &taken {
             assert_eq!(
@@ -1272,6 +1313,64 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
             !stage_is_all_that_survives(false, true),
             "a target that appeared under us is not a copy we destroyed"
         );
+    }
+
+    /// What a failed publish says about the write, which is not always "it did not happen". The
+    /// rename-back branch ends with the caller's bytes at the target and the identity copy refused, and
+    /// a caller told *failure* there reacts by unwinding an edit the machine is already living with.
+    /// The other two shapes stay errors: one keeps the slot as the last copy of the document, the other
+    /// throws a duplicate away.
+    #[test]
+    fn a_publish_that_landed_reports_the_write_as_done() {
+        let landed = tmp("publish-landed");
+        std::fs::write(&landed, b"the document that is live now").unwrap();
+        let err = PublishErr {
+            err: std::io::Error::other("the permissions would not copy"),
+            keep: false,
+            landed: true,
+        };
+        assert!(
+            err.finish(&landed).is_ok(),
+            "bytes at the target were reported as a refused write"
+        );
+        assert!(
+            !landed.exists(),
+            "a slot the publish did not keep outlived it"
+        );
+
+        let kept = tmp("publish-kept");
+        std::fs::write(&kept, b"the only copy left").unwrap();
+        let stranded = PublishErr {
+            err: std::io::Error::other("ReplaceFileW took the target away"),
+            keep: true,
+            landed: false,
+        };
+        assert!(
+            stranded.finish(&kept).is_err(),
+            "a document nobody recovered reported itself as written"
+        );
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            b"the only copy left",
+            "the survivor was deleted on the way out"
+        );
+
+        let gone = tmp("publish-refused");
+        std::fs::write(&gone, b"a duplicate of a write that did not happen").unwrap();
+        let refused = PublishErr {
+            err: std::io::Error::other("access denied"),
+            keep: false,
+            landed: false,
+        };
+        assert!(
+            refused.finish(&gone).is_err(),
+            "a refused swap reported itself as written"
+        );
+        assert!(
+            !gone.exists(),
+            "a duplicate slot outlived the failure that made it"
+        );
+        let _ = std::fs::remove_file(&kept);
     }
 
     /// The stand-in for a third-party holder has to actually hold. `std::fs::File::open` shares

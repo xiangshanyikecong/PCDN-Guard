@@ -93,7 +93,9 @@ struct Sample {
     t: f64,
     up: f64,
     tcp: f64,
-    unattr: f64,
+    /// The window's residual, or `None` when its adapter subtraction was void. A plotted zero would be
+    /// a claim about traffic this collector could not see, so the series has no point there at all.
+    unattr: Option<f64>,
 }
 
 #[derive(Default)]
@@ -473,7 +475,7 @@ fn engine_loop(
             t: panel.t,
             up: panel.nic_up,
             tcp: panel.tcp_up_total,
-            unattr: panel.unattributed_up.max(0.0),
+            unattr: panel.unattributed_up,
         };
         // A throttle or a block that has not been persisted yet is one closed window away from
         // being unrecoverable, so flush every window rather than only on exit.
@@ -878,7 +880,12 @@ fn status_bar(ui: &mut Ui, p: &Palette, a: &App) {
         );
         let (attr, unattr) = (
             human_rate(panel.tcp_up_total),
-            human_rate(panel.unattributed_up.max(0.0)),
+            // A void window's residual is unknown, and "0 B/s" is the one answer that reads as a clean
+            // bill of health. The dash is what the adapter line above already uses for "no data".
+            panel
+                .unattributed_up
+                .map(|u| human_rate(u.max(0.0)))
+                .unwrap_or_else(|| "—".to_owned()),
         );
         let cut = panel.sunk.len();
         ui.label(dim(t!("窗口 #{n}", "window #{n}")));
@@ -954,15 +961,26 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
                 },
                 Kpi {
                     title: t!("未归因", "unattributed"),
-                    value: human_rate(panel.unattributed_up.max(0.0)),
-                    sub: t!(
-                        "QUIC、UDP 与隧道 —— 内核事件看不到这些",
-                        "quic / udp / tunnel — kernel events miss these"
-                    ),
-                    accent: if panel.nic_up > 1e6 && panel.unattributed_up > panel.nic_up * 0.5 {
-                        p.caution
-                    } else {
-                        p.text_secondary
+                    value: match panel.unattributed_up {
+                        Some(u) => human_rate(u.max(0.0)),
+                        None => t!("不可用", "unavailable"),
+                    },
+                    sub: match panel.unattributed_up {
+                        Some(_) => t!(
+                            "QUIC、UDP 与隧道 —— 内核事件看不到这些",
+                            "quic / udp / tunnel — kernel events miss these"
+                        ),
+                        None => t!(
+                            "本窗口无法给出这个上界：某个适配器中途上下线",
+                            "this window cannot bound it: an interface came or went mid-window"
+                        ),
+                    },
+                    accent: match panel.unattributed_up {
+                        // An unbounded window is the case the operator cannot read off the number, so
+                        // it gets the same colour as a large one rather than the calm grey of a zero.
+                        None => p.caution,
+                        Some(u) if panel.nic_up > 1e6 && u > panel.nic_up * 0.5 => p.caution,
+                        Some(_) => p.text_secondary,
                     },
                 },
                 Kpi {
@@ -1182,7 +1200,12 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>) {
     // in. The panel stores bytes/second, so the conversion belongs here and not in the label.
     let up: PlotPoints = hist.iter().map(|s| [s.t, s.up * 8.0 / 1e6]).collect();
     let tcp: PlotPoints = hist.iter().map(|s| [s.t, s.tcp * 8.0 / 1e6]).collect();
-    let gap: PlotPoints = hist.iter().map(|s| [s.t, s.unattr * 8.0 / 1e6]).collect();
+    // A window that could not bound its residual contributes no point: the series steps over it
+    // rather than drawing the zero the panel had no measurement to stand behind.
+    let gap: PlotPoints = hist
+        .iter()
+        .filter_map(|s| s.unattr.map(|u| [s.t, u.max(0.0) * 8.0 / 1e6]))
+        .collect();
     Plot::new("uplink")
         .height(180.0)
         .show_x(false)

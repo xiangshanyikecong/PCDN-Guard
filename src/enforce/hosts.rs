@@ -329,7 +329,9 @@ fn commit(file: &Path, text: &[u8], bytes: &[u8]) -> anyhow::Result<Written> {
 ///
 /// A bit that will not come back *after* a successful write is reported as `Written::BitPending`
 /// instead of an error: the edit landed, and a caller that unwinds it as a failure forgets work the
-/// machine is now living with.
+/// machine is now living with. A publish that had to be finished by hand is the other half of the same
+/// rule — its bytes are live and only the identity copy refused, so it returns a `Written` as well, with
+/// the permission problem printed beside it rather than folded into a refusal.
 fn write_back_with(
     path: &Path,
     bytes: &[u8],
@@ -373,6 +375,7 @@ fn write_back_with(
     }
     if let Err(fail) = crate::win::publish_staged(path, &stage) {
         let keep = fail.keep;
+        let landed = fail.landed;
         let e = fail.err;
         if !keep {
             let _ = std::fs::remove_file(&stage);
@@ -385,6 +388,13 @@ fn write_back_with(
             .as_deref()
             .map(|b| std::fs::read(path).map(|now| now == b).unwrap_or(false))
             .unwrap_or(true);
+        let out = outcome(landed, keep, intact);
+        // The edit is live and the identity copy is what failed: the block works, the ACL is the
+        // exposure. An error here reads as "nothing changed", and a caller that believes it stops the
+        // flush, drops the guard tracking, and leaves an entry the machine is already using.
+        if out == Outcome::Live {
+            return Ok(landed_report(path, &e, readonly));
+        }
         // Asked while the file is still writable: the probe wants write access, and a read-only bit
         // put back first would answer it with the same denial an un-elevated run produces.
         let holder = held_just_now(&e) || holder_over_acl(path);
@@ -398,14 +408,7 @@ fn write_back_with(
             "写入 hosts 需要 Administrators 组成员权限",
             "hosts needs the Administrators group"
         );
-        let tail = if intact {
-            t!("；文件未被改动", "; the live file was not touched")
-        } else {
-            t!(
-                "；原内容未能确认，请用同目录的 .pcdn-guard.bak 备份恢复",
-                "; its previous contents could NOT be confirmed, recover them from the .pcdn-guard.bak copy in the same directory"
-            )
-        };
+        let tail = failure_tail(out);
         // The two halves of the failed path get reported apart too: nothing landed, but a bit
         // that stays off is a second hole the operator has to close, not a detail of the first.
         let bit = if bit_back {
@@ -428,6 +431,74 @@ fn write_back_with(
         return Ok(restore_bit(path));
     }
     Ok(Written::Done)
+}
+
+/// Where a refused publish leaves the live file, which is the question every report below turns on.
+///
+/// The publish reports its own two facts and the caller adds a look at the bytes: `landed` means the
+/// rename-back finished the job and only the identity copy failed, `keep` means the slot is the only
+/// copy of either version that exists. Everything else is the case the staging was built for — the
+/// target still holds what it held.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// The new document is live; what is owed is a warning about its permissions.
+    Live,
+    /// Nothing happened, and the operator's file is exactly where it was.
+    Untouched,
+    /// The live path holds something other than the old bytes and the publish did not claim the
+    /// replacement either, so nobody can say what is in it.
+    Unconfirmed,
+}
+
+fn outcome(landed: bool, keep: bool, intact: bool) -> Outcome {
+    if landed {
+        Outcome::Live
+    } else if keep || !intact {
+        Outcome::Unconfirmed
+    } else {
+        Outcome::Untouched
+    }
+}
+
+/// The tail a failed publish deserves. `Live` never reaches this: it is reported as a success with a
+/// warning, not as a refusal with a description of a file nobody changed.
+fn failure_tail(out: Outcome) -> String {
+    match out {
+        Outcome::Untouched => t!("；文件未被改动", "; the live file was not touched"),
+        Outcome::Unconfirmed => t!(
+            "；原内容未能确认，请用同目录的 .pcdn-guard.bak 备份恢复",
+            "; its previous contents could NOT be confirmed, recover them from the .pcdn-guard.bak copy in the same directory"
+        ),
+        Outcome::Live => String::new(),
+    }
+}
+
+/// What a caller gets for an edit whose bytes are live and whose permissions are not: a `Written`, and
+/// a warning line beside it.
+///
+/// The same shape as a clean swap, because the swap *was* clean — only the identity copy after it
+/// failed. Returning an error instead invites the caller to unwind or re-offer an effect the machine is
+/// already living with, and a hosts edit that is not tracked is an entry nobody can lift.
+fn landed_report(path: &Path, e: &std::io::Error, readonly: bool) -> Written {
+    warn_identity(path, e);
+    if readonly {
+        restore_bit(path)
+    } else {
+        Written::Done
+    }
+}
+
+/// A write that landed with the wrong permissions: loud, non-fatal, and separate from the refusal,
+/// because the two need different answers from the operator.
+fn warn_identity(file: &Path, e: &std::io::Error) {
+    let p = file.display().to_string();
+    eprintln!(
+        "[hosts] {}",
+        t!(
+            "已写入，但没能把原文件的权限带到新文件（{e}）：{p} 现在用的是目录继承的 ACL，请检查 DNS Client 服务账户还能读它。",
+            "the entries are in place, but the original file's permissions could not be carried onto it ({e}): {p} now holds the ACL inherited from its directory. Check that the DNS Client service account can still read it."
+        )
+    )
 }
 
 /// Whether a refused read or write says something about *who holds the file right now* rather than
@@ -642,9 +713,9 @@ pub fn is_ours_bytes(text: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        apply, canonical, clear, commit, domains, edit_lock, is_ours_bytes, locate, marker_at,
-        remove, restore_bit, splice, strip, utf16, valid, write_back_with, Conflict, Written,
-        BEGIN, END, SINK4,
+        apply, canonical, clear, commit, domains, edit_lock, failure_tail, is_ours_bytes,
+        landed_report, locate, marker_at, outcome, remove, restore_bit, splice, strip, utf16,
+        valid, write_back_with, Conflict, Outcome, Written, BEGIN, END, SINK4,
     };
     use std::path::Path;
 
@@ -1162,6 +1233,91 @@ mod tests {
         let r = apply(&f, &["a.com".to_string()]).unwrap();
         assert!(!r.readonly_pending, "a clean edit reported a stray bit");
         assert_eq!(r.added, vec!["a.com".to_string()]);
+        cleanup(&f);
+    }
+
+    /// The two flags a refused publish leaves behind mean opposite things about the live file, and the
+    /// sentence the operator reads has to keep them apart: "check the permissions on a file that now
+    /// blocks these names" is not "the file was not touched", and neither is the recovery instruction
+    /// owed a target the move emptied without refilling.
+    #[test]
+    fn a_publish_reports_landed_kept_and_untouched_apart() {
+        assert_eq!(
+            outcome(true, false, false),
+            Outcome::Live,
+            "the rename back put the new bytes at the target and only the identity copy failed"
+        );
+        assert_eq!(
+            outcome(true, true, false),
+            Outcome::Live,
+            "a publish that says its bytes are live outranks a slot it also left behind"
+        );
+        assert_eq!(
+            outcome(false, false, true),
+            Outcome::Untouched,
+            "a swap refused with the file still in place is an edit that did not happen"
+        );
+        assert_eq!(
+            outcome(false, true, false),
+            Outcome::Unconfirmed,
+            "the only copy of the document is sitting in the staging slot"
+        );
+        assert_eq!(
+            outcome(false, false, false),
+            Outcome::Unconfirmed,
+            "a publish that did not land still left the target holding something else"
+        );
+        let untouched = failure_tail(Outcome::Untouched);
+        let unconfirmed = failure_tail(Outcome::Unconfirmed);
+        assert_ne!(untouched, unconfirmed, "two failure kinds, one sentence");
+        assert!(
+            untouched.contains("未被改动") || untouched.contains("not touched"),
+            "the untouched report reads: {untouched}"
+        );
+        assert!(
+            unconfirmed.contains("未能确认") || unconfirmed.contains("could NOT"),
+            "the unconfirmed report reads: {unconfirmed}"
+        );
+        assert!(
+            failure_tail(Outcome::Live).is_empty(),
+            "a landed edit has no refusal to describe"
+        );
+    }
+
+    /// A landed edit *is* an edit that happened: the caller gets a `Written` back rather than an error,
+    /// so the resolver flush runs and the guard keeps tracking entries the machine is already living
+    /// with. Only the read-only bit can still downgrade that, exactly as after a clean swap. The branch
+    /// is reached through `landed_report` because the OS offers the combination only by losing a race
+    /// inside `ReplaceFileW`, which no test can arrange on purpose.
+    #[test]
+    fn a_landed_edit_is_reported_as_written_even_when_the_bit_refuses() {
+        let f = tmp("landed-edit");
+        std::fs::write(&f, b"old\n").unwrap();
+        let err = std::io::Error::other("identity copy refused");
+        assert_eq!(
+            landed_report(&f, &err, false),
+            Written::Done,
+            "a file the operator never kept read-only has nothing left to restore"
+        );
+        assert_eq!(
+            landed_report(&f, &err, true),
+            Written::Done,
+            "the bit went back, so the landed edit is complete"
+        );
+        assert!(
+            std::fs::metadata(&f).unwrap().permissions().readonly(),
+            "a landed edit on a file the operator keeps read-only left it writable"
+        );
+        // The one thing that can still downgrade a landed edit: the path is gone under the restore, so
+        // the bit cannot be put back. That is the pending condition, not a refused edit — the entries
+        // are in whichever file now stands at the path, and a caller told "failed" stops tracking them.
+        unlock(&f);
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(
+            landed_report(&f, &err, true),
+            Written::BitPending,
+            "a landed edit that lost its read-only bit is still a landed edit"
+        );
         cleanup(&f);
     }
 

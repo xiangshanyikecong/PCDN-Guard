@@ -59,15 +59,12 @@ pub struct Snapshot {
     /// dropping them there would hand the same traffic to the residual and then to whoever happens
     /// to hold a UDP socket.
     pub unproven_up: f64,
-    /// NIC minus attributed TCP: QUIC/UDP, tunnel and frame overhead all hide here. Zero also means
-    /// "nothing was proven" — [`Snapshot::uplink_ok`] is the half that says whether it means the
-    /// adapter carried no more than TCP named.
-    pub unattributed_up: f64,
-    /// Whether this window's uplink counter is a denominator at all: the subtraction behind
-    /// [`Snapshot::unattributed_up`] was bounded, so a zero in it is a measurement rather than a
-    /// refusal. Share scoring divides by `nic_up`, and a window whose other adapters could not be
-    /// sized has no answer to give either way.
-    pub uplink_ok: bool,
+    /// What this window's uplink did not attribute to a named pid, in bytes/second: QUIC/UDP, tunnel
+    /// and frame overhead all hide here. `None` is not a quiet link — it is this window refusing to
+    /// bound its own subtraction, because an adapter arrived or left mid-window and what it moved is
+    /// unknown. A caller that reports zero for that says "nothing unexplained" about a window that
+    /// could not explain anything.
+    pub unattributed_up: Option<f64>,
     pub procs: Vec<ProcStat>,
     /// Whether the kernel reader was alive for this window — not whether it had anything to say. An
     /// alive reader on a UDP-only machine reports no TCP events at all, and its residual is the whole
@@ -80,6 +77,17 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Whether this window's uplink counter is a denominator at all: the subtraction behind
+    /// [`Snapshot::unattributed_up`] was bounded, so a zero in it is a measurement rather than a
+    /// refusal. Share scoring divides by `nic_up`, and a window whose other adapters could not be
+    /// sized has no answer to give either way.
+    ///
+    /// A method, not a field, because it is the residual's own shape: a hand-built snapshot cannot
+    /// state a bound and deny it in the next field.
+    pub fn uplink_ok(&self) -> bool {
+        self.unattributed_up.is_some()
+    }
+
     /// Whether this window has no usable TCP attribution.
     ///
     /// Two independent sources can say so and either one is enough: the sampler's own reading of the
@@ -555,8 +563,8 @@ impl Sampler {
 
         let other_up = other_up_bytes.map(|b| b as f64 / secs);
         let unattributed = residual(credit, nic_up, tcp_up_total, other_up);
-        // A void window apportions nothing, which is the same number a quiet one reports; `uplink_ok`
-        // below is what tells the two apart for anybody reading the rates back.
+        // A void window apportions nothing. The number itself stays `None` in the snapshot: the rates
+        // below are the split this window *can* name, and the residual is what it refused to bound.
         spread_residual(&mut stats, unattributed.unwrap_or(0.0));
 
         let mut procs: Vec<ProcStat> = stats.into_values().collect();
@@ -589,8 +597,7 @@ impl Sampler {
             nic_down,
             tcp_up_total,
             unproven_up,
-            unattributed_up: unattributed.unwrap_or(0.0),
-            uplink_ok: unattributed.is_some(),
+            unattributed_up: unattributed,
             procs,
             // The reader's own state, not the window's traffic: an empty delta on a live reader is a
             // machine that is not sending TCP, which is when the residual matters most.
@@ -1110,8 +1117,7 @@ mod tests {
             nic_down: 0.0,
             tcp_up_total: 0.0,
             unproven_up: 0.0,
-            unattributed_up: 3_800_000.0,
-            uplink_ok: true,
+            unattributed_up: Some(3_800_000.0),
             procs: Vec::new(),
             etw_ok,
             etw_err: etw_err.map(str::to_string),

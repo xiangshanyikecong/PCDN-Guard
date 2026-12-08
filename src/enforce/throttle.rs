@@ -208,7 +208,12 @@ pub fn target(pid: u32) -> Target {
 /// What one stamp reading says about a record. Split out of [`instance`] because the refusal branch
 /// is the one no test can otherwise reach without a protected process: what the OS will not answer
 /// must be classified by the same code that writes, and never quietly filed under "changed hands".
-fn classify(t: Target, now: procs::Stamp) -> Instance {
+///
+/// The reading belongs to a *number*, the verdict to a *row*: two ledger rows standing on one pid
+/// answer the same `now` differently, because each carries its own stamp. A caller that classifies
+/// once and reuses the answer across rows is reporting on the process it looked at, not the ones it
+/// is about to delete.
+pub fn classify(t: Target, now: procs::Stamp) -> Instance {
     if t.created == 0 {
         // A record with no stamp can never match an instance, so it can only be alive or finished.
         // Reading a refusal as an exit here is what forgets a throttle that is still in place.
@@ -296,8 +301,10 @@ impl Target {
     /// contents cannot: a stamped row is spent only for the release carrying the same claim, so the
     /// other writer's undo stands until its own release finishes.
     ///
-    /// `now` and `current` are what the OS says about the row's instance and its class; a caller
-    /// without a live process — a test — answers them by hand.
+    /// `now` and `current` are what the OS says about *the row's* instance and its class; a caller
+    /// without a live process — a test — answers them by hand. They are not this row's business:
+    /// a completed release that reads `Gone` says the process it released is gone, which is no
+    /// evidence about a second row standing on the same number for a process that is still there.
     ///
     /// Both answers describe one process, so a row under another pid is refused before either is
     /// consulted: a legacy release whose number has been freed reports `Gone`, and the throttle a
