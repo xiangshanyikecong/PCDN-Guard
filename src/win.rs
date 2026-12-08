@@ -1507,12 +1507,17 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
     /// content never lands anywhere, and the second fails although its settings are the ones now
     /// on disk (a wrong `mode` takes effect on the next launch). Each call must publish its own
     /// bytes or fail for a reason that is not "my staging file vanished".
+    ///
+    /// A slot may still be on disk when the rounds end, and that is not a leak: the one publish
+    /// failure that leaves the document nowhere but the stage keeps it and names it in the error. So
+    /// the closing check asks whether every survivor was reported, not whether none exist.
     #[test]
     fn two_concurrent_writers_never_publish_each_other_bytes() {
         use std::sync::{Arc, Barrier};
         let dir = tmp("atomic-share");
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("state.json");
+        let mut told: Vec<String> = Vec::new();
         for round in 0..24u64 {
             // A wide payload keeps both writers inside the staging write long enough that a
             // shared name would collide; the barrier puts both calls on the same instruction.
@@ -1545,20 +1550,40 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
                     );
                 }
             }
-            let settled = std::fs::read(&target).unwrap();
-            assert!(
-                ok.iter().any(|p| settled.as_slice() == p.as_bytes()),
-                "round {round}: the file holds bytes that no reported success describes"
-            );
+            let failed: Vec<String> = results
+                .iter()
+                .filter_map(|(r, _)| r.as_ref().err().map(|e| e.to_string()))
+                .collect();
+            told.extend(failed.iter().cloned());
+            // Either the document is at the target under the bytes of a writer that said so, or the
+            // round that took the target away named the stage it kept.
+            match std::fs::read(&target) {
+                Ok(bytes) => assert!(
+                    ok.iter().any(|p| bytes.as_slice() == p.as_bytes()),
+                    "round {round}: the file holds bytes that no reported success describes"
+                ),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => assert!(
+                    failed.iter().any(|m| m.contains("kept at")),
+                    "round {round}: the target is gone and no writer says where the document is: {failed:?}"
+                ),
+                Err(e) => panic!("round {round}: the target could not be read: {e}"),
+            }
         }
         let strays: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(".pcdn-guard.new"))
             .collect();
+        let unaccounted: Vec<_> = strays
+            .iter()
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                !told.iter().any(|m| m.contains(&name))
+            })
+            .collect();
         assert!(
-            strays.is_empty(),
-            "staging files outlived their writers: {strays:?}"
+            unaccounted.is_empty(),
+            "staging slots outlived their writers without one naming the survivor: {unaccounted:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
