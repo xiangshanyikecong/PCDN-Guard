@@ -2005,15 +2005,27 @@ fn apply(
                         done.push(row);
                     }
                     Soften::Untracked { row, restore } => {
-                        // The one shape no release reading the file can reach: the class is on the
-                        // process and nothing on disk names what it was. The row still goes onto the
+                        // The one shape no release reading the file can reach: something this call wrote
+                        // is on the process and nothing on disk names it. The row still goes onto the
                         // track, because the alternative is worse twice over: the next flush folds it
                         // back into the ledger, and a round that re-judged the process first would
                         // journal the IDLE this call left behind as its *original* class, which is an
                         // undo that restores nothing.
+                        //
+                        // Say which lever is standing, the way `Stranded` does. A row saved against a
+                        // process already at IDLE carries the hint and nothing else, and an operator
+                        // told to restore a class the process is not missing would raise a limit nobody
+                        // set while the hint stays on.
                         let pid = row.pid;
+                        let where_ = match throttle::priority(pid) {
+                            Some(v) if v != throttle::IDLE_CLASS => format!(
+                                "its class is back at {v:#06x}, so what is unrecorded is a power hint"
+                            ),
+                            Some(_) => "it is at IDLE".to_string(),
+                            None => "its class no longer reads back".to_string(),
+                        };
                         errs.push(format!(
-                            "{pid}: it is at IDLE with no record on disk ({restore}); its class before this call was {:#06x}, kept in this run's memory and offered to the ledger again on the next flush — restore it by hand if that keeps failing",
+                            "{pid}: {where_} with no record on disk ({restore}); its class before this call was {:#06x}, kept in this run's memory and offered to the ledger again on the next flush — if that keeps failing, restore it by hand (`throttle --off --pid {pid}`, with `--force-power` for a hint)",
                             row.priority
                         ));
                         done.push(row);
@@ -2118,7 +2130,7 @@ fn uncovered(pending: &throttle::Target, settled: &throttle::Target, why: &str) 
     if !owed_anywhere(throttle::priority(pending.pid), pending, settled) {
         return Soften::Released(why.to_string());
     }
-    match record_throttled(std::slice::from_ref(settled)) {
+    match recover_throttled(std::slice::from_ref(settled)) {
         // Written back, so a release can find it again: this is the one case where appending a missing
         // row is right, because the row is not a spent claim being resurrected but a live throttle that
         // never got recorded.
@@ -2132,32 +2144,26 @@ fn uncovered(pending: &throttle::Target, settled: &throttle::Target, why: &str) 
 
 /// Whether this call left anything a later release has to undo.
 ///
-/// The class and the lever answer separately. A hint this call landed owes a row whatever the class
-/// reads back as, because `set_as` clears a hint only for a record that claims one. For the class, an
-/// IDLE reading proves this call's write is still in force only if the process was not idle when the
-/// journal read it, and a class that cannot be read proves the opposite only if no write is standing:
-/// with nothing to ask, the row that would name an undo has no undo in it.
+/// The class is what can be asked of the process, and the answer has to weigh what a row costs. A hint
+/// this call landed is not by itself an obligation: a release that raised the class and retired its row
+/// cleared the hint on the way out, because [`throttle::set_as`] refuses to retire a row whose lever is
+/// still standing, and a row written back over that would claim a hint the process does not have. Such
+/// a row can never be released — the OS refuses a request with nothing to undo — so the ledger would go
+/// on calling the instance throttled and this run would stop applying anything to it.
 fn owed_anywhere(
     read: Option<u32>,
     pending: &throttle::Target,
     settled: &throttle::Target,
 ) -> bool {
-    // The hint is owed first and on its own terms: `set_as` clears a hint only for a record that claims
-    // one, so a row dropped here leaves the lever on the process with nothing left to release it from.
-    if settled.power {
-        return true;
-    }
-    // This call found the process already soft-limited, so the IDLE standing on it is not this write's
-    // and the class its record saved is the class it would restore: a row naming that is an undo that
-    // undoes nothing.
-    if pending.priority == throttle::IDLE_CLASS {
-        return false;
-    }
     match read {
-        // The class this call saved is off the process, which either means this write put it there or
-        // means a second application did and lost its own record doing it. Both need an undo.
-        Some(v) => v == throttle::IDLE_CLASS,
-        // Nothing to read: the process may be at IDLE with nothing on disk saying what it was.
+        // The class this call wrote is off the process, so whatever the window cost, the throttle the
+        // caller asked for is not in force and no undo is owed for it.
+        Some(v) if v != throttle::IDLE_CLASS => false,
+        // Still at IDLE. A process the journal found elsewhere is standing there because of a write
+        // like this one, and a hint is owed its row only while the class it came with is: an IDLE this
+        // call found already in place is somebody else's, and restoring it would undo nothing.
+        Some(_) => pending.priority != throttle::IDLE_CLASS || settled.power,
+        // Nothing readable, so nothing to weigh: an unrecorded IDLE is the worse of the two mistakes.
         None => true,
     }
 }
@@ -2629,6 +2635,41 @@ pub fn record_throttled(targets: &[throttle::Target]) -> anyhow::Result<Vec<thro
     })
 }
 
+/// Write rows back for throttles that are in force, appending the ones the ledger has lost.
+///
+/// [`record_throttled`] folds a row it finds with [`merge_record`], which re-stamps it with this call's
+/// claim — right for a bulk writer recording an action it just took, and wrong here. The row this path
+/// finds belongs to an application that ran *after* this one, and its release can only take back a row
+/// still carrying its own claim; re-stamping it leaves that run a throttle it cannot retire. So the
+/// fold is [`superpose`], the one that leaves the file's claim where it is and unions only the
+/// obligations.
+pub fn recover_throttled(targets: &[throttle::Target]) -> anyhow::Result<Vec<throttle::Target>> {
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    with_state(|st| {
+        let mut out = Vec::with_capacity(targets.len());
+        for t in targets {
+            out.push(recover_row(&mut st.throttled, *t));
+        }
+        out
+    })
+}
+
+/// [`superpose`] onto the row standing for this instance, or append ours — `(what the list holds now)`.
+fn recover_row(rows: &mut Vec<throttle::Target>, t: throttle::Target) -> throttle::Target {
+    match rows.iter_mut().position(|x| x.same_claim(&t)) {
+        Some(i) => {
+            rows[i] = superpose(&rows[i], &t);
+            rows[i]
+        }
+        None => {
+            rows.push(t);
+            t
+        }
+    }
+}
+
 /// Fold a finished write into the row the ledger already holds for that instance, and answer with what
 /// the ledger holds afterwards — or `None` when it holds nothing.
 ///
@@ -3070,7 +3111,7 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 mod tests {
     use super::{
         adopt_rows, claim_holds, earns_block, endpoints_to_cut, finalise_row, fold_row, fold_rows,
-        handover_owned, merge_record, orphaned_by_store, owed_anywhere, owes_catch_up,
+        handover_owned, merge_record, orphaned_by_store, owed_anywhere, owes_catch_up, recover_row,
         released_hosts, restorable_row, restore_outcome, restore_row, retires_pin, rollback_row,
         row_survives, settle_row, wanted, Seen,
     };
@@ -4181,10 +4222,11 @@ mod tests {
         );
     }
 
-    /// A throttle whose row vanished is reported as spent only when something proves it. An IDLE the
-    /// process was not already wearing is that proof, and a class that cannot be read is not; a hint
-    /// this call landed is owed its row whichever way the class went, because the release that would
-    /// take the lever off goes by the ledger and not by the process.
+    /// A throttle whose row vanished is written back only while the process shows the write standing. An
+    /// IDLE the journal did not find in place is that proof and an unreadable class does not refute it;
+    /// a raised class is, because the release that raised it had to clear its hint before it could retire
+    /// a row — and a row claiming a hint the process does not have is the worse residue, since nothing can
+    /// ever release it and the ledger goes on calling the instance throttled.
     #[test]
     fn a_lost_row_is_written_back_unless_the_class_proves_it_spent() {
         let saved_normal = throttle::Target {
@@ -4210,19 +4252,19 @@ mod tests {
             !owed_anywhere(Some(0x20), &saved_normal, &idle_now),
             "a process back at its own class with nothing else owed still claimed a row"
         );
-        // The hint outlives the class: a release that spent the row between this call's journal and its
-        // write leaves the energy-saver throttle standing, and the only way to take it off again is a
-        // row that says it is there.
+        // The hint follows the class rather than outranking it: `set_as` retires a row only once its
+        // lever is off, so a raised class is also a cleared hint, and writing the row back anyway would
+        // strand an obligation no release can ever pay.
         let hinted = throttle::Target {
             power: true,
             ..idle_now
         };
         assert!(
-            owed_anywhere(Some(0x20), &saved_normal, &hinted),
-            "a power hint this call landed was dropped with the class that came back"
+            !owed_anywhere(Some(0x20), &saved_normal, &hinted),
+            "a row was recreated for a hint the release that raised the class already took off"
         );
-        // Already soft-limited when the journal read it: an IDLE reading proves nothing about this
-        // write, and a row saved against it would name a class to restore that the process never lost.
+        // Still at IDLE with the hint behind it: the class was this call's to find, so the row names the
+        // lever and nothing else.
         let was_idle = throttle::Target {
             priority: throttle::IDLE_CLASS,
             ..saved_normal
@@ -4232,17 +4274,52 @@ mod tests {
             "a call that changed no class and landed no hint was reported as owing a row"
         );
         assert!(
-            !owed_anywhere(None, &was_idle, &idle_now),
-            "an unreadable class was read as a throttle this call left behind"
+            owed_anywhere(Some(throttle::IDLE_CLASS), &was_idle, &hinted),
+            "the hint this call landed was dropped with a class this call did not move"
+        );
+        assert!(
+            owed_anywhere(None, &was_idle, &idle_now),
+            "a class that cannot be read let the row be dropped as spent"
         );
         assert!(
             !owed_anywhere(Some(0x80), &was_idle, &idle_now),
             "a raised class with no lever behind it owes no row"
         );
-        // …unless the hint is what landed, which is a lever with a release of its own.
-        assert!(
-            owed_anywhere(Some(0x80), &was_idle, &hinted),
-            "a power hint written against an already-idle process was dropped with the row"
+    }
+
+    /// The row this path writes back is an undo for a throttle that is in force, so a row the ledger
+    /// already holds for the instance keeps the claim on it: the run that stamped that claim is the one
+    /// whose release can prove the row is its own to delete, and a recovery that re-stole it left a live
+    /// limit no release could retire.
+    #[test]
+    fn a_row_written_back_leaves_a_newer_claim_alone() {
+        let ours = throttle::Target {
+            pid: 7,
+            created: 111,
+            priority: 0x20,
+            power: true,
+            claim: 0xA,
+        };
+        let newer = throttle::Target {
+            priority: 0x40,
+            power: false,
+            claim: 0xB,
+            ..ours
+        };
+        let mut rows = vec![newer];
+        let kept = recover_row(&mut rows, ours);
+        assert_eq!(
+            (kept.claim, kept.priority, kept.power),
+            (0xB, 0x40, true),
+            "the recovery rewrote a newer application's claim, or lost the lever it landed"
+        );
+        assert_eq!(rows.len(), 1, "the instance ended up with two rows");
+        let mut empty: Vec<throttle::Target> = Vec::new();
+        let appended = recover_row(&mut empty, ours);
+        assert_eq!(
+            (appended.claim, appended.priority, appended.power),
+            (0xA, 0x20, true),
+            "a throttle in force with no row at all is what this path exists to record"
         );
     }
 

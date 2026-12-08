@@ -1339,10 +1339,27 @@ fn throttle_cmd(
                     "its record is off the ledger and the replacement could not be written"
                 );
                 let want = format!("{} (0x{:04x})", pri_name(row.priority), row.priority);
-                let detail = t!(
-                    "进程仍停在 IDLE，请手动恢复为 {want}",
-                    "the process is still at IDLE; restore it by hand to {want}"
-                );
+                // Which lever is actually unrecorded. A row saved against a process already at IDLE holds
+                // the power hint and no class at all, and telling the operator to restore a class the
+                // process is not missing leaves the hint running behind the sentence that says it was
+                // handled.
+                let detail = match enforce::throttle::priority(pid) {
+                    Some(v) if v != enforce::throttle::IDLE_CLASS => {
+                        let pri = pri_name(v);
+                        t!(
+                            "优先级已在 {pri}，只剩没记录的节能节流，用 `throttle --off --pid {pid} --force-power` 清除",
+                            "its class is back at {pri}, so what is unrecorded is the power hint; clear it with `throttle --off --pid {pid} --force-power`"
+                        )
+                    }
+                    Some(_) => t!(
+                        "进程仍停在 IDLE，请手动恢复为 {want}",
+                        "the process is still at IDLE; restore it by hand to {want}"
+                    ),
+                    None => t!(
+                        "优先级已读不到，原值是 {want}，请先确认进程再手动恢复",
+                        "its class no longer reads back and its original was {want}; look at the process before restoring it by hand"
+                    ),
+                };
                 let tail = t!("；{detail}", "; {detail}");
                 eprintln!("[throttle] pid {pid}: {why} — {restore}{tail}");
                 errs.push(format!("pid {pid}: {why} ({restore}; {detail})"));
