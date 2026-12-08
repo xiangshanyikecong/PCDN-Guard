@@ -1555,6 +1555,25 @@ the child must die on its own after EOF, so a clean run never sees a signal exit
                 .filter_map(|(r, _)| r.as_ref().err().map(|e| e.to_string()))
                 .collect();
             told.extend(failed.iter().cloned());
+            // The promise inside a kept-stage error *is* the document, so it is read back in the round
+            // that made it. A later round puts a file at the target again and hides whether the bytes the
+            // operator was told to recover were ever there — which is what a wrong `keep` flag looks like.
+            for (r, payload) in &results {
+                let msg = match r {
+                    Err(e) => e.to_string(),
+                    Ok(()) => continue,
+                };
+                if let Some((_, kept)) = msg.rsplit_once("kept at ") {
+                    let kept = kept.trim();
+                    let saved = std::fs::read(kept).ok();
+                    assert_eq!(
+                        saved.as_deref(),
+                        Some(payload.as_bytes()),
+                        "round {round}: the write said it kept the document at {kept}, and those bytes \
+                         are not there"
+                    );
+                }
+            }
             // Either the document is at the target under the bytes of a writer that said so, or the
             // round that took the target away named the stage it kept.
             match std::fs::read(&target) {
