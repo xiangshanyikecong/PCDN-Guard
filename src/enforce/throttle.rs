@@ -22,6 +22,11 @@ use crate::collect::procs;
 /// here it fails outright.
 const CONTROL: u32 = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
 
+/// The class [`set`] leaves on a throttled process, as the number a record and a live read are compared
+/// with. Public because a caller that has lost its row has to ask whether the IDLE standing on the
+/// process is the one this tool wrote, and a second call to `set` is not how to find out.
+pub const IDLE_CLASS: u32 = IDLE_PRIORITY_CLASS.0;
+
 fn open(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> anyhow::Result<HANDLE> {
     let h = unsafe { OpenProcess(rights, false, pid) }
         .map_err(|e| anyhow::anyhow!("OpenProcess({pid}): {e}"))?;

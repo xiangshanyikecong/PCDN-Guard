@@ -994,14 +994,31 @@ fn throttle_floor(
         Some(i) if !stale => (i.name.clone(), i.image.clone()),
         _ => {
             let image = procs::image_path(pid).unwrap_or_default();
-            let name = std::path::Path::new(&image)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("<pid {pid}>"));
-            (name, image)
+            match std::path::Path::new(&image).file_name() {
+                Some(n) => (n.to_string_lossy().into_owned(), image),
+                // A path the OS will not name is not evidence that the process is unprotected, and
+                // `<pid N>` cannot match a path rule. Where the table still attests to this number,
+                // judge by what it recorded: guessing the other way would idle a conferencing helper
+                // whose image query fails, and the row can only ever make the write more cautious.
+                None => match table.get(&pid) {
+                    Some(i) => (i.name.clone(), i.image.clone()),
+                    None => (format!("<pid {pid}>"), image),
+                },
+            }
         }
     };
     cfg.leave_alone_reason(&name, &image).map(|why| (why, name))
+}
+
+/// Whether the process standing on a name-selected number is still the one the name matched.
+///
+/// `--name` selects processes, not numbers: a client that exits and hands its pid to a helper would
+/// otherwise take the idle class the operator asked for against the client, under a name it never
+/// answered to. A number that cannot be stamped answers `true` — nothing can show it changed hands, and
+/// the write refuses an unstamped instance on its own grounds, which name the real reason instead of
+/// guessing here about which process the operator meant.
+fn name_instance_stands(born: u64, live: u64) -> bool {
+    born == 0 || live == 0 || born == live
 }
 
 fn throttle_cmd(
@@ -1012,12 +1029,19 @@ fn throttle_cmd(
 ) -> anyhow::Result<()> {
     let table = procs::snapshot();
     let mut pids: Vec<u32> = Vec::new();
+    // Which instance each name-selected number stood for when the name was expanded, and the name that
+    // selected it. `--name` is a promise about a process, not about the number it happens to hold: a
+    // client that exits and hands its pid to a helper would otherwise take the idle class the operator
+    // asked for against the client. An explicit `--pid` makes no such promise, so it stays a bare number
+    // and is anchored only by the stamp the ledger writes with it.
+    let mut named: HashMap<u32, (u64, String)> = HashMap::new();
     if let Some(p) = pid {
         pids.push(p);
     }
     if let Some(n) = name {
         for info in table.values().filter(|i| name_answers(&i.name, &n)) {
             pids.push(info.pid);
+            named.insert(info.pid, (info.created, n.clone()));
         }
     }
     if pids.is_empty() {
@@ -1150,6 +1174,22 @@ fn throttle_cmd(
         // class on its own handle, so this stamp is what the ledger records and nothing here trusts
         // the table for the write.
         let live = enforce::throttle::target(*p);
+        // The name was expanded against the snapshot above; this is the process the write would reach.
+        // When the two disagree the thing the operator named is gone, and the limit belongs to nothing:
+        // a pid number is recycled, and idling whatever took it is a change nobody asked for. The next
+        // expansion of the same name finds the live instance under its own number.
+        if let Some((born, n)) = named.get(p) {
+            if !name_instance_stands(*born, live.created) {
+                let pid = *p;
+                let why = t!(
+                    "展开 {n} 时的那个进程已经不在了，pid {pid} 现在是另一个进程，未限流",
+                    "the {n} this name matched is gone and pid {pid} answers to a different process now, so nothing was written"
+                );
+                eprintln!("[throttle] {why}");
+                errs.push(why);
+                continue;
+            }
+        }
         // The policy floors answer for this direction only: a release is never held to them.
         if let Some(cfg) = cfg.as_ref() {
             if let Some((why, name)) = throttle_floor(cfg, &table, *p, live.created) {
@@ -1195,7 +1235,6 @@ fn throttle_cmd(
             }
             guard::Soften::Refused { write, undo } => {
                 let pid = *p;
-                eprintln!("[throttle] pid {pid}: {write}");
                 let detail = match undo {
                     Some(re) => {
                         let why = t!(
@@ -1206,6 +1245,10 @@ fn throttle_cmd(
                     }
                     None => write,
                 };
+                // Printed in full, not just the write: a row this run left on the ledger is the reason
+                // the next `--off` may refuse, and an operator who only saw the first half has no idea
+                // the file is holding a record nobody is throttling.
+                eprintln!("[throttle] pid {pid}: {detail}");
                 errs.push(format!("pid {pid}: {detail}"));
             }
             guard::Soften::Restored { write, undo } => {
@@ -1245,12 +1288,54 @@ fn throttle_cmd(
             } => {
                 let pid = *p;
                 let why = t!(
-                    "撤销记录未能写入，且优先级无法恢复",
-                    "the undo record could not be written and the priority could not be restored"
+                    "撤销记录未能写入，且优先级无法确认恢复",
+                    "the undo record could not be written and its restoration could not be confirmed"
                 );
-                eprintln!("[throttle] pid {pid}: {why} — {restore}");
-                errs.push(format!("pid {pid}: {why} ({restore})"));
+                // `restore` describes the write that failed, not where the process ended: `set` also
+                // refuses when the class came back and only the power hint would not clear. Say which
+                // of the two the pid is in, from the process itself.
+                let cur = enforce::throttle::priority(pid);
+                let state = match cur {
+                    Some(v) if v == settled.priority => {
+                        let back = pri_name(v);
+                        t!(
+                            "优先级已回到 {back}，只剩节能节流未清除",
+                            "its class is back at {back}, so only the power throttle is left"
+                        )
+                    }
+                    Some(v) => {
+                        let at = pri_name(v);
+                        t!("优先级仍停在 {at}", "its class is still {at}")
+                    }
+                    None => t!("优先级已读不到", "its class no longer reads back"),
+                };
+                eprintln!("[throttle] pid {pid}: {why} — {restore}（{state}）");
+                errs.push(format!("pid {pid}: {why} ({restore}; {state})"));
+                // `settled` is the row to write back, which names the class the record saved rather than
+                // the IDLE this call put on the process. Reading the other one back makes a process whose
+                // class came back look throttled, and points `recovery_hint` at a class to restore that
+                // the process is already free of.
                 owed.push((settled, restore));
+                record_err = Some(note_record_err(record_err, why));
+            }
+            // Nothing on disk names this throttle any more, and the ledger refused to take the record
+            // back: no release can find the class, so it has to be printed for a hand restore. The pid
+            // still joins the retry below — a row that lands between now and then turns this into an
+            // ordinary `throttle --off`, and the per-pid note says which of the two it became.
+            guard::Soften::Untracked { row, restore } => {
+                let pid = *p;
+                let why = t!(
+                    "撤销记录已不在账本上，补记也未能写入",
+                    "its record is off the ledger and the replacement could not be written"
+                );
+                let want = format!("{} (0x{:04x})", pri_name(row.priority), row.priority);
+                let detail = t!(
+                    "进程仍停在 IDLE，请手动恢复为 {want}",
+                    "the process is still at IDLE; restore it by hand to {want}"
+                );
+                eprintln!("[throttle] pid {pid}: {why} — {restore}；{detail}");
+                errs.push(format!("pid {pid}: {why} ({restore}; {detail})"));
+                owed.push((row, restore));
                 record_err = Some(note_record_err(record_err, why));
             }
         }
@@ -1374,7 +1459,21 @@ fn throttle_cmd(
                         "its row is on the ledger, so `throttle --off --pid {pid}` finishes it"
                     )
                 }
-                Row::Absent => t!("账本已无记录", "no row is left on the ledger"),
+                Row::Absent => {
+                    // Whether the class is back decides which lever reaches this pid: a row-less pid
+                    // still at IDLE has to be put back by hand, while one whose class came back owes
+                    // only the power hint — and the batch summary cannot say that for a mixed set, so
+                    // the command is named here, per pid.
+                    let pid = t.pid;
+                    if *back {
+                        t!(
+                            "账本已无记录，用 `throttle --off --pid {pid} --force-power` 清除节能节流",
+                            "no row is left on the ledger, so `throttle --off --pid {pid} --force-power` clears the power throttle"
+                        )
+                    } else {
+                        t!("账本已无记录", "no row is left on the ledger")
+                    }
+                }
                 Row::Unreadable => t!(
                     "账本未能读到，记录是否在账未知",
                     "the ledger could not be read"
@@ -1396,9 +1495,12 @@ fn throttle_cmd(
             "their rows are recorded again, so re-run `throttle --off` to finish the release"
         )
     } else if gone < owed_n {
+        // A mixed batch, so the sentence cannot name one command: some rows are on the ledger, some are
+        // gone with the class still on them, and some are gone with only the power hint left. Each pid
+        // above carries its own instruction; this says so rather than pointing the whole batch at one.
         ts!(
-            "上面注明了哪些仍留有记录，那些可重跑 `throttle --off`；注明已无记录又仍停在 IDLE 的，请立即手动恢复优先级",
-            "the notes above say which rows survived — those finish with `throttle --off`; any marked as holding no row and still sitting at IDLE needs its class restored by hand now"
+            "上面按进程注明了各自的下一步：仍留有记录的，重跑 `throttle --off --pid <N>`；注明已无记录又仍停在 IDLE 的，请立即手动恢复优先级；已回到原值的，用 `throttle --off --pid <N> --force-power` 清除节能节流",
+            "the notes above give each pid its own next step: a row that survived finishes with `throttle --off --pid <N>`; one marked as holding no row and still sitting at IDLE needs its class restored by hand now; one already back at its own class takes `throttle --off --pid <N> --force-power`"
         )
     } else if back_n == owed_n {
         // Not one class is left to put back, so a sentence about restoring classes by hand points at
@@ -2520,9 +2622,9 @@ fn hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        age_of_secs, blockable_config, keep_match, names_addr, pinnable, rank_target,
-        recorded_pins, recovery_hint, release_rows, same_endpoint, split_pins, throttle_floor,
-        throttle_row_owed,
+        age_of_secs, blockable_config, keep_match, name_instance_stands, names_addr, pinnable,
+        rank_target, recorded_pins, recovery_hint, release_rows, same_endpoint, split_pins,
+        throttle_floor, throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -2785,10 +2887,25 @@ mod tests {
         );
         assert_eq!(throttle_floor(&cfg, &table, 12, 1), None);
         assert_eq!(throttle_floor(&cfg, &table, u32::MAX, 0), None);
-        // The snapshot row says `svchost.exe`, and the handle says a different instance stood there.
-        // Judging the floor off the table would refuse the write for a program that is not running —
-        // or, worse, let a stranger that took the number through when the dead row named nothing.
-        // The live read is what decides, and an unopenable number clears.
+        // Reuse with the live name readable: the process on the handle decides. Judging the floor off
+        // the table here would refuse a write for a program that is not running any more — or, worse,
+        // let a stranger that took the number through when the dead row named nothing.
+        let me = std::process::id();
+        table.insert(
+            me,
+            crate::collect::procs::ProcInfo {
+                pid: me,
+                name: "svchost.exe".to_string(),
+                image: r"C:\Windows\System32\svchost.exe".to_string(),
+                created: 1,
+            },
+        );
+        assert_eq!(throttle_floor(&cfg, &table, me, 7), None);
+        // A stamped instance whose image will not read back has no name to match at all: `<pid N>`
+        // clears every path rule, so the floor would drop silently for a conferencing helper that
+        // refuses the query. The identity the table recorded for that number is the only one left, and
+        // honouring it can only ever refuse a write. For a number with nothing behind it the write is
+        // stopped by its own stamp check, so the extra refusal costs nothing.
         table.insert(
             999_999,
             crate::collect::procs::ProcInfo {
@@ -2798,13 +2915,29 @@ mod tests {
                 created: 1,
             },
         );
-        assert_eq!(throttle_floor(&cfg, &table, 999_999, 7), None);
-        // A number whose instance cannot be stamped is not evidence that the row is stale, and the
-        // protective answer is the table's.
+        assert_eq!(
+            throttle_floor(&cfg, &table, 999_999, 7),
+            Some(("system process", "svchost.exe".into()))
+        );
+        // A number whose instance cannot be stamped is not evidence that the row is stale either, and
+        // the protective answer is the table's.
         assert_eq!(
             throttle_floor(&cfg, &table, 999_999, 0),
             Some(("system process", "svchost.exe".into()))
         );
+    }
+
+    /// A name selects processes, not the numbers they happened to hold. When the instance the name
+    /// matched has exited and something else stands on that pid, the throttle the operator asked for
+    /// belongs to nobody: the write would idle a program no name was given for. A side of the
+    /// comparison that cannot be stamped proves nothing about a change of hands — and the write refuses
+    /// an unstamped instance on its own grounds, which names the real reason for the refusal.
+    #[test]
+    fn a_name_answers_for_the_process_it_matched() {
+        assert!(name_instance_stands(7, 7));
+        assert!(!name_instance_stands(7, 8));
+        assert!(name_instance_stands(7, 0));
+        assert!(name_instance_stands(0, 9));
     }
 
     /// One number, two instances: the ledger keeps a row per throttled process, so a pid that was
