@@ -1706,9 +1706,13 @@ fn unblock_cmd(
         // and the retry of a release that lost its state write has its cleanup finished even though the
         // sweep found nothing left to delete.
         let mut stale: Option<String> = None;
+        let mut left_rows = 0usize;
         match guard::retire_endpoint(&guard, a, port) {
             Ok(0) => {}
-            Ok(left) => println!("state: {left} row(s) still recorded for {a}"),
+            Ok(left) => {
+                left_rows = left;
+                println!("state: {left} row(s) still recorded for {a}");
+            }
             Err(e) => {
                 let why = e.to_string();
                 println!("state: {why} — endpoint rows for {a} may still be recorded");
@@ -1748,6 +1752,16 @@ fn unblock_cmd(
             anyhow::bail!(t!(
                 "{addr} 已解除 {n} 条过滤器，但端点记录未能清理：{why}",
                 "{addr} lost {n} filter(s) but its endpoint rows could not be pruned: {why}"
+            ))
+        }
+        // A port-less release asked for the address to be open, and the retire only keeps a row the
+        // engine still holds a filter for — or one whose conditions could not be read back to prove
+        // otherwise. `--port` is excluded: it leaves the whole-address rows standing on purpose.
+        if port.is_none() && left_rows > 0 {
+            let addr = a.to_string();
+            anyhow::bail!(t!(
+                "{addr} 仍留有 {left_rows} 条端点记录，其过滤器未能确认已清除",
+                "{addr} still has {left_rows} endpoint row(s) whose filters are not proven gone"
             ))
         }
         return Ok(());
