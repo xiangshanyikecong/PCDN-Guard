@@ -223,9 +223,9 @@ fn carry_credit(carried: u64, nic_up_bytes: u64) -> Option<u64> {
 /// unbounded error bar rather than a zero one.
 ///
 /// `now` is the adapter table this window read and `prior` the one the last window read. Eligibility
-/// is judged on both: an adapter that carried traffic and then went down inside the window still
-/// moved bytes that never touched the counter being read, and its final `OperStatus` says nothing
-/// about the traffic that came before it.
+/// is judged on both, and on the gap between them: an adapter that carried traffic and then went down
+/// inside the window still moved bytes that never touched the counter being read, and one the last
+/// window never listed has no reading for the part of the window before it appeared.
 fn other_uplink_bytes(
     now: &[nic::Iface],
     prior: &[nic::Iface],
@@ -251,13 +251,20 @@ fn other_uplink_bytes(
     Some(sum)
 }
 
-/// Whether this adapter could have carried the window's traffic: up at the end of it, or up at the
-/// start. A link that dropped mid-window is not a link that was idle for the whole of it.
+/// Whether this adapter could have carried the window's traffic: up at the end of it, up at the
+/// start, or new enough that neither end is known. A link that dropped mid-window is not a link that
+/// was idle for the whole of it, and a link the previous window never saw is only known to be down at
+/// the moment this one read the table — its earlier half has no reading behind it at all.
 fn carried_traffic(i: &nic::Iface, prior: &[nic::Iface]) -> bool {
-    i.counts_as_uplink()
-        || prior
-            .iter()
-            .any(|p| p.index == i.index && p.counts_as_uplink())
+    // A mirrored binding, a tunnel and loopback move nothing the read adapter did not already count,
+    // so no amount of churn in their OperStatus makes them somewhere else for this window's bytes.
+    let shaped = !i.is_filter_binding() && !i.is_tunnel() && !i.is_loopback();
+    shaped
+        && (i.counts_as_uplink()
+            || prior
+                .iter()
+                .any(|p| p.index == i.index && p.counts_as_uplink())
+            || !prior.iter().any(|p| p.index == i.index))
 }
 
 /// What this window may report as unattributed upload, plus whether its uplink counter may be divided
@@ -773,24 +780,26 @@ mod tests {
             down,
         ];
         let up: HashMap<u32, u64> = ifaces.iter().map(|i| (i.index, i.out_octets)).collect();
-        let fresh: Vec<nic::Iface> = Vec::new();
+        // The same table one window earlier, so nothing here is disqualified for being unmeasurable
+        // rather than for being unable to carry.
+        let prior = ifaces.clone();
         assert_eq!(
-            other_uplink_bytes(&ifaces, &fresh, &up, Some(7)),
+            other_uplink_bytes(&ifaces, &prior, &up, Some(7)),
             Some(4_000)
         );
         assert_eq!(
-            other_uplink_bytes(&ifaces, &fresh, &up, Some(8)),
+            other_uplink_bytes(&ifaces, &prior, &up, Some(8)),
             Some(5_000)
         );
         // Nothing selected yet: every adapter that could carry is still "somewhere else".
-        assert_eq!(other_uplink_bytes(&ifaces, &fresh, &up, None), Some(9_000));
+        assert_eq!(other_uplink_bytes(&ifaces, &prior, &up, None), Some(9_000));
         // An adapter with no counter row is not an idle one: it may have come up between the two
         // snapshots, and this window has no bound at all on what it moved.
         let quiet: HashMap<u32, u64> = [(7u32, 5_000u64)].into();
-        assert_eq!(other_uplink_bytes(&ifaces, &fresh, &quiet, Some(7)), None);
+        assert_eq!(other_uplink_bytes(&ifaces, &prior, &quiet, Some(7)), None);
         // A row of zero is the measured answer, and it is a bounded one.
         let idle: HashMap<u32, u64> = [(7u32, 5_000u64), (8u32, 0u64)].into();
-        assert_eq!(other_uplink_bytes(&ifaces, &fresh, &idle, Some(7)), Some(0));
+        assert_eq!(other_uplink_bytes(&ifaces, &prior, &idle, Some(7)), Some(0));
     }
 
     /// An adapter is somewhere-else for the whole window, not only for the moment the snapshot was read.
@@ -799,13 +808,13 @@ mod tests {
         let now = vec![iface(7, "eth0", 5_000), down_iface(12, "eth2", 8_000)];
         let prior = vec![iface(7, "eth0", 4_000), iface(12, "eth2", 0)];
         let delta: HashMap<u32, u64> = [(7u32, 1_000u64), (12, 8_000)].into();
-        // Read against a table that has no memory of the link, the downed adapter is invisible and the
-        // bar says the other adapters moved nothing, which hands the whole gap to the UDP estimate.
-        let fresh: Vec<nic::Iface> = Vec::new();
+        // Read against a table that never listed the link, there is no counter of theirs to subtract:
+        // the bar is unknown, not zero, and an unknown bar bounds nothing.
+        let blind: HashMap<u32, u64> = [(7u32, 1_000u64)].into();
         assert_eq!(
-            other_uplink_bytes(&now, &fresh, &delta, Some(7)),
-            Some(0),
-            "a snapshot alone cannot tell a dead link from an idle one"
+            other_uplink_bytes(&now, &[iface(7, "eth0", 4_000)], &blind, Some(7)),
+            None,
+            "a link the previous window never saw is not a link that was idle"
         );
         // With the previous window's table it is the same counter read that says 8 kB left that way.
         assert_eq!(
