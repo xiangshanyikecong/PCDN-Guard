@@ -1023,10 +1023,12 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
 
             ui.add_space(12.0);
             let w = ui.available_width();
-            // The residual lines borrow the card's own title. The legend groups by name, so a series
-            // drawn in pieces still reads as the one figure the card is about.
+            // The residual line is named for what it is, not for the card. The legend groups by name,
+            // so a series drawn in pieces still reads as the one figure, and the row a checkbox toggles
+            // says which figure it turns off rather than repeating the heading above it.
             let title = t!("上行总量与可归因量", "uplink against what we can attribute");
-            card(ui, p, &title, w, |ui| plot(ui, p, &hist, &title));
+            let residual = t!("未归因", "unattributed");
+            card(ui, p, &title, w, |ui| plot(ui, p, &hist, &residual));
 
             ui.add_space(12.0);
             let gap = 12.0;
@@ -1285,6 +1287,17 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>, name: &str) {
             );
             // One line per measured run, all under the same name: the legend groups by name, so a
             // break in the series costs a segment rather than an extra legend row.
+            //
+            // A window in which nothing bounded its residual still gets an item, and through `add`
+            // rather than `line`: the latter drops an empty series, and the legend rebuilds its hidden
+            // set from the items a frame shows — so a series that vanishes while hidden comes back
+            // switched on when it next has a point, undoing the choice the operator made.
+            if gap.is_empty() {
+                pl.add(
+                    Line::new(name, PlotPoints::new(Vec::<[f64; 2]>::new()))
+                        .stroke(Stroke::new(1.2, p.caution)),
+                );
+            }
             for g in gap {
                 pl.line(Line::new(&g.name, g.points).stroke(Stroke::new(1.2, p.caution)));
             }
