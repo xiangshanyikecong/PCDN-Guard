@@ -408,7 +408,15 @@ fn write_back_with(
             "写入 hosts 需要 Administrators 组成员权限",
             "hosts needs the Administrators group"
         );
-        let tail = failure_tail(out);
+        // A backup is a route back only if it still says what the live file said before this edit:
+        // one left by an earlier run is a different document, and restoring it would be a second edit
+        // reported as a recovery. So the promise is checked against `before` and only made when it
+        // holds; the staging slot is named either way, because that copy this call made itself.
+        let bak = backup_path(path);
+        let backup_holds = before
+            .as_deref()
+            .is_some_and(|b| std::fs::read(&bak).map(|x| x == b).unwrap_or(false));
+        let tail = failure_tail(out, &stage, backup_holds);
         // The two halves of the failed path get reported apart too: nothing landed, but a bit
         // that stays off is a second hole the operator has to close, not a detail of the first.
         let bit = if bit_back {
@@ -462,13 +470,29 @@ fn outcome(landed: bool, keep: bool, intact: bool) -> Outcome {
 
 /// The tail a failed publish deserves. `Live` never reaches this: it is reported as a success with a
 /// warning, not as a refusal with a description of a file nobody changed.
-fn failure_tail(out: Outcome) -> String {
+///
+/// `Unconfirmed` is the case the operator cannot re-derive, so it names both copies that exist. The
+/// staging slot holds the bytes this run proposed, and it survives precisely because nothing else may
+/// hold them; the `.pcdn-guard.bak` sidecar is a route back *only* when it matches what was read off
+/// the live file before the edit, because a backup left by an earlier run is a different document and
+/// restoring it is a second edit dressed up as a recovery.
+fn failure_tail(out: Outcome, stage: &Path, backup_holds: bool) -> String {
     match out {
         Outcome::Untouched => t!("；文件未被改动", "; the live file was not touched"),
-        Outcome::Unconfirmed => t!(
-            "；原内容未能确认，请用同目录的 .pcdn-guard.bak 备份恢复",
-            "; its previous contents could NOT be confirmed, recover them from the .pcdn-guard.bak copy in the same directory"
-        ),
+        Outcome::Unconfirmed => {
+            let shown = stage.display();
+            if backup_holds {
+                t!(
+                    "；原内容未能确认，同目录 .pcdn-guard.bak 与改动前读到的内容一致，可用它恢复；本次建议的内容留在 {shown}，请勿删除",
+                    "; its previous contents could NOT be confirmed. The .pcdn-guard.bak copy in the same directory matches the bytes read before the edit, so restoring from it is safe; the bytes this run proposed are kept at {shown} — do not delete it"
+                )
+            } else {
+                t!(
+                    "；原内容未能确认，且同目录 .pcdn-guard.bak 无法核对为改动前的内容，不要用它恢复；本次建议的内容留在 {shown}，请勿删除",
+                    "; its previous contents could NOT be confirmed, and the .pcdn-guard.bak copy in the same directory cannot be matched to the bytes read before the edit, so do not restore from it; the bytes this run proposed are kept at {shown} — do not delete it"
+                )
+            }
+        }
         Outcome::Live => String::new(),
     }
 }
@@ -1267,19 +1291,36 @@ mod tests {
             Outcome::Unconfirmed,
             "a publish that did not land still left the target holding something else"
         );
-        let untouched = failure_tail(Outcome::Untouched);
-        let unconfirmed = failure_tail(Outcome::Unconfirmed);
-        assert_ne!(untouched, unconfirmed, "two failure kinds, one sentence");
+        let untouched = failure_tail(Outcome::Untouched, Path::new("x.stage"), false);
+        let checked = failure_tail(Outcome::Unconfirmed, Path::new("hosts.stage"), true);
+        let unchecked = failure_tail(Outcome::Unconfirmed, Path::new("hosts.stage"), false);
+        assert_ne!(untouched, checked, "two failure kinds, one sentence");
+        assert_ne!(
+            checked, unchecked,
+            "a verified backup is not the same promise as an unknown one"
+        );
         assert!(
             untouched.contains("未被改动") || untouched.contains("not touched"),
             "the untouched report reads: {untouched}"
         );
         assert!(
-            unconfirmed.contains("未能确认") || unconfirmed.contains("could NOT"),
-            "the unconfirmed report reads: {unconfirmed}"
+            checked.contains("未能确认") || checked.contains("could NOT"),
+            "the unconfirmed report reads: {checked}"
+        );
+        // The whole point of the two shapes: the slot is this run's own copy and always named, while
+        // the backup is offered as a route back only when it was actually matched to the old bytes.
+        for tail in [&checked, &unchecked] {
+            assert!(
+                tail.contains("hosts.stage"),
+                "the copy this run proposed is not named: {tail}"
+            );
+        }
+        assert!(
+            !(unchecked.contains("可用它恢复") || unchecked.contains("restoring from it is safe")),
+            "an unverified backup is still being recommended: {unchecked}"
         );
         assert!(
-            failure_tail(Outcome::Live).is_empty(),
+            failure_tail(Outcome::Live, Path::new("x.stage"), true).is_empty(),
             "a landed edit has no refusal to describe"
         );
     }

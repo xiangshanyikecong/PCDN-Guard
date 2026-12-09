@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use windows::Win32::Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME,
+    HANDLE,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -87,23 +90,46 @@ fn describe(pid: u32) -> (String, u64) {
     (image, created)
 }
 
+/// Longest path one query can answer, in UTF-16 characters including the NUL. The extended-length
+/// namespace allows 32 767, and a path that long is a normal thing to see on a build farm.
+const IMAGE_CHARS: usize = 32_767;
+
+/// Whether a failed query was a size question rather than a refusal: only the first is worth asking
+/// again with a bigger buffer. Both spellings of it are in the wild — the documentation answers
+/// `ERROR_MORE_DATA`, and a one-character buffer on this build answers `ERROR_INSUFFICIENT_BUFFER` —
+/// while a denial or an unknown pid is neither, and stays unreadable.
+fn buffer_too_short(e: &windows::core::Error) -> bool {
+    is_win32(e, ERROR_MORE_DATA.0) || is_win32(e, ERROR_INSUFFICIENT_BUFFER.0)
+}
+
 fn image_of(h: HANDLE) -> String {
     let mut buf = [0u16; 1024];
+    match query_image(h, &mut buf) {
+        Ok(s) => s,
+        // A truncated answer is no answer: the API writes nothing when the buffer is short, and an
+        // unreadable path reads as "not under a protected directory", which is how a manual throttle
+        // would come to idle a conferencing helper that happens to live on a long path. Only the size
+        // refusal is retried; a denial stays a denial at every buffer size.
+        Err(e) if buffer_too_short(&e) => {
+            query_image(h, &mut vec![0u16; IMAGE_CHARS]).unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    }
+}
+
+/// One `QueryFullProcessImageNameW` against `buf`. The error, not a thread-global, says whether the
+/// buffer was the problem: `GetLastError` is stale the moment anything else on this thread fails.
+fn query_image(h: HANDLE, buf: &mut [u16]) -> windows::core::Result<String> {
     let mut len = buf.len() as u32;
-    if unsafe {
+    unsafe {
         QueryFullProcessImageNameW(
             h,
             EXE_NAME_FORMAT,
             windows::core::PWSTR(buf.as_mut_ptr()),
             &mut len,
         )
-    }
-    .is_ok()
-    {
-        utf16_arr(&buf[..len as usize])
-    } else {
-        String::new()
-    }
+    }?;
+    Ok(utf16_arr(&buf[..len as usize]))
 }
 
 /// The creation stamp of a handle that is already open, in the same FILETIME packing as
@@ -253,5 +279,37 @@ mod tests {
         assert_eq!(file_name(""), None);
         assert_eq!(file_name("C:\\"), None);
         assert_eq!(file_name("xunlei.exe"), None);
+    }
+
+    /// A path longer than the first buffer must not read as "no image": the caller cannot tell a
+    /// refusal from a size complaint once the string is empty, and the guard's directory rules treat
+    /// an empty image as "not protected".
+    #[test]
+    fn a_short_image_buffer_is_refused_for_size_not_for_rights() {
+        let h =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, std::process::id()) }
+                .expect("a process can always query itself");
+        let full = image_of(h);
+        assert!(
+            !full.is_empty() && file_name(&full).is_some(),
+            "the runner names its own image: {full:?}"
+        );
+        // One character cannot hold a path, so this is the failure that `image_of` retries rather
+        // than reporting as unreadable.
+        let e = query_image(h, &mut [0u16; 1]).expect_err("a single character holds no path");
+        assert!(
+            buffer_too_short(&e),
+            "a short buffer must answer a size refusal, not a denial: {e}"
+        );
+        // And a real denial must not read as one: growing the buffer cannot make a protected process
+        // answer, and `image_of` would allocate 64 kB per query per process per window for nothing.
+        let denied = windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+            windows::Win32::Foundation::ERROR_ACCESS_DENIED.0,
+        ));
+        assert!(
+            !buffer_too_short(&denied),
+            "a refusal was retried as a size problem"
+        );
+        let _ = unsafe { CloseHandle(h) };
     }
 }

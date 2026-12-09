@@ -208,13 +208,15 @@ fn attribute(
 /// counted cannot be subtracted from it, and clamping one to the window's total asserts that the
 /// whole delta was TCP this window never measured: the residual comes out of the subtraction already
 /// at zero, which is the answer the check exists to find, and 125% of the wire is exactly the number
-/// the share test in `score` accepts. So an oversized carry leaves the residual unavailable.
-fn carry_credit(carried: u64, nic_up_bytes: u64) -> Option<u64> {
+/// the share test in `score` accepts. So an oversized carry leaves the residual unavailable. A window
+/// that never read this adapter's counter is the same failure at the other end: `None` there means
+/// there is no total to compare the carry against.
+fn carry_credit(carried: u64, nic_up_bytes: Option<u64>) -> Option<u64> {
     if carried == 0 {
         // Nothing to associate, so nothing can be mis-associated.
         return Some(0);
     }
-    (carried <= nic_up_bytes).then_some(carried)
+    (carried <= nic_up_bytes?).then_some(carried)
 }
 
 /// Upload this window counted on an adapter other than the one it is reading.
@@ -289,16 +291,21 @@ fn carried_traffic(i: &nic::Iface, prior: &[nic::Iface]) -> bool {
 ///
 /// The two answers are separate because a caller needs them separately. A zeroed residual from a void
 /// window and a genuinely quiet one look identical as a number, and the score reads both: one is a
-/// window with no UDP, the other is a window whose uplink is not a denominator.
+/// window with no UDP, the other is a window whose uplink is not a denominator. The same rule covers
+/// the missing end of the subtraction: `nic_up` is `None` when this window has no previous reading for
+/// the adapter it selected, and that is a void window too, not a quiet one.
 fn residual(
     credit: Option<u64>,
-    nic_up: f64,
+    nic_up: Option<f64>,
     tcp_up_total: f64,
     elsewhere_up: Option<f64>,
 ) -> Option<f64> {
-    // An aggregate that exceeds the wire leaves no gap to report, which is the same answer the
-    // separate 125% sanity test reaches by a longer route.
-    let gap = (nic_up - tcp_up_total).max(0.0);
+    // No counter, no gap: an adapter that arrived or was renamed mid-window has a rate in the display
+    // and no delta behind it, and subtracting host-wide TCP from that invented zero reports a measured
+    // quiet link. A delta of zero *is* a measurement, so `Some(0.0)` still answers below. An
+    // aggregate that exceeds the wire leaves no gap to report, which is the same answer the separate
+    // 125% sanity test reaches by a longer route.
+    let gap = (nic_up? - tcp_up_total).max(0.0);
     // A carry that does not fit the window says nothing about what the counter is made of.
     credit?;
     match elsewhere_up {
@@ -438,11 +445,12 @@ impl Sampler {
         // new filter binding changes which adapter is the uplink, and a stale index reports
         // zero uplink traffic forever while the counters keep moving elsewhere.
         self.uplink = nic::select_uplink(&ifaces, &up_delta);
-        let nic_up_bytes = self
-            .uplink
-            .and_then(|i| up_delta.get(&i).copied())
-            .unwrap_or(0);
-        let nic_up = nic_up_bytes as f64 / secs;
+        // `Option`, not zero-for-the-missing-case: an adapter this window has no previous reading for
+        // did not move nothing, it simply was not measured. The rate still reads as a quiet uplink,
+        // because that is the only number a display can show, but the residual refuses to subtract from
+        // it — see the `nic_up` argument of [`residual`].
+        let nic_up_bytes = self.uplink.and_then(|i| up_delta.get(&i).copied());
+        let nic_up = nic_up_bytes.unwrap_or(0) as f64 / secs;
         // Counted on an adapter this window is *not* reading. The subtraction below is host-wide TCP
         // against one counter, so this is how much of that TCP may not be in it. The previous table is
         // part of the question: an adapter that went down inside the window carried traffic that the
@@ -562,7 +570,12 @@ impl Sampler {
         }
 
         let other_up = other_up_bytes.map(|b| b as f64 / secs);
-        let unattributed = residual(credit, nic_up, tcp_up_total, other_up);
+        let unattributed = residual(
+            credit,
+            nic_up_bytes.map(|b| b as f64 / secs),
+            tcp_up_total,
+            other_up,
+        );
         // A void window apportions nothing. The number itself stays `None` in the snapshot: the rates
         // below are the split this window *can* name, and the residual is what it refused to bound.
         spread_residual(&mut stats, unattributed.unwrap_or(0.0));
@@ -723,14 +736,16 @@ mod tests {
     #[test]
     fn a_carry_that_does_not_fit_the_window_voids_its_residual() {
         // The carry fits: it is credited into the aggregate whole.
-        assert_eq!(carry_credit(6_000_000, 8_000_000), Some(6_000_000));
+        assert_eq!(carry_credit(6_000_000, Some(8_000_000)), Some(6_000_000));
         // Exactly the window's own traffic is still inside the window.
-        assert_eq!(carry_credit(8_000_000, 8_000_000), Some(8_000_000));
+        assert_eq!(carry_credit(8_000_000, Some(8_000_000)), Some(8_000_000));
         // Bigger than the window: the residual is unavailable, not capped at 125% of the wire.
-        assert_eq!(carry_credit(20_000_000, 3_000_000), None);
+        assert_eq!(carry_credit(20_000_000, Some(3_000_000)), None);
         // A window with no carry runs normally, whatever the counters did.
-        assert_eq!(carry_credit(0, 0), Some(0));
-        assert_eq!(carry_credit(0, 9_000_000), Some(0));
+        assert_eq!(carry_credit(0, Some(0)), Some(0));
+        assert_eq!(carry_credit(0, Some(9_000_000)), Some(0));
+        // A carry with no counter to sit inside cannot be proven to fit.
+        assert_eq!(carry_credit(1, None), None);
     }
 
     /// The UDP estimate is one adapter's delta minus the host's named TCP. Bytes that may have left
@@ -740,25 +755,33 @@ mod tests {
     #[test]
     fn a_residual_the_other_adapter_could_explain_is_no_evidence_at_all() {
         // 6 MB/s on the read adapter, 1 MB/s named TCP: the 5 MB/s gap stands on its own.
-        assert_eq!(residual(Some(0), 6e6, 1e6, Some(0.0)), Some(5e6));
+        assert_eq!(residual(Some(0), Some(6e6), 1e6, Some(0.0)), Some(5e6));
         // Background chatter elsewhere cannot relocate a gap of this size.
-        assert_eq!(residual(Some(0), 6e6, 1e6, Some(200e3)), Some(5e6));
+        assert_eq!(residual(Some(0), Some(6e6), 1e6, Some(200e3)), Some(5e6));
         // The reviewer's split: 6 MB/s on the read adapter is all unexplained, but the 5 MB/s of TCP
         // could have gone out through the *other* one, and then this window carried no UDP at all.
-        assert_eq!(residual(Some(0), 6e6, 5e6, Some(5e6)), None);
+        assert_eq!(residual(Some(0), Some(6e6), 5e6, Some(5e6)), None);
         // Past the point where the bar is the gap, the gap belongs to the other adapter's story.
-        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2.5e6)), None);
+        assert_eq!(residual(Some(0), Some(6e6), 4e6, Some(2.5e6)), None);
         // Exactly as large as the gap is still an answer this window may give.
-        assert_eq!(residual(Some(0), 6e6, 4e6, Some(2e6)), Some(2e6));
+        assert_eq!(residual(Some(0), Some(6e6), 4e6, Some(2e6)), Some(2e6));
         // A TCP total bigger than the wire leaves no gap, however quiet everywhere else was: that is a
         // measured zero, and the score's own 125% test is what refuses the denominator after it.
-        assert_eq!(residual(Some(0), 4e6, 9e6, Some(0.0)), Some(0.0));
+        assert_eq!(residual(Some(0), Some(4e6), 9e6, Some(0.0)), Some(0.0));
+        // A counter that read zero bytes is a measurement too, and a measured zero must not be
+        // reportable as a refusal: the two are the difference between a quiet link and a blind one.
+        assert_eq!(residual(Some(0), Some(0.0), 0.0, Some(0.0)), Some(0.0));
         // An unplaceable carry voids the subtraction whatever the traffic looked like.
-        assert_eq!(residual(None, 6e6, 1e6, Some(0.0)), None);
+        assert_eq!(residual(None, Some(6e6), 1e6, Some(0.0)), None);
         // An adapter this window has no counter for is the same void: a bar of unknown size bounds
         // nothing, and the gap is what a UDP cut would be decided from.
-        assert_eq!(residual(Some(0), 6e6, 1e6, None), None);
-        assert_eq!(residual(Some(0), 6e6, 0.0, None), None);
+        assert_eq!(residual(Some(0), Some(6e6), 1e6, None), None);
+        assert_eq!(residual(Some(0), Some(6e6), 0.0, None), None);
+        // And the primary counter itself: no previous reading means no delta to subtract from, so the
+        // window has no denominator. Substituting zero here would print a residual of zero and let the
+        // score treat the uplink as fully explained.
+        assert_eq!(residual(Some(0), None, 1e6, Some(0.0)), None);
+        assert_eq!(residual(Some(0), None, 0.0, Some(0.0)), None);
     }
 
     /// The doubt is only counted where it could actually have gone: a mirrored binding, a tunnel, an
@@ -831,10 +854,13 @@ mod tests {
         // And that bound is the one the judge needs: the gap here is 1 kB of a 4 kB TCP total, so an
         // 8 kB error bar from the fallen link reaches past it and the window stops being an answer.
         assert_eq!(
-            residual(Some(0), 5_000.0, 4_000.0, Some(0.0)),
+            residual(Some(0), Some(5_000.0), 4_000.0, Some(0.0)),
             Some(1_000.0)
         );
-        assert_eq!(residual(Some(0), 5_000.0, 4_000.0, Some(8_000.0)), None);
+        assert_eq!(
+            residual(Some(0), Some(5_000.0), 4_000.0, Some(8_000.0)),
+            None
+        );
     }
 
     /// An adapter that leaves the table while it is up takes the bound with it.
@@ -876,7 +902,7 @@ mod tests {
         // rather than subtracted inline — an inline copy re-derives the assertion instead of testing
         // the function the decision reads, which is how the old clamping bug stayed green.
         assert_eq!(
-            residual(Some(6_000_000), 8_000_000.0, total, Some(0.0)),
+            residual(Some(6_000_000), Some(8_000_000.0), total, Some(0.0)),
             Some(4_000_000.0)
         );
     }
