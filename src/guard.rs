@@ -2260,14 +2260,15 @@ pub(crate) fn release_retire(rows: &[throttle::Target]) -> (throttle::Release, a
     let wrote = with_state(|st| {
         let (owed, moved) = reconcile(st.throttled.as_slice(), rows);
         let mut out = throttle::release_all(&owed);
-        for t in moved {
-            out.failed.push((
-                t,
-                "its row on the ledger carries a newer application's claim".to_string(),
-            ));
+        for (t, why) in moved {
+            out.failed.push((t, why));
         }
         // The live readings belong here rather than in the caller: outside this hold they answer about a
-        // process that may change hands, or get re-throttled, between the question and the prune.
+        // process that may change hands, or get re-throttled, between the question and the prune. Their
+        // cost is the window this holds the sidecar open for — one handle per released pid, on top of the
+        // sweep itself — which is the price of retiring a row in the transaction that wrote it. A legacy
+        // file naming dozens of pids is where that shows, and a concurrent writer that loses its
+        // five-second deadline gets a refused ledger it can retry, not a record spent twice.
         let probe: Vec<(throttle::Target, procs::Stamp, Option<u32>)> = out
             .done
             .iter()
@@ -2284,7 +2285,8 @@ pub(crate) fn release_retire(rows: &[throttle::Target]) -> (throttle::Release, a
     }
 }
 
-/// Which of the rows a release was asked for it may act on, and which the ledger has moved on from.
+/// Which of the rows a release was asked for it may act on, and which it has to hand back refused —
+/// `(what to write, (the row, why it was skipped))`.
 ///
 /// A row the ledger still holds is answered by *the ledger's* copy: [`merge_record`] keeps the earliest
 /// class it can prove and unions the two acts' levers, so the file's row is the one that says what to put
@@ -2292,16 +2294,33 @@ pub(crate) fn release_retire(rows: &[throttle::Target]) -> (throttle::Release, a
 /// the obligation now, and its own release restores the class in the folded record. A row the file does
 /// not hold at all stays with the caller: it is the shape of a journal entry whose write refused, and the
 /// throttle it describes is real and has no other undo.
+///
+/// One ledger row answers for one release: an old file can hold two unstamped rows on one pid, and
+/// handing the first to both would restore that process twice and print the same pid in the released
+/// count twice over. The second is refused instead, which leaves its limit standing rather than
+/// reporting a debt as paid from a record somebody else already spent.
 fn reconcile(
     disk: &[throttle::Target],
     rows: &[throttle::Target],
-) -> (Vec<throttle::Target>, Vec<throttle::Target>) {
+) -> (Vec<throttle::Target>, Vec<(throttle::Target, String)>) {
     let mut owed = Vec::with_capacity(rows.len());
     let mut moved = Vec::new();
+    let mut spent = vec![false; disk.len()];
     for r in rows {
-        match disk.iter().find(|x| x.same_claim(r)) {
-            Some(d) if d.claim == 0 || r.claim == 0 || d.claim == r.claim => owed.push(*d),
-            Some(_) => moved.push(*r),
+        let hit = disk.iter().enumerate().find(|(_, x)| x.same_claim(r));
+        match hit {
+            Some((i, d)) if !spent[i] && (d.claim == 0 || r.claim == 0 || d.claim == r.claim) => {
+                spent[i] = true;
+                owed.push(*d)
+            }
+            Some((i, _)) if spent[i] => moved.push((
+                *r,
+                "another row in this sweep was answered from that record".to_string(),
+            )),
+            Some(_) => moved.push((
+                *r,
+                "its row on the ledger carries a newer application's claim".to_string(),
+            )),
             None => owed.push(*r),
         }
     }
@@ -4622,9 +4641,26 @@ mod tests {
             "a moved claim was released from the stale row"
         );
         assert_eq!(
-            moved,
+            moved.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
             vec![ours],
             "the caller was never told which row it lost"
+        );
+        assert!(
+            moved[0].1.contains("newer application's claim"),
+            "the refusal lost the reason the row was skipped"
+        );
+
+        // Two caller rows answering to one instance: an old ledger holds unstamped rows nobody can tell
+        // apart, and answering both from the single record restores that process twice while printing
+        // the pid in the released count twice over.
+        let twin = throttle::Target { claim: 0xE, ..ours };
+        let legacy = throttle::Target { claim: 0, ..ours };
+        let (owed, moved) = reconcile(&[legacy], &[ours, twin]);
+        assert_eq!(owed, vec![legacy], "one record answered for two rows");
+        assert_eq!(
+            moved.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
+            vec![twin],
+            "the row left unanswered was not reported"
         );
 
         // The row the file does hold under this very claim goes out as the file's copy, not the
