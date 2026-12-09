@@ -408,15 +408,20 @@ fn write_back_with(
             "写入 hosts 需要 Administrators 组成员权限",
             "hosts needs the Administrators group"
         );
-        // A backup is a route back only if it still says what the live file said before this edit:
-        // one left by an earlier run is a different document, and restoring it would be a second edit
-        // reported as a recovery. So the promise is checked against `before` and only made when it
-        // holds; the staging slot is named either way, because that copy this call made itself.
+        // A backup is a *lead* only if it still says what the live file said before this edit: one left
+        // by an earlier run is a different document. And the staging slot is only worth naming while
+        // publication left it behind — the paths that kept nothing deleted it, and a message pointing
+        // at a removed file sends the operator looking for a copy that is not there.
         let bak = backup_path(path);
-        let backup_holds = before
+        let backup = if before
             .as_deref()
-            .is_some_and(|b| std::fs::read(&bak).map(|x| x == b).unwrap_or(false));
-        let tail = failure_tail(out, &stage, backup_holds);
+            .is_some_and(|b| std::fs::read(&bak).map(|x| x == b).unwrap_or(false))
+        {
+            Backup::Matches
+        } else {
+            Backup::Unknown
+        };
+        let tail = failure_tail(out, keep.then_some(stage.as_path()), backup);
         // The two halves of the failed path get reported apart too: nothing landed, but a bit
         // that stays off is a second hole the operator has to close, not a detail of the first.
         let bit = if bit_back {
@@ -468,29 +473,48 @@ fn outcome(landed: bool, keep: bool, intact: bool) -> Outcome {
     }
 }
 
+/// Whether the sidecar backup was matched against the bytes read before this edit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Backup {
+    Matches,
+    Unknown,
+}
+
 /// The tail a failed publish deserves. `Live` never reaches this: it is reported as a success with a
 /// warning, not as a refusal with a description of a file nobody changed.
 ///
-/// `Unconfirmed` is the case the operator cannot re-derive, so it names both copies that exist. The
-/// staging slot holds the bytes this run proposed, and it survives precisely because nothing else may
-/// hold them; the `.pcdn-guard.bak` sidecar is a route back *only* when it matches what was read off
-/// the live file before the edit, because a backup left by an earlier run is a different document and
-/// restoring it is a second edit dressed up as a recovery.
-fn failure_tail(out: Outcome, stage: &Path, backup_holds: bool) -> String {
+/// `Unconfirmed` is the case the operator cannot re-derive, so it names the copies that exist — the
+/// ones that exist. `stage` is `Some` only while the staging slot survived: publication deletes it on
+/// the paths that kept nothing, and pointing an operator at a removed file is a dead end. `backup`
+/// says whether the `.pcdn-guard.bak` sidecar was matched against the bytes this run read *before* the
+/// edit; a match is a verified *earlier* copy, never a safe restore, because an editor can have saved
+/// a new mapping after that read and the live file is the one place we cannot check it from here.
+fn failure_tail(out: Outcome, stage: Option<&Path>, backup: Backup) -> String {
     match out {
         Outcome::Untouched => t!("；文件未被改动", "; the live file was not touched"),
         Outcome::Unconfirmed => {
-            let shown = stage.display();
-            if backup_holds {
-                t!(
-                    "；原内容未能确认，同目录 .pcdn-guard.bak 与改动前读到的内容一致，可用它恢复；本次建议的内容留在 {shown}，请勿删除",
-                    "; its previous contents could NOT be confirmed. The .pcdn-guard.bak copy in the same directory matches the bytes read before the edit, so restoring from it is safe; the bytes this run proposed are kept at {shown} — do not delete it"
-                )
-            } else {
-                t!(
-                    "；原内容未能确认，且同目录 .pcdn-guard.bak 无法核对为改动前的内容，不要用它恢复；本次建议的内容留在 {shown}，请勿删除",
-                    "; its previous contents could NOT be confirmed, and the .pcdn-guard.bak copy in the same directory cannot be matched to the bytes read before the edit, so do not restore from it; the bytes this run proposed are kept at {shown} — do not delete it"
-                )
+            let kept = match stage {
+                Some(s) => {
+                    let shown = s.display();
+                    t!(
+                        "；本次建议的内容留在 {shown}，请勿删除",
+                        "; the bytes this run proposed are kept at {shown} — do not delete it"
+                    )
+                }
+                None => t!(
+                    "；本次建议的内容没有留下副本",
+                    "; no copy of what this run proposed was kept"
+                ),
+            };
+            match backup {
+                Backup::Matches => t!(
+                    "；原内容未能确认。同目录 .pcdn-guard.bak 与改动前读到的内容一致，是一份已核实的较早副本；但改动前读到之后 hosts 可能已被别的程序改写，先把它和现在的 hosts 比较再决定是否替换{kept}",
+                    "; its previous contents could NOT be confirmed. The .pcdn-guard.bak copy in the same directory matches the bytes read before the edit, so it is a verified earlier copy — but another program can have written hosts since that read, so compare it against the file as it stands before replacing anything{kept}"
+                ),
+                Backup::Unknown => t!(
+                    "；原内容未能确认，同目录 .pcdn-guard.bak 也未能核对为改动前的内容，不要直接拿它恢复；把现在的 hosts 与它逐行比较再决定要不要用{kept}",
+                    "; its previous contents could NOT be confirmed, and the .pcdn-guard.bak copy in the same directory could not be matched to the bytes read before the edit, so do not restore over the live file with it; read the current hosts and compare the two{kept}"
+                ),
             }
         }
         Outcome::Live => String::new(),
@@ -739,7 +763,7 @@ mod tests {
     use super::{
         apply, canonical, clear, commit, domains, edit_lock, failure_tail, is_ours_bytes,
         landed_report, locate, marker_at, outcome, remove, restore_bit, splice, strip, utf16,
-        valid, write_back_with, Conflict, Outcome, Written, BEGIN, END, SINK4,
+        valid, write_back_with, Backup, Conflict, Outcome, Written, BEGIN, END, SINK4,
     };
     use std::path::Path;
 
@@ -1291,9 +1315,24 @@ mod tests {
             Outcome::Unconfirmed,
             "a publish that did not land still left the target holding something else"
         );
-        let untouched = failure_tail(Outcome::Untouched, Path::new("x.stage"), false);
-        let checked = failure_tail(Outcome::Unconfirmed, Path::new("hosts.stage"), true);
-        let unchecked = failure_tail(Outcome::Unconfirmed, Path::new("hosts.stage"), false);
+        let untouched = failure_tail(
+            Outcome::Untouched,
+            Some(Path::new("x.stage")),
+            Backup::Matches,
+        );
+        let checked = failure_tail(
+            Outcome::Unconfirmed,
+            Some(Path::new("hosts.stage")),
+            Backup::Matches,
+        );
+        let unchecked = failure_tail(
+            Outcome::Unconfirmed,
+            Some(Path::new("hosts.stage")),
+            Backup::Unknown,
+        );
+        // The publication did not confirm, but it did retain nothing either: the slot was deleted on
+        // the way out, so naming it would send the operator to look for a file that is not there.
+        let lost = failure_tail(Outcome::Unconfirmed, None, Backup::Matches);
         assert_ne!(untouched, checked, "two failure kinds, one sentence");
         assert_ne!(
             checked, unchecked,
@@ -1307,8 +1346,8 @@ mod tests {
             checked.contains("未能确认") || checked.contains("could NOT"),
             "the unconfirmed report reads: {checked}"
         );
-        // The whole point of the two shapes: the slot is this run's own copy and always named, while
-        // the backup is offered as a route back only when it was actually matched to the old bytes.
+        // The slot is this run's own copy, so it is named whenever it still exists — and never when
+        // it does not, whatever the backup was matched against.
         for tail in [&checked, &unchecked] {
             assert!(
                 tail.contains("hosts.stage"),
@@ -1316,11 +1355,31 @@ mod tests {
             );
         }
         assert!(
-            !(unchecked.contains("可用它恢复") || unchecked.contains("restoring from it is safe")),
-            "an unverified backup is still being recommended: {unchecked}"
+            !lost.contains("hosts.stage"),
+            "a deleted staging slot was still named: {lost}"
         );
         assert!(
-            failure_tail(Outcome::Live, Path::new("x.stage"), true).is_empty(),
+            lost.contains("没有留下副本") || lost.contains("no copy"),
+            "the lost-slot report must say the proposal is gone: {lost}"
+        );
+        // Neither backup shape may promise that a restore is safe: a backup matched to bytes read
+        // earlier is only an *earlier* copy, and the live file can have moved since that read.
+        for tail in [&checked, &unchecked] {
+            assert!(
+                !(tail.contains("可用它恢复") || tail.contains("restoring from it is safe")),
+                "the report recommends a restore: {tail}"
+            );
+            assert!(
+                tail.contains("比较") || tail.contains("compare"),
+                "the report never tells the operator to check the live file: {tail}"
+            );
+        }
+        assert!(
+            unchecked.contains("不要直接") || unchecked.contains("do not restore"),
+            "an unverified backup is still being offered plain: {unchecked}"
+        );
+        assert!(
+            failure_tail(Outcome::Live, Some(Path::new("x.stage")), Backup::Matches).is_empty(),
             "a landed edit has no refusal to describe"
         );
     }
