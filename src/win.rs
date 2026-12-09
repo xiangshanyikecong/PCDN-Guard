@@ -26,6 +26,28 @@ pub fn human_mbps(bytes_per_sec: f64) -> String {
     format!("{:.1} Mbps", bytes_per_sec * 8.0 / 1e6)
 }
 
+/// A rate for an operator's line, or the phrase that says there was no rate to read.
+///
+/// Zero is a measurement: a window whose counter answered and moved nothing really reported an idle
+/// link. A window that never read the counter has no rate at all, and printing `0 B/s` for it is the
+/// one report an operator reads as a clean bill of health — the number is the least informative thing
+/// this field can be asked for. One wording for every rate a window refused to report, so a table that
+/// mixes measured and unmeasured rows stays readable.
+pub fn human_rate_opt(bytes_per_sec: Option<f64>) -> String {
+    match bytes_per_sec {
+        Some(v) => human_rate(v),
+        None => ts!("无法测量", "not measurable").to_string(),
+    }
+}
+
+/// [`human_rate_opt`] in the Mbps spelling, for the reports that quote a link speed.
+pub fn human_mbps_opt(bytes_per_sec: Option<f64>) -> String {
+    match bytes_per_sec {
+        Some(v) => human_mbps(v),
+        None => ts!("无法测量", "not measurable").to_string(),
+    }
+}
+
 /// Columns a character takes in a console: the East Asian Wide and Fullwidth ranges are two, and
 /// everything else — including the Ambiguous range, which a Chinese `conhost` renders wide — is
 /// one. Adapter aliases ("以太网"), folder names under `C:\用户\…` and the localized labels this

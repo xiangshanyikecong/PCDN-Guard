@@ -25,7 +25,7 @@ use enforce::hosts;
 use i18n::Lang;
 use rules::{Kind, Registry};
 use score::{Action, Judge, Mode, Verdict};
-use win::{human_mbps, human_rate, pad};
+use win::{human_mbps, human_mbps_opt, human_rate, human_rate_opt, pad};
 
 #[derive(Parser)]
 #[command(
@@ -435,10 +435,7 @@ fn registry(path: Option<PathBuf>) -> std::sync::Arc<Registry> {
 /// remainder, and printing `0 B/s` for it is the one report an operator reads as a clean bill of
 /// health — the number is the least informative thing this field can be asked for.
 fn human_residual(unattributed: Option<f64>) -> String {
-    match unattributed {
-        Some(v) => human_rate(v),
-        None => t!("无法测量", "not measurable"),
-    }
+    human_rate_opt(unattributed)
 }
 
 fn top_cmd(
@@ -468,8 +465,8 @@ fn top_cmd(
             "\n[{}] uplink {} · up {} ({}) · down {} · tcp-attributed {} · unattributed {}",
             n,
             snap.uplink,
-            human_rate(snap.nic_up),
-            human_mbps(snap.nic_up),
+            human_rate_opt(snap.nic_up_rate()),
+            human_mbps_opt(snap.nic_up_rate()),
             human_rate(snap.nic_down),
             human_rate(snap.tcp_up_total),
             residual,
@@ -1071,7 +1068,6 @@ fn throttle_cmd(
         .transpose()?;
     let (recorded, _) = guard::load_state();
     let mut done: Vec<enforce::throttle::Target> = Vec::new();
-    let mut released: Vec<enforce::throttle::Target> = Vec::new();
     let mut ok = 0usize;
     // What the per-pid sequence in `guard::soften` left behind: `restored` counts the pids whose class
     // came back because its row could not be finalised, `owed` the ones still at IDLE with an
@@ -1098,7 +1094,12 @@ fn throttle_cmd(
             // for the process standing on the number now. Releasing only the first reported
             // "released 1/1" and exited clean while the live process stayed at IDLE.
             let (rows, recorded_row) = release_rows(&recorded, *p, procs::created(*p));
-            let mut rel = guard::release_held(&rows);
+            let (mut rel, ledger) = guard::release_retire(&rows);
+            if let Err(e) = ledger {
+                // The restores landed on the processes; only the paperwork behind them did not, so the
+                // rows survive and a later run can pay them again rather than lose them.
+                eprintln!("[state] {e}");
+            }
             if !rel.clean() {
                 // The one release a ledger needs no part in. The sweep above refuses a record with
                 // no saved class — correctly, since restoring means naming the class to restore — and
@@ -1134,11 +1135,34 @@ fn throttle_cmd(
                     if !recorded_row {
                         let (pid, ask) = (t.pid, t.pid);
                         if !aimed {
-                            println!(
-                                "  pid {pid}: {}",
+                            // Whether the override can reach this pid at all is a question about the
+                            // process, not the row: a row that recorded no class describes a process
+                            // found at IDLE, and `clear_power_only` refuses to clear a hint from one that
+                            // is still there — it has no original class to fall back to. Naming the flag
+                            // anyway sends the operator to a command whose only answer is that it wrote
+                            // nothing.
+                            let at = enforce::throttle::priority(pid);
+                            let lever = if power_override_reaches(at) {
                                 t!(
-                                    "账本里没有这个进程的记录，无法判断节能节流是不是本工具设的；未写入。确认归属后用 `throttle --off --pid {ask} --force-power`",
-                                    "no ledger row names this process, so nothing here can prove this tool set its power throttle; nothing was written. After checking, run `throttle --off --pid {ask} --force-power`"
+                                    "确认归属后用 `throttle --off --pid {ask} --force-power`",
+                                    "after checking, run `throttle --off --pid {ask} --force-power`"
+                                )
+                            } else if at.is_some() {
+                                t!(
+                                    "它仍停在 IDLE，而 `throttle --off --pid {ask} --force-power` 会拒绝这样的进程：先把优先级手工设回它本来该有的值",
+                                    "it is still at IDLE, which `throttle --off --pid {ask} --force-power` refuses, so give it back a real class by hand first"
+                                )
+                            } else {
+                                t!(
+                                    "它的优先级已读不到，先确认进程还在再决定用哪条命令",
+                                    "its class no longer reads back, so check that the process is still there before choosing a command"
+                                )
+                            };
+                            println!(
+                                "  pid {pid}: {}{lever}",
+                                t!(
+                                    "账本里没有这个进程的记录，无法判断节能节流是不是本工具设的；未写入。",
+                                    "no ledger row names this process, so nothing here can prove this tool set its power throttle; nothing was written. "
                                 )
                             );
                             let why = t!(
@@ -1174,7 +1198,6 @@ fn throttle_cmd(
             }
             if rel.clean() {
                 ok += 1;
-                released.extend(rel.done);
             } else {
                 for (row, e) in &rel.failed {
                     eprintln!("[throttle] pid {}: {e}", row.pid);
@@ -1298,21 +1321,40 @@ fn throttle_cmd(
             // class. Counting it as throttled would report an undo this run no longer owns.
             guard::Soften::Released(why) => {
                 let pid = *p;
+                // Two answers reach this arm now, and the second is the reason the row was refused
+                // rather than written back: the class came home, or the instance did not. Either way the
+                // ledger checked the process and found no restore owed, which is not the same report as
+                // "your throttle is in force and recorded".
                 let detail = t!(
-                    "写入后撤销记录已被别的释放用掉，它的优先级已回到原值",
-                    "a release spent its undo record after the write, so its class is back where it started"
+                    "写入后撤销记录已被别的释放用掉，账本核对后确认它已不再欠一次恢复",
+                    "a release spent its undo record after the write, and the ledger finds this instance owes no restore"
                 );
                 eprintln!("[throttle] pid {pid}: {detail} ({why})");
                 errs.push(format!("pid {pid}: {detail}"));
             }
             guard::Soften::Stranded {
-                settled, restore, ..
+                settled,
+                restore,
+                recorded,
+                ..
             } => {
                 let pid = *p;
-                let why = t!(
-                    "撤销记录未能写入，且优先级无法确认恢复",
-                    "the undo record could not be written and its restoration could not be confirmed"
-                );
+                // Two different sentences about the same stranded write. Where the ledger was read and
+                // refused the new copy, its old row is known to stand and a release can be offered;
+                // where it could not be read at all, nothing this call knows says the row is still
+                // there, and an operator told to spend an undone record runs a release that finds
+                // nothing.
+                let why = if recorded {
+                    t!(
+                        "撤销记录未能写入，且优先级无法确认恢复",
+                        "the undo record could not be written and its restoration could not be confirmed"
+                    )
+                } else {
+                    t!(
+                        "撤销记录未能写入，而账本读不出它是否还在",
+                        "the undo record could not be written and the ledger cannot say whether it stands"
+                    )
+                };
                 // `restore` describes the write that failed, not where the process ended: `set` also
                 // refuses when the class came back and only the power hint would not clear. Say which
                 // of the two the pid is in, from the process itself.
@@ -1382,12 +1424,15 @@ fn throttle_cmd(
         }
     }
     // Where each unfinished pid's row stands once the retry has run, so the sentence below can tell the
-    // operator which lever reaches it. `None` from the retry is the answer "the ledger says no row",
-    // an error is "the ledger could not be read", and only the first of those justifies a hand-write.
+    // operator which lever reaches it. Four answers, and only one of them is a free pass: `Recorded`
+    // means the row is back and a later `--off` finishes it, `Absent` means the ledger read the file and
+    // found no row for this claim, `Spent` means it read the *process* and found the limit already
+    // lifted, and `Unreadable` means the file never opened, which proves nothing about either.
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Row {
         Recorded,
         Absent,
+        Spent,
         Unreadable,
     }
     let mut row_state: Vec<Row> = vec![Row::Unreadable; owed.len()];
@@ -1402,22 +1447,31 @@ fn throttle_cmd(
         // pid with the update-only path is what left it reporting no row on disk forever.
         for (slot, (row, _, unrecorded)) in row_state.iter_mut().zip(owed.iter()) {
             let one = std::slice::from_ref(row);
-            let again: anyhow::Result<bool> = if *unrecorded {
-                guard::recover_throttled(one).map(|rows| !rows.is_empty())
+            let again: anyhow::Result<Row> = if *unrecorded {
+                // The refused append is its own answer: the ledger holds no row because it checked that
+                // none is owed, which is not the same claim as a row it simply could not find.
+                guard::recover_throttled(one).map(|mut rows| match rows.pop() {
+                    Some(Some(_)) => Row::Recorded,
+                    Some(None) => Row::Spent,
+                    None => Row::Absent,
+                })
             } else {
-                guard::finalise_throttled(one).map(|rows| rows.first().is_some_and(|r| r.is_some()))
+                guard::finalise_throttled(one).map(|rows| {
+                    if rows.first().is_some_and(|r| r.is_some()) {
+                        Row::Recorded
+                    } else {
+                        Row::Absent
+                    }
+                })
             };
             match again {
                 // A row that answers for this instance is one a release can find again, which is all
                 // the operator needs to finish it: whether this run wrote it or an older journal did is
                 // not their question.
-                Ok(true) => *slot = Row::Recorded,
-                Ok(false) => *slot = Row::Absent,
+                Ok(r) => *slot = r,
                 Err(re) => eprintln!("[state] {re}"),
             }
         }
-    } else if let Err(e) = guard::forget_throttled(&released) {
-        eprintln!("[state] {e}");
     }
     println!(
         "{} {ok}/{} pid(s): {}",
@@ -1481,16 +1535,37 @@ fn throttle_cmd(
     // that put the class back and could not clear the power hint leaves the pid running at its own
     // priority, and telling the operator to restore that class by hand sends them to the wrong lever
     // — or to the task manager for a process that is already fine. So read the class back.
+    let now: Vec<Option<u32>> = owed
+        .iter()
+        .map(|(t, _, _)| enforce::throttle::priority(t.pid))
+        .collect();
     let back: Vec<bool> = owed
         .iter()
-        .map(|(t, _, _)| enforce::throttle::priority(t.pid) == Some(t.priority))
+        .zip(&now)
+        .map(|((t, _, _), n)| *n == Some(t.priority))
         .collect();
     let detail = owed
         .iter()
         .zip(&back)
+        .zip(&now)
         .zip(&row_state)
-        .map(|(((t, r, _), back), row)| {
-            let left = if *back {
+        .map(|((((t, r, _), back), now), row)| {
+            // A refused append is a different reading of the process from the other three: the ledger
+            // looked and found nothing to undo, so the sentence has to say which of the two answers it
+            // got rather than repeat "still at IDLE" for a pid that is not under a limit, or worse, for
+            // a number somebody else is standing on.
+            let left = if *row == Row::Spent {
+                if *back {
+                    ts!("限速已解除", "the limit is already off")
+                } else if now.is_none() {
+                    ts!("进程已不在，限速随它一起消失", "the process is gone and its limit with it")
+                } else {
+                    ts!(
+                        "这个进程号已换了进程，旧实例上的限速已无从恢复",
+                        "the pid answers to a different process now, so the limit on the old instance is gone with it"
+                    )
+                }
+            } else if *back {
                 ts!("仅剩节能节流未清除", "only the power throttle is still set")
             } else {
                 ts!("优先级仍停在 IDLE", "the class is still IDLE")
@@ -1512,10 +1587,18 @@ fn throttle_cmd(
                     // only the power hint — and the batch summary cannot say that for a mixed set, so
                     // the command is named here, per pid.
                     let pid = t.pid;
-                    if *back {
+                    if power_override_names(t.priority, *now) {
                         t!(
                             "账本已无记录，用 `throttle --off --pid {pid} --force-power` 清除节能节流",
                             "no row is left on the ledger, so `throttle --off --pid {pid} --force-power` clears the power throttle"
+                        )
+                    } else if *back {
+                        // Its class reads back exactly as the row saved it, and the row saved IDLE: the
+                        // shape of a process this call found already idling. The override refuses it, so
+                        // the only note that helps says which lever has to move by hand.
+                        t!(
+                            "账本已无记录，而它记的原值就是 IDLE，`throttle --off --pid {pid} --force-power` 会拒绝这样的进程，请先把优先级手工设回真实值",
+                            "no row is left on the ledger and the class it saved was IDLE itself, so `throttle --off --pid {pid} --force-power` refuses this pid — give it a real class by hand first"
                         )
                     } else {
                         t!("账本已无记录", "no row is left on the ledger")
@@ -1525,6 +1608,10 @@ fn throttle_cmd(
                     "账本未能读到，记录是否在账未知",
                     "the ledger could not be read"
                 ),
+                // The refusal is the whole answer: there is no row to retry against and no lever on the
+                // process to lift, so naming a command here would send the operator to write something
+                // that needs no writing.
+                Row::Spent => t!("无需再操作", "nothing is left to do"),
             };
             format!("{r} [{}] — {left}，{lever}", recovery_hint(t))
         })
@@ -1535,18 +1622,41 @@ fn throttle_cmd(
     // about whether these throttles have an undo on it, and `--force-power` is a claim about exactly
     // that, so a batch containing one cannot be pointed at the flag.
     let blind = row_state.iter().filter(|r| **r == Row::Unreadable).count();
-    // A pid owes nothing but the power hint once its class is provably back *and* its row is provably
-    // gone. Neither half is enough alone: a row the ledger holds reaches both levers with one ordinary
-    // `--off`, and an unreadable file has proved neither side.
-    let hint = back
+    // Pids the ledger proved are no longer under the limit. They are out of the batch's next step: a
+    // summary that counts them alongside the ones needing a hand restore tells the operator to change a
+    // priority that is already back.
+    let spent = row_state.iter().filter(|r| **r == Row::Spent).count();
+    let need = owed_n - spent;
+    let spent_clause = if spent == 0 {
+        String::new()
+    } else {
+        t!(
+            "；另有 {spent} 个经账本核对确认限速已解除",
+            "; {spent} more the ledger checked and found already released"
+        )
+    };
+    // A pid owes nothing but the power hint once the override can actually be run against it: the class
+    // provably back, provably not IDLE, and its row provably gone. No half is enough alone — a row the
+    // ledger holds reaches both levers with one ordinary `--off`, an unreadable file proves neither
+    // side, and a process still sitting at IDLE gets refused by the flag, so counting it here would have
+    // the summary recommend a command the per-pid note says cannot run.
+    let hint = owed
         .iter()
+        .zip(&now)
         .zip(&row_state)
-        .filter(|(b, row)| **b && matches!(**row, Row::Absent))
+        .filter(|(((t, _, _), n), row)| {
+            power_override_names(t.priority, **n) && matches!(**row, Row::Absent)
+        })
         .count();
     // A row that made it back onto the ledger is a release a later run can finish; one that did not
     // is recoverable only by hand. Both claims are checked per pid rather than inferred from the
     // write error, which describes the attempt and not the state of the file.
-    let next = if rec == owed_n {
+    let next = if need == 0 {
+        ts!(
+            "它们经账本逐条核对，限速均已解除，无需再恢复",
+            "the ledger checked each one and every limit is already off, so nothing is left to restore"
+        )
+    } else if rec == need {
         ts!(
             "记录已重新写入，可重跑 `throttle --off` 继续恢复",
             "their rows are recorded again, so re-run `throttle --off` to finish the release"
@@ -1556,23 +1666,23 @@ fn throttle_cmd(
             "上面按进程注明了各自的下一步；注明账本未能读到的那些，先确认 state.json 可读，再决定用哪条命令",
             "the notes above give each pid its own next step; for the ones marked as an unreadable ledger, check that state.json can be read before choosing a command"
         )
-    } else if hint == owed_n {
+    } else if hint == need {
         // Not one class is left to put back and not one row is left on the ledger, so the only lever
         // still moving is the power-throttle request. The flag is named because the ledger no longer
         // proves this tool made it, which is the operator's call to make, not ours. Run it while the
         // process is still the one being described: a pid that changes hands in between is a write
         // aimed at a stranger, and the age the command prints is what shows it.
         ts!(
-            "它们的优先级已回到原值，且账本确已无记录，用 `throttle --off --pid <N> --force-power` 清除节能节流（故需显式确认）",
-            "their priority classes are back and the ledger holds no row for them, so `throttle --off --pid <N> --force-power` clears the power throttle (hence the explicit flag)"
+            "它们的优先级已回到非 IDLE 的原值，且账本确已无记录，用 `throttle --off --pid <N> --force-power` 清除节能节流（故需显式确认；仍停在 IDLE 的进程会被它拒绝）",
+            "their priority classes are back to a non-IDLE value and the ledger holds no row for them, so `throttle --off --pid <N> --force-power` clears the power throttle (hence the explicit flag; a process still at IDLE is refused by it)"
         )
     } else if hint > 0 {
         // A mixed batch, so the sentence cannot name one command: some rows are on the ledger, some are
         // gone with the class still on them, and some are confirmed gone with only the power hint left.
         // Each pid above carries its own instruction; this says so rather than pointing the batch at one.
         ts!(
-            "上面按进程注明了各自的下一步：仍留有记录的，重跑 `throttle --off --pid <N>`；注明已无记录又仍停在 IDLE 的，请立即手动恢复优先级；注明账本确无记录且已回到原值的，用 `throttle --off --pid <N> --force-power` 清除节能节流",
-            "the notes above give each pid its own next step: a row that survived finishes with `throttle --off --pid <N>`; one marked as holding no row and still sitting at IDLE needs its class restored by hand now; one marked back at its own class with no row on the ledger takes `throttle --off --pid <N> --force-power`"
+            "上面按进程注明了各自的下一步：仍留有记录的，重跑 `throttle --off --pid <N>`；注明已无记录又仍停在 IDLE 的，请立即手动恢复优先级；注明账本确无记录且优先级已回到非 IDLE 的原值的，用 `throttle --off --pid <N> --force-power` 清除节能节流（仍停在 IDLE 的进程会被它拒绝）",
+            "the notes above give each pid its own next step: a row that survived finishes with `throttle --off --pid <N>`; one marked as holding no row and still sitting at IDLE needs its class restored by hand now; one marked back at a non-IDLE class of its own with no row on the ledger takes `throttle --off --pid <N> --force-power` (the override refuses a process still at IDLE)"
         )
     } else if rec > 0 {
         ts!(
@@ -1586,8 +1696,8 @@ fn throttle_cmd(
         )
     };
     Err(anyhow::anyhow!(t!(
-        "{e} — 已回滚，但有 {owed_n} 个进程未完全恢复：{detail}；{next}",
-        "{e} — rollback left {owed_n} pid(s) unfinished: {detail}; {next}"
+        "{e} — 已回滚，但有 {need} 个进程未完全恢复{spent_clause}：{detail}；{next}",
+        "{e} — rollback left {need} pid(s) unfinished{spent_clause}: {detail}; {next}"
     )))
 }
 
@@ -1600,6 +1710,24 @@ fn note_record_err(prev: Option<String>, e: String) -> String {
         None => e,
         Some(p) => format!("{p}; {e}"),
     }
+}
+
+/// Whether `--force-power` has anything to do to a process whose class reads back as `current`.
+///
+/// The override clears a power-throttle request only from a process it can *show* is free of IDLE: a
+/// class still sitting at IDLE has no original for the release to name, and `clear_power_only` writes
+/// nothing there. So a pid whose row recorded no class — the shape of a process found idling — cannot
+/// be pointed at the flag from the ledger alone, and neither can one whose class stopped reading back.
+fn power_override_reaches(current: Option<u32>) -> bool {
+    current.is_some_and(|v| v != enforce::throttle::IDLE_CLASS)
+}
+
+/// Whether [`throttle_cmd`]'s batch note may name the override for a row that saved `saved` and a
+/// process now reading `current`. Both halves are needed: the class has to be provably back (a pid
+/// still at IDLE owes a hand restore, not a hint clear), and the value it came back to must not itself
+/// be IDLE — which is what a row journaling an already-idling process records.
+fn power_override_names(saved: u32, current: Option<u32>) -> bool {
+    current == Some(saved) && power_override_reaches(current)
 }
 
 /// What it takes to undo a throttle without the ledger: the pid and the class it had before we
@@ -1813,7 +1941,13 @@ fn unblock_all_cmd() -> anyhow::Result<()> {
         }
     }
     let (pids, blocked) = guard::load_state();
-    let rel = guard::release_held(&pids);
+    let (rel, ledger) = guard::release_retire(&pids);
+    if let Err(e) = ledger {
+        // Restored processes whose rows the file could not be told about. The rows survive, and the
+        // prune below is a second attempt at the same claim-aware retirement, so this is reported
+        // rather than counted as unfinished work: a write that fails again lands in `owed` there.
+        out.push(format!("state: {e}"));
+    }
     let failed: Vec<enforce::throttle::Target> = rel.failed.iter().map(|(t, _)| *t).collect();
     out.push(format!("released {} throttled process(es)", rel.done.len()));
     for (row, e) in rel.failed.iter().take(3) {
@@ -2288,7 +2422,9 @@ struct StatusReport {
     etw: &'static str,
     etw_error: Option<String>,
     procs_moving_bytes: usize,
-    uplink_mbps: f64,
+    /// `null` when the sample had no previous reading for the primary adapter: no uplink, not a zero
+    /// one. A dashboard that graphs this would otherwise draw an idle link out of a missing counter.
+    uplink_mbps: Option<f64>,
     attributed_mbps: f64,
     /// `null` when the window could not bound its own residual — a void subtraction, not a quiet
     /// line. Zero here would be read by a support script as "nothing unexplained".
@@ -2354,13 +2490,17 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let mut etw = "unavailable";
     let mut etw_error: Option<String> = None;
     let mut moving = 0usize;
-    let (mut nic_up, mut tcp_up, mut unattr) = (0.0f64, 0.0f64, None::<f64>);
+    // `Option` for the same reason `unattributed_mbps` is one: a window that never read the primary
+    // adapter's counter has no uplink figure to report, and `0.0` in a support report reads as an idle
+    // line.
+    let (mut nic_up, mut tcp_up, mut unattr) = (None::<f64>, 0.0f64, None::<f64>);
     match Sampler::start() {
         Ok(mut s) => {
             let snap = s.sample(2.0);
             etw = "ok";
             moving = snap.procs.len();
-            (nic_up, tcp_up, unattr) = (snap.nic_up, snap.tcp_up_total, snap.unattributed_up);
+            (nic_up, tcp_up, unattr) =
+                (snap.nic_up_rate(), snap.tcp_up_total, snap.unattributed_up);
         }
         Err(e) => etw_error = Some(e.to_string()),
     }
@@ -2423,7 +2563,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 etw,
                 etw_error,
                 procs_moving_bytes: moving,
-                uplink_mbps: nic_up * 8.0 / 1e6,
+                uplink_mbps: nic_up.map(|v| v * 8.0 / 1e6),
                 attributed_mbps: tcp_up * 8.0 / 1e6,
                 unattributed_mbps: unattr.map(|u| u * 8.0 / 1e6),
                 rules: reg.rules.len(),
@@ -2490,7 +2630,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     match etw {
         "ok" => println!(
             "etw tcp attribution: ok ({moving} processes moved bytes in 2.0s, uplink {})",
-            human_mbps(nic_up)
+            human_mbps_opt(nic_up)
         ),
         _ => println!(
             "etw tcp attribution: unavailable — {}",
@@ -2684,8 +2824,8 @@ fn hex(b: &[u8]) -> String {
 mod tests {
     use super::{
         age_of_secs, blockable_config, keep_match, name_instance_stands, names_addr, pinnable,
-        rank_target, recorded_pins, recovery_hint, release_rows, same_endpoint, split_pins,
-        throttle_floor, throttle_row_owed,
+        power_override_names, power_override_reaches, rank_target, recorded_pins, recovery_hint,
+        release_rows, same_endpoint, split_pins, throttle_floor, throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -2909,6 +3049,42 @@ mod tests {
             "a row whose own release succeeded must not be kept by its sibling's failure"
         );
         assert!(throttle_row_owed(&stuck, &cleared, &one_failed));
+    }
+
+    /// `--force-power` clears a power request only from a process it can show is free of IDLE, so every
+    /// note that names the flag has to be gated by the same reading the command applies. The shape that
+    /// used to slip through: a row that journaled an *already idling* process, whose saved class is IDLE
+    /// and reads back as IDLE — "the class is provably back" and yet the override refuses it, so the
+    /// operator runs a command whose only answer is that nothing was written.
+    #[test]
+    fn the_power_override_is_only_named_for_a_process_it_would_accept() {
+        use crate::enforce::throttle::IDLE_CLASS;
+        // NORMAL_PRIORITY_CLASS, and not a number that happens to be one: the first draft of this
+        // test used 0x40 and passed the two negative assertions by comparing IDLE with itself.
+        let normal = 0x0000_0020;
+        assert_ne!(normal, IDLE_CLASS);
+        assert!(power_override_reaches(Some(normal)));
+        assert!(
+            !power_override_reaches(Some(IDLE_CLASS)),
+            "a process still at IDLE was offered the override"
+        );
+        assert!(
+            !power_override_reaches(None),
+            "a class that cannot be read was vouched for"
+        );
+        assert!(power_override_names(normal, Some(normal)));
+        assert!(
+            !power_override_names(IDLE_CLASS, Some(IDLE_CLASS)),
+            "a row that saved IDLE was pointed at the flag"
+        );
+        assert!(
+            !power_override_names(normal, Some(IDLE_CLASS)),
+            "a class still on the process is a hand restore, not a hint clear"
+        );
+        assert!(
+            !power_override_names(normal, None),
+            "an unreadable class proves nothing about either lever"
+        );
     }
 
     /// The floor `block --image` holds is this command's floor too: `--name svchost` is a fan-out

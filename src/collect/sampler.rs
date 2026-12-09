@@ -52,6 +52,11 @@ pub struct Snapshot {
     pub secs: f64,
     pub uplink: String,
     pub nic_up: f64,
+    /// Whether `nic_up` is a delta this window actually measured. A primary adapter with no previous
+    /// reading — one that just appeared, was renumbered, or whose counters the window could not read
+    /// — leaves `nic_up` at zero, and a display that prints it says "the uplink is idle" about a link
+    /// that was never sampled. Report it apart from a measured zero.
+    pub nic_up_measured: bool,
     pub nic_down: f64,
     pub tcp_up_total: f64,
     /// TCP bytes moved by a pid this window could not be tied to one process instance, including
@@ -86,6 +91,14 @@ impl Snapshot {
     /// state a bound and deny it in the next field.
     pub fn uplink_ok(&self) -> bool {
         self.unattributed_up.is_some()
+    }
+
+    /// The primary uplink rate as a claim about the wire: `None` when the counter was not read this
+    /// window, so a renderer shows an unavailable figure instead of the idle link that `nic_up`
+    /// defaults to. Kept separate from [`Self::uplink_ok`], which is about the *other* adapters being
+    /// sizeable — a window can bound its residual and still have no baseline for the primary.
+    pub fn nic_up_rate(&self) -> Option<f64> {
+        self.nic_up_measured.then_some(self.nic_up)
     }
 
     /// Whether this window has no usable TCP attribution.
@@ -607,6 +620,7 @@ impl Sampler {
             secs,
             uplink: uplink_name,
             nic_up,
+            nic_up_measured: nic_up_bytes.is_some(),
             nic_down,
             tcp_up_total,
             unproven_up,
@@ -1140,6 +1154,7 @@ mod tests {
             secs: 2.0,
             uplink: "2 Ethernet".into(),
             nic_up: 3_800_000.0,
+            nic_up_measured: true,
             nic_down: 0.0,
             tcp_up_total: 0.0,
             unproven_up: 0.0,

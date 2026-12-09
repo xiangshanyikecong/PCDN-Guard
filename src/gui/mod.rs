@@ -23,7 +23,7 @@ use crate::enforce::hosts;
 use crate::guard::{Engine, Kind, Panel as EnginePanel, ProcRow};
 use crate::i18n::{self, Lang};
 use crate::score::Mode;
-use crate::win::{human_rate, replace_atomic, trunc};
+use crate::win::{human_rate, human_rate_opt, replace_atomic, trunc};
 
 use theme::{action_color, glyph, level_color, palette, Palette};
 
@@ -91,7 +91,9 @@ struct Entry {
 #[derive(Clone, Copy)]
 struct Sample {
     t: f64,
-    up: f64,
+    /// The wire's uplink rate, or `None` when the primary adapter had no counter delta behind it. A
+    /// plotted zero there would be a measured idle link, which is the opposite of what happened.
+    up: Option<f64>,
     tcp: f64,
     /// The window's residual, or `None` when its adapter subtraction was void. A plotted zero would be
     /// a claim about traffic this collector could not see, so the series has no point there at all.
@@ -473,7 +475,7 @@ fn engine_loop(
         let panel = eng.panel();
         let sample = Sample {
             t: panel.t,
-            up: panel.nic_up,
+            up: panel.nic_up_rate(),
             tcp: panel.tcp_up_total,
             unattr: panel.unattributed_up,
         };
@@ -672,7 +674,7 @@ fn flush_lines(shared: &Arc<Mutex<Shared>>, eng: &mut Engine) {
 
 fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
     let mode = a.mode();
-    let up = a.panel.nic_up;
+    let up = a.panel.nic_up_rate();
     let (wfp, etw, dry) = (a.panel.wfp, a.panel.etw_ok, a.panel.dry);
     // Wrapped, not a bare horizontal row: the three mode buttons plus the status chips need more
     // than the 1000 px minimum window, and the chips were the first thing to fall off the edge.
@@ -715,10 +717,14 @@ fn header(ui: &mut Ui, p: &Palette, a: &mut App, fatal: bool) {
                 ));
             }
             ui.label(
-                RichText::new(format!("↑ {}", human_rate(up)))
+                RichText::new(format!("↑ {}", human_rate_opt(up)))
                     .size(16.0)
                     .strong()
-                    .color(if up > 8e6 { p.caution } else { p.accent }),
+                    .color(if up.unwrap_or(0.0) > 8e6 {
+                        p.caution
+                    } else {
+                        p.accent
+                    }),
             );
             chip(
                 ui,
@@ -941,14 +947,30 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
             let top = panel.rows.first();
             let interval = panel.interval;
             let moving = panel.rows.iter().filter(|r| r.up > 0.0).count();
+            // The wire figure once, so the card value and the caution colour cannot disagree about
+            // whether this window measured anything.
+            let wire = panel.nic_up_rate();
             let acting = panel.acted.len();
             let (cap, wins) = (panel.max_actions, panel.release_windows);
             let cards = vec![
                 Kpi {
                     title: t!("当前上行", "uplink now"),
-                    value: human_rate(panel.nic_up),
-                    sub: t!("每 {interval:.1} 秒一个窗口", "every {interval:.1}s window"),
-                    accent: p.accent,
+                    value: human_rate_opt(wire),
+                    sub: match (wire, panel.n) {
+                        (Some(_), _) => t!(
+                            "每 {interval:.1} 秒一个窗口",
+                            "every {interval:.1}s window"
+                        ),
+                        (None, 0) => t!(
+                            "还没有采到一个完整窗口",
+                            "no completed window has been measured yet"
+                        ),
+                        (None, _) => t!(
+                            "本窗口没有主网卡的计数基线，这不是静默",
+                            "this window had no baseline for the primary adapter, which is not an idle link"
+                        ),
+                    },
+                    accent: if wire.is_some() { p.accent } else { p.caution },
                 },
                 Kpi {
                     title: t!("已归因", "attributed"),
@@ -987,7 +1009,7 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
                         // An unbounded window is the case the operator cannot read off the number, so
                         // it gets the same colour as a large one rather than the calm grey of a zero.
                         None => p.caution,
-                        Some(u) if panel.nic_up > 1e6 && u > panel.nic_up * 0.5 => p.caution,
+                        Some(u) if wire.is_some_and(|d| d > 1e6 && u > d * 0.5) => p.caution,
                         Some(_) => p.text_secondary,
                     },
                 },
@@ -1201,18 +1223,22 @@ struct Segment {
     points: PlotPoints<'static>,
 }
 
-/// The residual series, in megabits, broken into runs of windows that were actually measured.
+/// One rate series, in megabits, broken into runs of windows that were actually measured.
 ///
-/// egui_plot joins whatever points it is handed, so dropping the unbounded windows out of one
+/// egui_plot joins whatever points it is handed, so dropping the unmeasured windows out of one
 /// continuous series draws a straight line across the hole: two windows that say nothing at all end up
-/// represented as a trend, and a residual that fell to a measured zero looks like a claim the collector
+/// represented as a trend, and a rate that fell to a measured zero looks like a claim the collector
 /// never made. Each uninterrupted run of `Some` becomes its own line instead, and the lines carry the
 /// same name — which the legend groups into one entry rather than one per break.
-fn gap_series(hist: &VecDeque<Sample>, name: &str) -> Vec<Segment> {
+fn broken_series(
+    hist: &VecDeque<Sample>,
+    name: &str,
+    mut measured: impl FnMut(&Sample) -> Option<f64>,
+) -> Vec<Segment> {
     let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut run: Vec<[f64; 2]> = Vec::new();
     for s in hist {
-        match s.unattr {
+        match measured(s) {
             Some(u) => run.push([s.t, u.max(0.0) * 8.0 / 1e6]),
             None if run.is_empty() => (),
             None => {
@@ -1242,11 +1268,15 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>, name: &str) {
     }
     // Megabits, because that is the unit the axis claims and the unit an ISP contract is quoted
     // in. The panel stores bytes/second, so the conversion belongs here and not in the label.
-    let up: PlotPoints = hist.iter().map(|s| [s.t, s.up * 8.0 / 1e6]).collect();
+    //
+    // The wire line is cut like the residual one: a window whose primary adapter had no previous
+    // reading did not carry zero, and drawing `0` there invents an idle link between two real ones.
+    let up_label = t!("网线上行", "uplink on the wire");
+    let up = broken_series(hist, &up_label, |s| s.up);
     let tcp: PlotPoints = hist.iter().map(|s| [s.t, s.tcp * 8.0 / 1e6]).collect();
     // A window that could not bound its residual contributes no point, and the line stops there: one
     // series drawn across the hole would turn two windows that measured nothing into a trend.
-    let gap = gap_series(hist, name);
+    let gap = broken_series(hist, name, |s| s.unattr);
     Plot::new("uplink")
         .height(180.0)
         .show_x(false)
@@ -1277,21 +1307,26 @@ fn plot(ui: &mut Ui, p: &Palette, hist: &VecDeque<Sample>, name: &str) {
             format!("{:.*}", decimals, mark.value)
         })
         .show(ui, |pl| {
-            pl.line(
-                Line::new(t!("网线上行", "uplink on the wire"), up)
-                    .stroke(Stroke::new(1.6, p.accent)),
-            );
+            // One line per measured run, all under the same name: the legend groups by name, so a
+            // break in the series costs a segment rather than an extra legend row.
+            //
+            // A window with no reading still gets an item, and through `add` rather than `line`: the
+            // latter drops an empty series, and the legend rebuilds its hidden set from the items a
+            // frame shows — so a series that vanishes while hidden comes back switched on when it next
+            // has a point, undoing the choice the operator made.
+            if up.is_empty() {
+                pl.add(
+                    Line::new(up_label.as_str(), PlotPoints::new(Vec::<[f64; 2]>::new()))
+                        .stroke(Stroke::new(1.6, p.accent)),
+                );
+            }
+            for g in up {
+                pl.line(Line::new(&g.name, g.points).stroke(Stroke::new(1.6, p.accent)));
+            }
             pl.line(
                 Line::new(t!("已归因到进程", "attributed to a pid"), tcp)
                     .stroke(Stroke::new(1.6, p.success)),
             );
-            // One line per measured run, all under the same name: the legend groups by name, so a
-            // break in the series costs a segment rather than an extra legend row.
-            //
-            // A window in which nothing bounded its residual still gets an item, and through `add`
-            // rather than `line`: the latter drops an empty series, and the legend rebuilds its hidden
-            // set from the items a frame shows — so a series that vanishes while hidden comes back
-            // switched on when it next has a point, undoing the choice the operator made.
             if gap.is_empty() {
                 pl.add(
                     Line::new(name, PlotPoints::new(Vec::<[f64; 2]>::new()))
@@ -2161,7 +2196,7 @@ fn toast(ctx: &egui::Context, p: &Palette, msg: String, kind: Kind) {
 #[cfg(test)]
 mod tests {
     use super::{
-        armed_matches, close_outcome, dry_idle_notice, dry_notice, endpoint_tokens, gap_series,
+        armed_matches, broken_series, close_outcome, dry_idle_notice, dry_notice, endpoint_tokens,
         lock, pending_mode, restore_all_hint, save_bounced, save_needs_confirm, write_config, App,
         Armed, Cmd, Refused, Sample, Segment, Shared, CONFIRM_TTL,
     };
@@ -2198,13 +2233,13 @@ mod tests {
     fn an_unmeasured_window_breaks_the_residual_line_rather_than_joining_it() {
         let sample = |t: f64, unattr: Option<f64>| Sample {
             t,
-            up: 10.0,
+            up: Some(10.0),
             tcp: 4.0,
             unattr,
         };
         let segs = |hist: &[Sample]| {
             let deq: VecDeque<Sample> = hist.iter().copied().collect();
-            gap_series(&deq, "未归因")
+            broken_series(&deq, "未归因", |s| s.unattr)
         };
 
         assert!(segs(&[]).is_empty(), "nothing collected draws nothing");
@@ -2244,6 +2279,53 @@ mod tests {
         // axis the card claims to start at zero.
         let over = segs(&[sample(1.0, Some(-5e6))]);
         assert_eq!(ys(&over[0]), vec![0.0]);
+    }
+
+    /// The same rule for the wire line: a window whose primary adapter had no previous reading moved
+    /// nothing that this collector can say so, and joining the neighbours across it draws an idle
+    /// link the machine never reported.
+    #[test]
+    fn a_window_without_an_uplink_baseline_has_no_point_on_the_wire_line() {
+        let sample = |t: f64, up: Option<f64>| Sample {
+            t,
+            up,
+            tcp: 4.0,
+            unattr: Some(0.0),
+        };
+        let wire = |hist: &[Sample]| {
+            let deq: VecDeque<Sample> = hist.iter().copied().collect();
+            broken_series(&deq, "网线上行", |s| s.up)
+        };
+        let ys = |s: &Segment| s.points.points().iter().map(|p| p.y).collect::<Vec<f64>>();
+
+        let full = wire(&[
+            sample(1.0, Some(2e6)),
+            sample(2.0, Some(0.0)),
+            sample(3.0, Some(1e6)),
+        ]);
+        assert_eq!(full.len(), 1, "a measured window was split for no reason");
+        assert_eq!(ys(&full[0]), vec![16.0, 0.0, 8.0]);
+
+        let holes = wire(&[
+            sample(1.0, Some(2e6)),
+            sample(2.0, None),
+            sample(3.0, Some(1e6)),
+        ]);
+        assert_eq!(
+            holes.iter().map(&ys).collect::<Vec<_>>(),
+            vec![vec![16.0], vec![8.0]],
+            "an unmeasured window was plotted as a zero, or the runs were merged across it"
+        );
+        assert!(
+            holes.iter().all(|h| h.name == "网线上行"),
+            "each break added its own legend row"
+        );
+        // Every window unmeasured leaves the series empty, and the plot still has to hand the legend
+        // an item: a line that disappears while hidden comes back switched on.
+        assert!(
+            wire(&[sample(1.0, None), sample(2.0, None)]).is_empty(),
+            "an absent baseline became a plotted zero"
+        );
     }
 
     /// The header keeps showing the mode a press asked for until the worker says it applied *that*
