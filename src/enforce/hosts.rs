@@ -267,7 +267,7 @@ fn edit_lock(file: &Path) -> anyhow::Result<crate::win::FileLock> {
 /// `File::create` truncates before it writes, so anything the operator saved between our read and
 /// our write is not merged but gone — and not loudly. Windows offers no compare-and-swap for a
 /// plain file, so this narrows the window from a whole command to two syscalls and refuses when the
-/// file moved inside it. (The swap itself cannot half-write the document: see [`write_once`].)
+/// file moved inside it. (The swap itself cannot half-write the document: see [`crate::win::publish_staged`].)
 fn recheck(file: &Path, text: &[u8]) -> anyhow::Result<()> {
     let now = std::fs::read(file).map_err(|e| read_err(file, e))?;
     if now == text {

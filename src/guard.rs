@@ -2415,7 +2415,7 @@ fn uncovered(pending: &throttle::Target, settled: &throttle::Target, why: &str) 
 ///
 /// The class is what can be asked of the process, and the answer has to weigh what a row costs. A hint
 /// this call landed is not by itself an obligation: a release that raised the class and retired its row
-/// cleared the hint on the way out, because [`throttle::set_as`] refuses to retire a row whose lever is
+/// cleared the hint on the way out, because [`throttle::set`] refuses to retire a row whose lever is
 /// still standing, and a row written back over that would claim a hint the process does not have. Such
 /// a row can never be released — the OS refuses a request with nothing to undo — so the ledger would go
 /// on calling the instance throttled and this run would stop applying anything to it.
