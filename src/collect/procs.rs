@@ -103,7 +103,18 @@ fn buffer_too_short(e: &windows::core::Error) -> bool {
 }
 
 fn image_of(h: HANDLE) -> String {
-    let mut buf = [0u16; 1024];
+    image_from(h, 1024)
+}
+
+/// The image path, from a first query sized `first` UTF-16 characters.
+///
+/// The size is a parameter so a test can start the retry deliberately: with the fixed 1024 buffer an
+/// ordinary `C:\...\xunlei.exe` answers on the first query and the retry branch never runs, so deleting
+/// it would keep every test green while a build-machine path — the extended-length namespace allows
+/// 32 767 characters — silently read as "no image", which the guard's directory rules take as "not
+/// protected".
+fn image_from(h: HANDLE, first: usize) -> String {
+    let mut buf = vec![0u16; first];
     match query_image(h, &mut buf) {
         Ok(s) => s,
         // A truncated answer is no answer: the API writes nothing when the buffer is short, and an
@@ -309,6 +320,14 @@ mod tests {
         assert!(
             !buffer_too_short(&denied),
             "a refusal was retried as a size problem"
+        );
+        // And the retry actually recovers the path rather than reporting nothing: a one-character
+        // first buffer cannot answer, so an `image_from` that lost its retry returns an empty string
+        // here and reads to the guard as a process with no image at all.
+        let starved = image_from(h, 1);
+        assert_eq!(
+            starved, full,
+            "a first buffer too short for any path left the image unread"
         );
         let _ = unsafe { CloseHandle(h) };
     }
