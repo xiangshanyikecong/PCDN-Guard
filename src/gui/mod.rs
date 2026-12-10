@@ -966,8 +966,8 @@ fn overview(ui: &mut Ui, p: &Palette, a: &mut App) {
                             "no completed window has been measured yet"
                         ),
                         (None, _) => t!(
-                            "本窗口没有主网卡的计数基线，这不是静默",
-                            "this window had no baseline for the primary adapter, which is not an idle link"
+                            "本窗口没有可用的上行计数读数，这不是静默",
+                            "this window had no usable uplink counter reading, which is not an idle link"
                         ),
                     },
                     accent: if wire.is_some() { p.accent } else { p.caution },

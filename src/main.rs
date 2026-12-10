@@ -1097,8 +1097,10 @@ fn throttle_cmd(
             let (mut rel, ledger) = guard::release_retire(&rows);
             if let Err(e) = ledger {
                 // The restores landed on the processes; only the paperwork behind them did not, so the
-                // rows survive and a later run can pay them again rather than lose them.
-                eprintln!("[state] {e}");
+                // rows survive and a later run can pay them again rather than lose them. Kept for the
+                // exit rather than printed: the batch did not reach the state the operator asked for,
+                // and a line that scrolled past is no use to a script reading the return code.
+                record_err = Some(note_record_err(record_err, e.to_string()));
             }
             if !rel.clean() {
                 // The one release a ledger needs no part in. The sweep above refuses a record with
@@ -1321,13 +1323,13 @@ fn throttle_cmd(
             // class. Counting it as throttled would report an undo this run no longer owns.
             guard::Soften::Released(why) => {
                 let pid = *p;
-                // Two answers reach this arm now, and the second is the reason the row was refused
-                // rather than written back: the class came home, or the instance did not. Either way the
-                // ledger checked the process and found no restore owed, which is not the same report as
-                // "your throttle is in force and recorded".
+                // Two answers reach this arm, and the parenthetical says which: the row was spent after
+                // the write, or it was gone before the write was attempted and no process was touched.
+                // Either way the ledger checked the instance and found no restore owed, which is not the
+                // same report as "your throttle is in force and recorded".
                 let detail = t!(
-                    "写入后撤销记录已被别的释放用掉，账本核对后确认它已不再欠一次恢复",
-                    "a release spent its undo record after the write, and the ledger finds this instance owes no restore"
+                    "撤销记录已被别的释放用掉，账本核对后确认它已不再欠一次恢复",
+                    "a release spent its undo record, and the ledger finds this instance owes no restore"
                 );
                 eprintln!("[throttle] pid {pid}: {detail} ({why})");
                 errs.push(format!("pid {pid}: {detail}"));
@@ -1498,6 +1500,15 @@ fn throttle_cmd(
                 "{left} of {total} pid(s) were not released: {detail}; their rows stay in the ledger, retry or run `unblock-all`"
             )));
         }
+        // Every process came back and the ledger refused to say so. That is unfinished work, not a
+        // note: the rows still stand, so the next `throttle --off` re-releases pids that are already
+        // at their own class, and a caller that trusts the exit code cannot see the difference.
+        if let Some(e) = record_err {
+            return Err(anyhow::anyhow!(t!(
+                "{e} — {ok}/{total} 个进程已恢复，但 state.json 没有写入：记录仍在账本上，重跑本命令或 `unblock-all` 会再试一次",
+                "{e} — {ok} of {total} pid(s) came back but state.json was not written: their rows still stand, so re-running this command or `unblock-all` retries them"
+            )));
+        }
         return Ok(());
     }
     let Some(e) = record_err else {
@@ -1557,12 +1568,14 @@ fn throttle_cmd(
             let left = if *row == Row::Spent {
                 if *back {
                     ts!("限速已解除", "the limit is already off")
-                } else if now.is_none() {
-                    ts!("进程已不在，限速随它一起消失", "the process is gone and its limit with it")
                 } else {
+                    // The class read back *here* cannot say why the ledger owed nothing: the check that
+                    // decided it ran inside the transaction, on the handle whose stamp proved the
+                    // instance, and it answered with a bool. Naming one of its three reasons from a
+                    // later reading invents an identity answer the second read never had.
                     ts!(
-                        "这个进程号已换了进程，旧实例上的限速已无从恢复",
-                        "the pid answers to a different process now, so the limit on the old instance is gone with it"
+                        "账本复查后确认它已不再欠恢复（进程已退出、换了实例，或优先级本就回到了记录的原值）",
+                        "the ledger rechecked the row and owes no restore (the process exited, changed hands, or its class was already the one recorded)"
                     )
                 }
             } else if *back {
