@@ -1095,13 +1095,8 @@ fn throttle_cmd(
             // "released 1/1" and exited clean while the live process stayed at IDLE.
             let (rows, recorded_row) = release_rows(&recorded, *p, procs::created(*p));
             let (mut rel, ledger) = guard::release_retire(&rows);
-            if let Err(e) = ledger {
-                // The restores landed on the processes; only the paperwork behind them did not, so the
-                // rows survive and a later run can pay them again rather than lose them. Kept for the
-                // exit rather than printed: the batch did not reach the state the operator asked for,
-                // and a line that scrolled past is no use to a script reading the return code.
-                record_err = Some(note_record_err(record_err, e.to_string()));
-            }
+            let mut write_err = ledger.err();
+            let sweep_finished_rows = !rel.done.is_empty();
             if !rel.clean() {
                 // The one release a ledger needs no part in. The sweep above refuses a record with
                 // no saved class — correctly, since restoring means naming the class to restore — and
@@ -1171,7 +1166,9 @@ fn throttle_cmd(
                                 "归属未确认，节能节流保持原样",
                                 "ownership unconfirmed, the power request was left set"
                             );
-                            errs.push(format!("pid {pid}: {why}"));
+                            for (_, failure) in rel.failed.iter_mut().filter(|(row, _)| *row == t) {
+                                *failure = format!("{failure}; {why}");
+                            }
                             continue;
                         }
                         let born = instance_age(t.created);
@@ -1193,9 +1190,28 @@ fn throttle_cmd(
                             );
                             rel.done.push(t);
                             rel.failed.retain(|(f, _)| *f != t);
+                            // This commit retired the fallback rows only. Any rows restored
+                            // by the original sweep still need its failed retirement retried.
+                            if rel.clean() && !sweep_finished_rows {
+                                write_err = None;
+                            }
                         }
-                        Err(e) => println!("  pid {}: {e}", t.pid),
+                        Err(e) => {
+                            for (_, why) in rel.failed.iter_mut().filter(|(row, _)| *row == t) {
+                                *why = format!("{why}; clearing the power throttle: {e:#}");
+                            }
+                        }
                     }
+                }
+            }
+            if let Some(e) = write_err {
+                let detail = format!("pid {p}: {e:#}");
+                if recorded_row {
+                    record_err = Some(note_record_err(record_err, detail));
+                } else if let Some((_, why)) = rel.failed.first_mut() {
+                    // The sweep used a placeholder. A ledger error here does not mean an
+                    // undo row remains for this PID.
+                    *why = format!("{why}; {detail}");
                 }
             }
             if rel.clean() {
@@ -1495,9 +1511,15 @@ fn throttle_cmd(
     let detail = errs.join("; ");
     if off {
         if left > 0 {
+            let ledger = record_err.map_or_else(String::new, |e| {
+                t!(
+                    "；state.json 未能更新：{e}",
+                    "; state.json could not be updated: {e}"
+                )
+            });
             return Err(anyhow::anyhow!(t!(
-                "{left}/{total} 个 pid 未能恢复：{detail}；记录已保留，可稍后重试或 `unblock-all`",
-                "{left} of {total} pid(s) were not released: {detail}; their rows stay in the ledger, retry or run `unblock-all`"
+                "{left}/{total} 个 pid 未能恢复：{detail}{ledger}",
+                "{left} of {total} pid(s) were not released: {detail}{ledger}"
             )));
         }
         // Every process came back and the ledger refused to say so. That is unfinished work, not a

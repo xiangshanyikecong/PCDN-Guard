@@ -779,8 +779,12 @@ impl Engine {
             // process behind it, and keeps the next window from re-acting on the image. A WFP action is
             // its own effect: its filters are installed whatever the throttle rows say.
             let stands = action_stands(want, &t.throttled);
-            if ok && !self.dry {
-                t.applied = if stands { want } else { Action::None };
+            if !self.dry {
+                if !stands {
+                    t.applied = Action::None;
+                } else if ok {
+                    t.applied = want;
+                }
             }
             // An image enters the ledger only with a filter this run actually installed. Claiming one
             // that was merely previewed, or whose install failed, hands `flush_state` the other
@@ -825,7 +829,7 @@ impl Engine {
             } else {
                 t!("  失败：{note}", "  FAILED: {note}")
             };
-            if !stands {
+            if !self.dry && !stands {
                 // The line below says THROTTLE, so it has to say what the ledger answered about it.
                 tail.push_str(&t!(
                     "  未生效：进程已不再受软限速",
@@ -833,7 +837,9 @@ impl Engine {
                 ));
             }
             self.say(
-                if !stands {
+                if !ok {
+                    Kind::Fail
+                } else if !self.dry && !stands {
                     Kind::Release
                 } else if note.is_empty() {
                     Kind::Act
@@ -2201,14 +2207,9 @@ fn with_ledger_held<T>(f: impl FnOnce(&StateFile) -> T) -> anyhow::Result<T> {
     peek_state(f)
 }
 
-/// Whether any row still stands for the instance a journal entry names.
-///
-/// Instance identity rather than claim: a row a newer application stamped over still absorbs this
-/// write's obligations, because [`superpose`] unions into the row on disk and leaves its claim where it
-/// is. The case this refuses is the file holding no row for the instance at all — the record was
-/// retired — where a process write would have nothing to be recorded in.
+/// Whether this attempt still owns the journal row that covers its process write.
 fn row_stands(rows: &[throttle::Target], pending: &throttle::Target) -> bool {
-    rows.iter().any(|x| x.same_claim(pending))
+    claim_holds(rows, pending)
 }
 
 /// Whether the ledger let a rollback write, and whether it was this call's write to make.
@@ -2388,10 +2389,22 @@ pub(crate) fn clear_power_held(t: throttle::Target) -> anyhow::Result<()> {
     // with an unwritten row is a different report from a hint the OS refused.
     let mut cleared: Option<anyhow::Result<()>> = None;
     let wrote = with_state(|st| {
-        let out = throttle::clear_power_only(t);
+        let out = if st
+            .throttled
+            .iter()
+            .any(|row| row.same_claim(&t) && !t.retires_by_record(row))
+        {
+            Err(anyhow::anyhow!(
+                "pid {}: its ledger row changed before the power throttle could be cleared",
+                t.pid
+            ))
+        } else {
+            throttle::clear_power_only(t)
+        };
         if out.is_ok() {
-            let probe = [(t, procs::stamp(t.pid), throttle::priority(t.pid))];
-            st.throttled.retain(|x| row_survives(x, &probe));
+            // A legacy blind row has no saved class to check after the clear. The successful
+            // power write settles that exact record.
+            st.throttled.retain(|row| !t.retires_by_record(row));
         }
         cleared = Some(out);
     });
@@ -2403,10 +2416,10 @@ pub(crate) fn clear_power_held(t: throttle::Target) -> anyhow::Result<()> {
         // The hint is off the process and the row survives, which is the safe half: the next release
         // finds the record, re-reads a class that is already back, and retires it then.
         (Err(e), Some(Ok(()))) => Err(anyhow::anyhow!(
-            "the power throttle was cleared, but the ledger was not written: {e}"
+            "the power throttle was cleared, but the ledger was not written: {e:#}"
         )),
         (Err(e), Some(Err(inner))) => Err(anyhow::anyhow!(
-            "{inner} (and the ledger was not written either: {e})"
+            "{inner:#} (and the ledger was not written either: {e:#})"
         )),
         (Err(e), None) => Err(e),
     }
@@ -2544,15 +2557,23 @@ pub fn soften(live: throttle::Target) -> Soften {
     // exactly as the retired row saved it, so every later check answers "nothing is owed" while the
     // power request this call set stays on the process forever.
     let written = match with_ledger_held(|st| {
-        row_stands(&st.throttled, &pending).then(|| throttle::set(live, true))
+        if row_stands(&st.throttled, &pending) {
+            Ok(throttle::set(live, true))
+        } else if st.throttled.iter().any(|row| row.same_claim(&pending)) {
+            Err(Soften::Refused {
+                write: "its journal row belongs to a different claim, so no process was touched"
+                    .to_string(),
+                undo: None,
+            })
+        } else {
+            Err(Soften::Released(
+                "its journal row was retired before the write was attempted, so no process was touched"
+                    .to_string(),
+            ))
+        }
     }) {
-        Ok(Some(r)) => r,
-        // Nothing was written, and the release that retired the row already settled the instance, so
-        // there is no lever to undo and no record left behind.
-        Ok(None) => return Soften::Released(
-            "its journal row was retired before the write was attempted, so no process was touched"
-                .to_string(),
-        ),
+        Ok(Ok(result)) => result,
+        Ok(Err(outcome)) => return outcome,
         // The sidecar never opened, so nothing in this call reached a process. The journal comes back
         // out the same way a write that never landed takes it back.
         Err(e) => Err(anyhow::anyhow!(
@@ -4946,7 +4967,7 @@ mod tests {
         assert_eq!(hinted.priority, 0, "a power-only row was refused");
     }
 
-    /// The write has to be aimed at a record that still stands: instance identity, not claim.
+    /// The write requires a ledger row owned by the applying call.
     #[test]
     fn a_write_is_only_authorised_by_a_row_that_still_stands() {
         let journaled = throttle::Target {
@@ -4956,15 +4977,21 @@ mod tests {
             power: true,
             claim: 0xA,
         };
-        // Our own row, and one a later application stamped over: both record this write, because
-        // `superpose` unions into whichever row stands and leaves its claim alone.
+        // A different claim can finalize or retire its row without accounting for this write.
         let ours = vec![journaled];
         assert!(row_stands(&ours, &journaled));
         let newer = vec![throttle::Target {
             claim: 0xB,
             ..journaled
         }];
-        assert!(row_stands(&newer, &journaled));
+        assert!(!row_stands(&newer, &journaled));
+        assert!(!row_stands(
+            &[throttle::Target {
+                claim: 0,
+                ..journaled
+            }],
+            &journaled
+        ));
         // The release that retired the row is the answer this refuses: a process written now carries a
         // lever no record names, and for an instance already idling no reading can tell that from a
         // throttle that was spent.
