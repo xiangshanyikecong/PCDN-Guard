@@ -1722,6 +1722,19 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
                             });
                     }
                 });
+                // The boundary of the lever, named where the operator is looking at the result: hosts
+                // only answers a name the system resolver was asked about. A client that resolves its
+                // nodes through a built-in HTTPDNS never asks, so those peers stay reachable while the
+                // chips above read like a cut.
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(t!(
+                        "只截断走系统解析的名字 —— 客户端内置 HTTPDNS 解析出的节点不经过 hosts",
+                        "only names the system resolver is asked about are cut — nodes a client resolves through its own HTTPDNS never pass through hosts"
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
             }
         },
     );

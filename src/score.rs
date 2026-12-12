@@ -5,6 +5,10 @@ use crate::rules::{Kind, Registry, Tier};
 
 const KB: f64 = 1024.0;
 
+/// The rate that counts as a measured upload rather than an apportioned one. Everything below it can
+/// only be a share of the NIC residual, and an estimate must not be able to earn a kernel filter.
+const MEASURED_UP: f64 = 256.0 * KB;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Level {
     Clean,
@@ -448,6 +452,31 @@ impl Judge {
                 );
             }
         }
+        let peers = p.tcp_peers;
+        let pts = if peers >= 48 && p.tcp_up >= MEASURED_UP {
+            16
+        } else if peers >= 24 && p.tcp_up >= MEASURED_UP {
+            11
+        } else if peers >= 12 {
+            5
+        } else {
+            0
+        };
+        if pts > 0 {
+            // Unlike the UDP side, this is a measured remote: the TCP table names the peer. It is
+            // still a floor rather than a rate — a peer that opened and closed between two snapshots
+            // is not in it — and the top tiers ask for upload with it, because a browser holds as
+            // many endpoints as a node does while it is only ever downloading.
+            push(
+                pts,
+                t!(
+                    "{peers} 个不同的 TCP 对端（节点扇出）",
+                    "{peers} distinct TCP peers (node fan-out)"
+                ),
+                &mut score,
+                &mut evidence,
+            );
+        }
         if let Some(r) = rule.filter(|r| r.weight > 0) {
             let id = r.id.clone();
             let family = r.family.clone();
@@ -530,7 +559,7 @@ impl Judge {
         // The block is the lever that reaches TCP bytes, so only measured TCP bytes may earn one.
         // 256 KB/s is the rate the volume ladder already treats as a real upload; below it the rest
         // of the case is apportioned residual, and an estimate answers with a cut at most.
-        let measured_up = p.tcp_up >= 256.0 * KB;
+        let measured_up = p.tcp_up >= MEASURED_UP;
         let named = rule.map(|r| r.weight > 0).unwrap_or(false);
         if !measured && !named && p.udp_est_up >= 128.0 * KB {
             let (est, bound) = (p.udp_est_up * 8.0 / 1e6, p.udp_fanout);
@@ -1216,6 +1245,70 @@ mod tests {
             last = v[0].1.action;
         }
         assert_eq!(last, Action::Block, "a TCP uploader lost its escalation");
+    }
+
+    /// Peer fan-out corroborates; it does not convict on its own. The same sixty endpoints on a
+    /// process moving 40 KB/s are a download manager or a browser session, so the top tiers of the
+    /// peer ladder are gated on measured upload and the ungated floor stays under `Suspect`.
+    #[test]
+    fn tcp_peers_need_upload_to_be_worth_much() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let delta = |up: f64, peers: usize| -> u16 {
+            let score = |peers: usize| {
+                let mut j = Judge::new(reg.clone());
+                let p = ProcStat {
+                    pid: 6060,
+                    name: "unknown-tool.exe".into(),
+                    image: "d:\\tools\\unknown-tool.exe".into(),
+                    tcp_up: up,
+                    tcp_peers: peers,
+                    ..Default::default()
+                };
+                j.evaluate(&snap(up * 1.2, p), Mode::Observe)
+                    .pop()
+                    .unwrap()
+                    .1
+                    .score
+            };
+            score(peers).saturating_sub(score(0))
+        };
+        assert!(
+            delta(2_000_000.0, 60) >= 16,
+            "sixty peers under a real upload paid {}/16",
+            delta(2_000_000.0, 60)
+        );
+        assert!(
+            delta(40_000.0, 60) <= 5,
+            "sixty peers with no upload were scored like a node: {}",
+            delta(40_000.0, 60)
+        );
+    }
+
+    /// A browser tab holds as many distinct TCP endpoints as a PCDN node does. The existing cap is
+    /// what keeps the new signal from turning one into a case, so it has to stay above the ladder.
+    #[test]
+    fn a_browser_keeps_its_cap_with_peer_fan_out() {
+        let reg = std::sync::Arc::new(Registry::builtin());
+        let mut j = Judge::new(reg.clone());
+        let p = ProcStat {
+            pid: 6061,
+            name: "chrome.exe".into(),
+            image: "c:\\program files\\google\\chrome\\chrome.exe".into(),
+            tcp_up: 4_000_000.0,
+            tcp_peers: 120,
+            tcp_est: 120,
+            ..Default::default()
+        };
+        let v = j
+            .evaluate(&snap(4_200_000.0, p), Mode::HardBlock)
+            .pop()
+            .unwrap()
+            .1;
+        assert!(
+            v.score <= 40,
+            "the peer ladder carried a browser past its cap: {v:?}"
+        );
+        assert_eq!(v.action, Action::None, "a browser tab was actioned: {v:?}");
     }
 
     /// The same node client, but uploading on UDP with 40 distinct peers. Cutting the datagram
