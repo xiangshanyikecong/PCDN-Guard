@@ -158,16 +158,13 @@ const BILIBILI_ENDPOINTS: &[&str] = &["mcdn.bilivideo.cn", "szbdyd.com"];
 /// exist only as keywords (`*httpdns*`, `*tracker*`, `*gslb*`) are absent: hosts cannot hold a
 /// wildcard, and writing an apex for one would sinkhole a name nobody confirmed.
 const DOUYU_ENDPOINTS: &[&str] = &[
-    "p2p.douyucdn.cn",
     "dyp2p-ali.douyucdn.cn",
     "dyp2p-hw.douyucdn.cn",
-    "p2p-ali.douyucdn.cn",
     "p2pchunk-hw.douyucdn.cn",
     "p2pchunk-table.douyucdn.cn",
     "p2pchunk-ws.douyucdn.cn",
     "p2plive-ali.douyucdn.cn",
     "p2plive-ws.douyucdn.cn",
-    "p2pvod-ws.douyucdn.cn",
 ];
 
 /// Reporting channels for the same stack. Cutting these does not stop an upload, it stops the
@@ -178,6 +175,22 @@ const DOUYU_TELEMETRY: &[&str] = &[
     "p2plog.douyucdn.cn",
     "p2pupgrade.gamedl.qq.com",
     "p2pupdate.gamedl.qq.com",
+];
+
+/// Names the upstream registry publishes that this host could not get an answer for on 2026-12-12,
+/// queried against 223.5.5.5 with `-DnsOnly`. That is a view mismatch or a timeout, not a death
+/// notice — the first batch's own `hcdn.video.qq.com` and `mcdn.bilivideo.cn` failed the same query,
+/// and both were confirmed cuttable weeks ago. So they ship rather than disappear, and they ship
+/// behind the quarantine: an operator on a mainland residential line can raise one flag and get them,
+/// while a run on a line that cannot see them never sinks a name it has never observed.
+const UNSEEN_FROM_HERE: &[&str] = &[
+    "p2p.douyucdn.cn",
+    "p2p-ali.douyucdn.cn",
+    "p2pvod-ws.douyucdn.cn",
+    "p2p.huya.com",
+    "pcdn.yximgs.com",
+    "p2p.pull.yximgs.com",
+    "p2p-v2.pull.yximgs.com",
 ];
 
 /// STUN servers these clients ask for their own reflexive address. NAT traversal is the load-bearing
@@ -340,23 +353,14 @@ pub fn builtin() -> Vec<Rule> {
              p2p names all say p2p, p2pchunk or p2plive in the label.",
         ),
         vendor(
-            "huya-p2p",
-            "Huya P2P endpoints",
-            &["p2p.huya.com"],
-            "The only Huya name the registry publishes as safe to cut; the rest of *.huya.com serves \
-             the stream.",
-        ),
-        vendor(
-            "kuaishou-pcdn",
-            "Kuaishou PCDN endpoints",
-            &[
-                "pcdn.yximgs.com",
-                "p2p.pull.yximgs.com",
-                "p2p-v2.pull.yximgs.com",
-            ],
-            "Short-video PCDN: the pull endpoints are how a phone uploads clips to other viewers. \
-             yximgs.com itself is the image host, so only these three labels are cut.",
-        ),
+            "unseen-from-here",
+            "Second-batch names this host could not see",
+            UNSEEN_FROM_HERE,
+            "Huya's and Kuaishou's P2P names plus the Douyu apex variants. Queried against \
+             223.5.5.5 on 2026-12-12 they returned nothing here — a view mismatch, not a dead record, \
+             since two first-batch names do the same. Kept out of the default cut for that reason.",
+        )
+        .suspect(),
         vendor(
             "xiaohongshu-pcdn",
             "Xiaohongshu PCDN endpoints",
@@ -753,6 +757,14 @@ mod tests {
                 "{id} is not verified"
             );
         }
+        // And a name this host could not resolve is quarantined rather than deleted: the query
+        // failing here is not evidence the record is dead, and a row nobody can find later is worse
+        // for the next reader than a row behind one flag.
+        assert!(
+            q.iter()
+                .any(|r| r.domains.iter().any(|d| d == "p2p.huya.com")),
+            "an unseen name escaped the quarantine"
+        );
     }
 
     /// A report-only override has to take effect where the rule it replaces stood, not at the end
