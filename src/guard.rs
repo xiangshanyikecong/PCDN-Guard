@@ -189,6 +189,11 @@ pub struct Panel {
     pub floor_bps: f64,
     pub max_actions: usize,
     pub release_windows: u32,
+    /// Subscribed rule lists this run knows about. Present whether or not `feeds_on` says they were
+    /// merged: a support report that showed only a rule count could not tell a fetched name from a
+    /// built-in one, which is the question the report exists to answer.
+    pub feeds: Vec<crate::rules::feed::Meta>,
+    pub feeds_on: bool,
 }
 
 impl Panel {
@@ -259,6 +264,11 @@ pub struct Engine {
     lines: Vec<Line>,
     rows: Vec<ProcRow>,
     snap: Option<Snapshot>,
+    /// The subscription lists this run knows about, from the sidecars read at start: the ones that
+    /// merged when `use_feeds` is on, otherwise every cached list. Copied to the panel so a front end
+    /// can answer "whose list named this endpoint, and how old is it" without touching the disk or the
+    /// network while the loop runs.
+    feed_metas: Vec<crate::rules::feed::Meta>,
 }
 
 impl Engine {
@@ -266,18 +276,69 @@ impl Engine {
         // The GUI builds its config from live panel numbers, so the window is checked here as well
         // as on the CLI paths: this is the last point before a sampler thread starts sleeping on it.
         cfg.check()?;
+        let mut reg = Registry::builtin();
+        // Feeds go in before the operator's file, and a feed that cannot load is reported rather than
+        // fatal: the built-ins have to keep working when a publisher's server does not.
+        let mut feed_lines: Vec<Line> = Vec::new();
+        let feed_metas = if cfg.use_feeds && !cfg.feeds.is_empty() {
+            let (rows, metas, notes) = crate::rules::feed::load_all(&cfg.feeds);
+            for m in &metas {
+                let a = m.shown();
+                let r = m.rules;
+                let e = m.endpoints;
+                let age = m.shown_age();
+                feed_lines.push(Line {
+                    t: 0.0,
+                    kind: Kind::Info,
+                    text: t!(
+                        "订阅生效：{a}，{r} 条规则 / {e} 个端点，{age}（只作归因与端点，处置仍看本地规则）",
+                        "feed in effect: {a}, {r} rule(s) / {e} endpoint(s), {age} (attribution and endpoints only; enforcement stays local)"
+                    ),
+                });
+            }
+            for n in &notes {
+                feed_lines.push(Line {
+                    t: 0.0,
+                    kind: Kind::Fail,
+                    text: n.clone(),
+                });
+            }
+            // Merged once, and on failure the table is left exactly as it was: a feed whose rows clash
+            // with the built-ins (two lists naming one id) must not half-apply.
+            match reg.with_rows(&rows) {
+                Ok(next) => reg = next,
+                Err(e) => {
+                    let e = e.to_string();
+                    feed_lines.push(Line {
+                        t: 0.0,
+                        kind: Kind::Fail,
+                        text: t!(
+                            "订阅规则与规则表冲突，已整体忽略：{e}",
+                            "the subscribed rows clashed with the table and were dropped together: {e}"
+                        ),
+                    });
+                }
+            }
+            // Reported as loaded or as dropped, either way: the panel's job is to say what the names
+            // came from, and a card that hides a list that failed to merge is how an operator ends up
+            // believing a subscription is working.
+            metas
+        } else {
+            // Not merged this run. Read the cache anyway, so the panel can tell "never fetched" from
+            // "fetched, and `use_feeds` is off" — the second one is a setting to find, the first is a
+            // command to run, and only the card distinguishes them.
+            crate::rules::feed::cached()
+        };
         let reg = match &cfg.rules {
-            Some(p) => std::sync::Arc::new(
-                Registry::builtin()
-                    .with_file(std::path::Path::new(p))
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
+            Some(p) => {
+                std::sync::Arc::new(reg.with_file(std::path::Path::new(p)).map_err(|e| {
+                    anyhow::anyhow!(
+                        "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
                              null for the built-in registry"
-                        )
-                    })?,
-            ),
-            None => std::sync::Arc::new(Registry::builtin()),
+                    )
+                })?)
+            }
+            None => std::sync::Arc::new(reg),
         };
         let sampler = Sampler::start()?;
         // WFP needs admin; observe and soft-limit still work without it.
@@ -305,9 +366,10 @@ impl Engine {
             n: 0,
             spared_run: HashMap::new(),
             last_spared: HashMap::new(),
-            lines: Vec::new(),
+            lines: feed_lines,
             rows: Vec::new(),
             snap: None,
+            feed_metas,
         })
     }
 
@@ -1532,6 +1594,8 @@ impl Engine {
             floor_bps: self.cfg.min_up_bps,
             max_actions: self.cfg.max_actions,
             release_windows: self.cfg.release_windows,
+            feeds: self.feed_metas.clone(),
+            feeds_on: self.cfg.use_feeds,
         }
     }
 

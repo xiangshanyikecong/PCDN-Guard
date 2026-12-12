@@ -178,6 +178,27 @@ enum Cmd {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// Subscribe-style rule lists: fetch, inspect, or drop a cached one
+    Feed {
+        /// Fetch this one list instead of the ones the config declares
+        #[arg(long)]
+        url: Option<String>,
+        /// Refuse to publish unless the body hashes to this SHA-256
+        #[arg(long, requires = "url")]
+        pin: Option<String>,
+        /// Report what is cached, without touching the network
+        #[arg(long)]
+        show: bool,
+        /// Machine-readable cache report
+        #[arg(long)]
+        json: bool,
+        /// Drop a cached list (needs --url), or every cached list with --all
+        #[arg(long)]
+        forget: bool,
+        /// Every list in the cache, rather than the ones the config declares
+        #[arg(long)]
+        all: bool,
+    },
     /// What the guard can currently see and touch
     Status {
         #[arg(long)]
@@ -264,6 +285,14 @@ fn main() -> anyhow::Result<()> {
             dry_run,
         } => gui::run(load_config(config, mode, interval, lang)?, dry_run),
         Cmd::Config { init, path } => config_cmd(init, path),
+        Cmd::Feed {
+            url,
+            pin,
+            show,
+            json,
+            forget,
+            all,
+        } => feed_cmd(url, pin, show, json, forget, all),
         Cmd::Status { rules, json } => status_cmd(rules, json),
         Cmd::Probe { seconds, dump } => probe_cmd(seconds, dump),
     }
@@ -2404,6 +2433,237 @@ fn guard_cmd(
     guard::run(load_config(config, mode, interval, lang)?, windows, dry_run)
 }
 
+/// Fetch, inspect, or drop a subscribed rule list.
+///
+/// Nothing here decides what the guard enforces: it moves bytes into the cache and reports what they
+/// turned into. Enabling a cached list is the config's job (`feeds` plus `use_feeds`), because the
+/// alternative is a command that silently changes what an elevated process cuts.
+fn feed_cmd(
+    url: Option<String>,
+    pin: Option<String>,
+    show: bool,
+    json: bool,
+    forget: bool,
+    all: bool,
+) -> anyhow::Result<()> {
+    let cfg = match Config::default_path().filter(|p| p.exists()) {
+        Some(p) => Config::load(&p).unwrap_or_else(|e| {
+            eprintln!("[config] {}: {e}", p.display());
+            Config::default()
+        }),
+        None => Config::default(),
+    };
+    // `--show` reads the cache and nothing else, so it still answers on a machine with no network.
+    if show || (url.is_none() && !forget && !all) {
+        return feed_show(&cfg, url.as_deref(), json);
+    }
+    if forget {
+        let targets: Vec<String> = match (&url, all) {
+            (Some(u), _) => vec![u.clone()],
+            (None, true) => feed_list(&cfg),
+            (None, false) => {
+                anyhow::bail!(t!(
+                    "删除订阅缓存需要 --url，或明确用 --all 删除全部",
+                    "dropping a cached feed needs --url, or --all to mean every cached one"
+                ))
+            }
+        };
+        for u in &targets {
+            match rules::feed::forget(u) {
+                Ok(()) => println!("{}", t!("已删除缓存：{u}", "cache dropped: {u}")),
+                Err(e) => println!("{}", t!("未删除 {u}：{e}", "not dropped {u}: {e}")),
+            }
+        }
+        println!(
+            "{}",
+            t!(
+            "缓存删掉不等于解除处置：已经写进 hosts 的域名用 unblock --domain 或 unblock-all 还原",
+            "dropping a cache is not a release: names already in the hosts file go back through \
+             `unblock --domain` or `unblock-all`"
+        )
+        );
+        return Ok(());
+    }
+    let targets: Vec<String> = match &url {
+        Some(u) => vec![u.clone()],
+        None => feed_list(&cfg),
+    };
+    if targets.is_empty() {
+        anyhow::bail!(t!(
+            "配置里没有订阅地址：在 config.json 的 \"feeds\" 里写一个 https 清单地址",
+            "the config names no feed: put an https list URL in \"feeds\" in config.json"
+        ));
+    }
+    let mut failed = 0usize;
+    for u in &targets {
+        match rules::feed::fetch(u, pin.as_deref()) {
+            Ok((meta, _)) => {
+                let declared = cfg.feeds.iter().any(|x| x == &meta.url);
+                print_feed_fetched(&meta, cfg.use_feeds, declared);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                println!("{}", t!("订阅 {u} 失败：{e}", "the feed {u} failed: {e}"));
+                println!(
+                    "{}",
+                    t!(
+                        "上一次的缓存仍然有效，规则表未改动",
+                        "the previous cache stands; no rule table was changed"
+                    )
+                );
+            }
+        }
+    }
+    if failed == targets.len() {
+        anyhow::bail!(t!("{failed} 个订阅全部失败", "all {failed} feed(s) failed"));
+    }
+    Ok(())
+}
+
+/// The URLs a run would look at: the one asked for, or everything the config declares, or — with
+/// `--all` — everything the cache holds even if the config has since dropped it.
+fn feed_list(cfg: &Config) -> Vec<String> {
+    cfg.feeds.clone()
+}
+
+fn feed_show(cfg: &Config, one: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let mut metas = rules::feed::cached();
+    if let Some(u) = one {
+        if let Some(m) = rules::feed::cache_paths(u).and_then(|(_, side)| std::fs::read(side).ok())
+        {
+            if let Ok(m) = serde_json::from_slice::<rules::feed::Meta>(&m) {
+                metas.retain(|x| x.url != m.url);
+                metas.push(m);
+            }
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&metas)?);
+        return Ok(());
+    }
+    if metas.is_empty() {
+        println!(
+            "{}",
+            t!(
+                "缓存里没有订阅清单；内置规则照常生效",
+                "no subscribed list is cached; the built-in rules stand as they are"
+            )
+        );
+        println!(
+            "{}",
+            t!(
+                "取一份：pcdn-guard feed --url https://…/list.json",
+                "fetch one: pcdn-guard feed --url https://…/list.json"
+            )
+        );
+        return Ok(());
+    }
+    let in_effect = if cfg.use_feeds && !cfg.feeds.is_empty() {
+        t!("启用", "enabled")
+    } else {
+        t!("未启用", "disabled")
+    };
+    let n = metas.len();
+    println!(
+        "{}",
+        t!(
+            "已缓存订阅 {n} 份，当前配置{in_effect}",
+            "{n} subscribed list(s) cached; the current config has them {in_effect}"
+        )
+    );
+    for m in &metas {
+        let declared = !m.url.is_empty() && cfg.feeds.iter().any(|u| u == &m.url);
+        print_feed_meta(m, declared);
+    }
+    Ok(())
+}
+
+/// One cached feed, as a block of lines. The counts are the point: an operator deciding whether to
+/// trust a list needs to see what was *dropped* from it, not only what came in.
+fn print_feed_meta(m: &rules::feed::Meta, declared: bool) {
+    let age = m.shown_age();
+    let stale = if m.stale() {
+        t!("（已过期）", " (stale)")
+    } else {
+        String::new()
+    };
+    let state = if declared {
+        t!("配置已声明", "declared in config")
+    } else {
+        t!("配置未声明", "not declared in config")
+    };
+    let a = m.shown();
+    let r = m.rules;
+    let e = m.endpoints;
+    let fmt = m.format.clone();
+    let b = m.bytes;
+    let digest: String = m.sha256.chars().take(16).collect();
+    let (d, s2, o, k) = (m.delivery, m.syntax, m.over_cap, m.shadowed);
+    println!("  {}", m.url);
+    println!(
+        "{}",
+        t!(
+            "    {a}：{r} 条规则 / {e} 个端点，{age}{stale}，{state}",
+            "    {a}: {r} rule(s) / {e} endpoint(s), {age}{stale}, {state}"
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "    指纹 {digest}（{fmt}，{b} 字节）",
+            "    digest {digest} ({fmt}, {b} bytes)"
+        )
+    );
+    if d + s2 + o + k > 0 {
+        println!("{}", t!(
+            "    已忽略：分发域名 {d} 条、格式不符 {s2} 条、超出上限 {o} 条、与内置同名 {k} 条",
+            "    skipped: {d} delivery name(s), {s2} malformed, {o} over the cap, {k} shadowed by a built-in"
+        ));
+    }
+}
+
+/// What a fetch just produced, and what it will and will not do.
+///
+/// `enabled` is `use_feeds` and `declared` is whether the config names this URL: a list fetched from the
+/// command line is cached but unused, and saying "declared in config" over it would send the operator
+/// off to look for a setting they never wrote.
+fn print_feed_fetched(m: &rules::feed::Meta, enabled: bool, declared: bool) {
+    let host = m.url.clone();
+    let r = m.rules;
+    let e = m.endpoints;
+    let a = m.shown();
+    println!(
+        "{}",
+        t!(
+            "订阅已缓存：{host} → {r} 条规则 / {e} 个端点（{a}）",
+            "feed cached: {host} → {r} rule(s) / {e} endpoint(s) ({a})"
+        )
+    );
+    println!(
+        "{}",
+        t!(
+        "远程清单只作归因与端点：层级一律 observe、端点一律进隔离层，处置仍由本地规则决定",
+        "a remote list carries attribution and endpoints only: every row is capped to observe and \
+         quarantined, and enforcement stays in the local rules"
+    )
+    );
+    if !enabled {
+        println!(
+            "{}",
+            t!(
+                "本次运行不会加载它：需要 config.json 里 \"use_feeds\": true",
+                "no run loads it yet: that needs \"use_feeds\": true in config.json"
+            )
+        );
+    }
+    if m.delivery + m.syntax + m.over_cap + m.shadowed > 0 {
+        print_feed_meta(m, declared);
+    }
+}
+
 fn config_cmd(init: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
     let p = match path.or_else(Config::default_path) {
         Some(p) => p,
@@ -2477,6 +2737,11 @@ struct StatusReport {
     hosts_backup: Option<String>,
     throttled: Vec<ThrottleReport>,
     blocked_images: Vec<String>,
+    /// Cached subscription lists, as the sidecar describes them. Reported whether or not they are in
+    /// effect, and with `feeds_enabled` beside them: a support report that showed only the count of
+    /// rules could not tell a fetched list from a built-in one.
+    feeds: Vec<rules::feed::Meta>,
+    feeds_enabled: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -2589,6 +2854,33 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         })
         .collect();
 
+    // Read before the JSON branch, because both reports answer the same question and one of them is
+    // machine-parsed: which names on this machine came from somebody else's server.
+    let fcfg = match Config::default_path().filter(|p| p.exists()) {
+        Some(p) => match Config::load(&p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                println!(
+                    "config: {} is not usable ({e}); feeds reported from the cache only",
+                    p.display()
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    // No config, or a config that declares nothing: the cache is still worth naming, or an operator
+    // who fetched a list and then deleted the config sees no trace of either.
+    let (feed_rows, feed_metas, feed_notes) = match &fcfg {
+        Some(c) if !c.feeds.is_empty() => rules::feed::load_all(&c.feeds),
+        _ => (Vec::new(), rules::feed::cached(), Vec::new()),
+    };
+    let feeds_enabled = fcfg
+        .as_ref()
+        .is_some_and(|c| c.use_feeds && !c.feeds.is_empty());
+    let feed_rules = feed_rows.len();
+    let feed_endpoints: usize = feed_rows.iter().map(|r| r.domains.len()).sum();
+
     if json {
         println!(
             "{}",
@@ -2620,6 +2912,8 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 hosts_backup: hosts_backup.map(|b| b.to_string_lossy().into_owned()),
                 throttled,
                 blocked_images: blocked,
+                feeds: feed_metas,
+                feeds_enabled,
             })?
         );
         return Ok(());
@@ -2638,6 +2932,34 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
             .count(),
         vendor_domains.len()
     );
+    let declared = fcfg.as_ref().map(|c| c.feeds.len()).unwrap_or(0);
+    if declared > 0 || !feed_metas.is_empty() {
+        let state = if feeds_enabled {
+            t!("已启用", "in effect")
+        } else {
+            t!("未启用", "not loaded")
+        };
+        println!("{}", t!(
+            "feeds: 声明 {declared} 个地址，缓存 {feed_rules} 条规则 / {feed_endpoints} 个端点（{state}）",
+            "feeds: {declared} URL(s) declared, {feed_rules} rule(s) / {feed_endpoints} endpoint(s) cached ({state})"
+        ));
+        for m in &feed_metas {
+            let a = m.shown();
+            let age = m.shown_age();
+            let stale = if m.stale() {
+                t!(
+                    "（过期，仍按上次内容）",
+                    " (stale, last content still used)"
+                )
+            } else {
+                String::new()
+            };
+            println!("{}", t!("  {a}：{age}{stale}", "  {a}: {age}{stale}"));
+        }
+        for n in &feed_notes {
+            println!("  {n}");
+        }
+    }
     println!(
         "never auto-actioned: {} system process name(s), {} conferencing name(s), {} install path(s)",
         config::CRITICAL.len(),

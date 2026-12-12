@@ -1,3 +1,5 @@
+pub mod feed;
+
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -157,6 +159,8 @@ const BILIBILI_ENDPOINTS: &[&str] = &["mcdn.bilivideo.cn", "szbdyd.com"];
 /// in its own hosts export — a keyword in that workbook is a matcher, not a hostname, so rows that
 /// exist only as keywords (`*httpdns*`, `*tracker*`, `*gslb*`) are absent: hosts cannot hold a
 /// wildcard, and writing an apex for one would sinkhole a name nobody confirmed.
+///
+/// These constants are data, not code, and they carry the upstream licence: see `LICENSE-data.md`.
 const DOUYU_ENDPOINTS: &[&str] = &[
     "dyp2p-ali.douyucdn.cn",
     "dyp2p-hw.douyucdn.cn",
@@ -439,7 +443,7 @@ pub struct Registry {
 /// instead of a row with no `domains`), a row that can match neither a process nor an endpoint, and
 /// two rows under one id where the later one wins. Domain *syntax* is not judged here — that is the
 /// hosts layer's door, and it refuses with the reason next to the name the operator asked for.
-fn check(extra: &[Rule]) -> anyhow::Result<()> {
+pub(crate) fn check(extra: &[Rule]) -> anyhow::Result<()> {
     let mut ids: Vec<&str> = Vec::new();
     for r in extra {
         let id = r.id.as_str();
@@ -495,10 +499,18 @@ impl Registry {
             }
             serde_json::from_str::<Wrapper>(&text)?.rules
         };
+        self.with_rows(&extra)
+    }
+
+    /// Merge rows that are already in hand. Split from [`Registry::with_file`] because a subscribed
+    /// list arrives from a cache the feed layer has already read and capped, and because the order the
+    /// two kinds of source go in matters: feeds first, then the operator's own file, so a name written
+    /// by hand always outranks a name fetched from somebody else's server.
+    pub fn with_rows(&self, extra: &[Rule]) -> anyhow::Result<Self> {
         // Judged before anything is merged: a file that fails has to leave the table exactly as it
         // was, not half applied. A reload that keeps the old rules is a stale policy; a reload that
         // keeps half of a new one is a policy nobody wrote.
-        check(&extra)?;
+        check(extra)?;
         let mut rules = self.rules.clone();
         for r in extra {
             // Replaced in place, not removed and appended: `match_proc` takes the *first* rule that
@@ -506,8 +518,8 @@ impl Registry {
             // wins. An operator turning `qykernel` into report-only would still get hard-blocked by
             // `node-by-name`, which sits ahead of it in the builtins.
             match rules.iter().position(|x| x.id == r.id) {
-                Some(at) => rules[at] = r,
-                None => rules.push(r),
+                Some(at) => rules[at] = r.clone(),
+                None => rules.push(r.clone()),
             }
         }
         Ok(Self { rules })
@@ -558,7 +570,7 @@ pub fn glob(pat: &str, s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{glob, is_delivery, Conf, Kind, Registry, Tier};
+    use super::{glob, is_delivery, Conf, Kind, Registry, Rule, Tier};
 
     /// A rule file is the one place where an operator writes policy by hand, and the failure mode
     /// worth refusing is the quiet one: a key misspelt by one letter used to parse into a rule with
@@ -812,5 +824,52 @@ mod tests {
             Some("my-node")
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The order the layers of the table go in is the whole point of the merge entry point: a name
+    /// written by hand has to outrank a name fetched from somebody else's server.
+    #[test]
+    fn rows_merge_in_the_order_the_layers_are_offered() {
+        let base = Registry::builtin();
+        let row = |id: &str, domains: &[&str]| Rule {
+            id: id.into(),
+            family: "lab".into(),
+            kind: Kind::VendorNet,
+            exe: Vec::new(),
+            path: Vec::new(),
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            tier: Tier::Observe,
+            conf: Conf::Suspect,
+            weight: 1,
+            note: String::new(),
+        };
+        // A subscribed row joins at the end, where only a process no builtin answers to reaches it.
+        let with_feed = base
+            .with_rows(&[row("feed-a", &["node.example.com"])])
+            .unwrap();
+        assert_eq!(
+            with_feed.rules.last().map(|r| r.id.as_str()),
+            Some("feed-a")
+        );
+        // The operator's own file, merged afterwards, wins the id the feed introduced — in place, so
+        // the builtin rows ahead of it keep matching what they always matched.
+        let with_both = with_feed
+            .with_rows(&[row("feed-a", &["peer.example.com"])])
+            .unwrap();
+        let at = with_both
+            .rules
+            .iter()
+            .position(|r| r.id == "feed-a")
+            .unwrap();
+        assert_eq!(
+            with_both.rules.len(),
+            with_feed.rules.len(),
+            "the id was duplicated instead of overridden"
+        );
+        assert_eq!(with_both.rules[at].domains, vec!["peer.example.com"]);
+        // A row that can never match anything refuses the whole merge: a half-read feed cannot leave a
+        // table with one rule short of what the operator thinks is loaded.
+        assert!(base.with_rows(&[row("feed-b", &[])]).is_err());
+        assert_eq!(base.with_rows(&[]).unwrap().rules.len(), base.rules.len());
     }
 }

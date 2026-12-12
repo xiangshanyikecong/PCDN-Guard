@@ -1682,6 +1682,38 @@ fn processes(ui: &mut Ui, p: &Palette, a: &mut App) {
 
 // ---------------------------------------------------------------- endpoints
 
+/// One subscription as a panel line: whose list, what it brought, how old it is, and whether this run
+/// merged it.
+///
+/// A string builder rather than a column of widgets, so the sentence can be read in both languages by a
+/// test — the same reason `dry_notice` exists. The skipped tally is on the line because the number that
+/// matters to an operator is not how many names arrived but how many the tool refused to take.
+fn feed_line(m: &crate::rules::feed::Meta, on: bool) -> String {
+    let a = m.shown();
+    let r = m.rules;
+    let e = m.endpoints;
+    let age = m.shown_age();
+    let state = if !on {
+        t!("未启用", "not in effect")
+    } else if m.stale() {
+        t!("已过期，仍按上次内容", "stale, last content still used")
+    } else {
+        t!("已生效", "in effect")
+    };
+    let cut = m.delivery + m.syntax + m.over_cap + m.shadowed;
+    if cut == 0 {
+        t!(
+            "{a} · {r} 条规则 / {e} 个端点 · {age} · {state}",
+            "{a} · {r} rule(s) / {e} endpoint(s) · {age} · {state}"
+        )
+    } else {
+        t!(
+            "{a} · {r} 条规则 / {e} 个端点 · {age} · {state} · 未采纳 {cut} 项",
+            "{a} · {r} rule(s) / {e} endpoint(s) · {age} · {state} · {cut} not taken"
+        )
+    }
+}
+
 fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
     let panel = a.panel.clone();
     let w = ui.available_width();
@@ -1786,6 +1818,47 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
         );
         },
     );
+
+    ui.add_space(12.0);
+    let w = ui.available_width();
+    let on = panel.feeds_on;
+    card(ui, p, &t!("订阅清单", "subscribed lists"), w, |ui| {
+        if panel.feeds.is_empty() {
+            ui.label(
+                    RichText::new(t!(
+                        "没有订阅清单：这里的域名只来自内置规则表。要订阅一份社区清单，先跑 \
+                         `pcdn-guard feed --url https://…` 取回它，再在配置里开启 use_feeds。",
+                        "no subscribed list: every endpoint here comes from the built-in table. To follow a \
+                         community list, fetch it once with `pcdn-guard feed --url https://...`, then turn \
+                         on `use_feeds` in the config."
+                    ))
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+        } else {
+            for m in &panel.feeds {
+                ui.label(RichText::new(feed_line(m, on)).size(12.0).color(if on {
+                    p.text_secondary
+                } else {
+                    p.text_muted
+                }));
+            }
+            // The limit of the lever, said where the names it taught are on screen: a fetched list
+            // can name a vendor's node, it cannot decide that this machine stops answering it.
+            ui.add_space(6.0);
+            ui.label(
+                    RichText::new(t!(
+                        "订阅清单只补充名字与出处：处置哪条流程、断不断，仍由本地规则与档位决定；\
+                         远程清单改不了这些，也不会自己更新 —— 要重新取回，再跑一次 feed。",
+                        "a subscribed list adds names and attribution only: what gets acted on is still \
+                         decided by the local rules and the tier, a fetched file cannot change that, and \
+                         nothing here re-downloads on its own — run `feed` again to refresh a list."
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+        }
+    });
 
     ui.add_space(12.0);
     let w = ui.available_width();
@@ -2210,8 +2283,8 @@ fn toast(ctx: &egui::Context, p: &Palette, msg: String, kind: Kind) {
 mod tests {
     use super::{
         armed_matches, broken_series, close_outcome, dry_idle_notice, dry_notice, endpoint_tokens,
-        lock, pending_mode, restore_all_hint, save_bounced, save_needs_confirm, write_config, App,
-        Armed, Cmd, Refused, Sample, Segment, Shared, CONFIRM_TTL,
+        feed_line, lock, pending_mode, restore_all_hint, save_bounced, save_needs_confirm,
+        write_config, App, Armed, Cmd, Refused, Sample, Segment, Shared, CONFIRM_TTL,
     };
     use crate::enforce::hosts;
     use crate::i18n::{with_lang, Lang};
@@ -2641,5 +2714,68 @@ mod tests {
         // Turning it off says the opposite thing, and says it in both languages.
         assert!(with_lang(Lang::En, || dry_notice(false)).contains("enforcing"));
         assert_ne!(en_on, zh_on);
+    }
+
+    /// The subscription line has to answer four questions at once — whose list, how much it brought, how
+    /// old it is, whether it is in effect — and say the fourth differently from the third, because a
+    /// cached-but-unused feed and a stale-but-used one look the same to an operator who only sees a date.
+    #[test]
+    fn the_feed_line_says_whose_list_and_whether_it_was_merged() {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let m = crate::rules::feed::Meta {
+            url: "https://feeds.example.org/pcdn/list.json".into(),
+            attribution: "Community list".into(),
+            fetched_at: secs,
+            rules: 3,
+            endpoints: 61,
+            ..Default::default()
+        };
+        let on = with_lang(Lang::En, || feed_line(&m, true));
+        assert!(
+            on.starts_with("Community list · 3 rule(s) / 61 endpoint(s)"),
+            "{on}"
+        );
+        assert!(on.contains("updated just now"), "{on}");
+        assert!(on.contains("in effect"), "{on}");
+        assert!(!on.contains("stale"), "{on}");
+        assert!(!on.contains("not taken"), "{on}");
+        let off = with_lang(Lang::En, || feed_line(&m, false));
+        assert!(off.contains("not in effect"), "{off}");
+        // An undated sidecar is not reported as updated a moment ago.
+        let undated = crate::rules::feed::Meta {
+            attribution: "Community list".into(),
+            ..Default::default()
+        };
+        assert!(
+            with_lang(Lang::En, || feed_line(&undated, true)).contains("update time unknown"),
+            "{on}"
+        );
+        // Past a week the list is still the one the operator chose, and the line has to carry both
+        // halves: the age, and that nothing was dropped for being old.
+        let old = crate::rules::feed::Meta {
+            attribution: "Community list".into(),
+            fetched_at: secs - 8 * 24 * 3600,
+            shadowed: 2,
+            delivery: 1,
+            ..Default::default()
+        };
+        let en_old = with_lang(Lang::En, || feed_line(&old, true));
+        assert!(
+            en_old.contains("stale, last content still used"),
+            "{en_old}"
+        );
+        assert!(en_old.contains("8 days ago"), "{en_old}");
+        assert!(en_old.contains("3 not taken"), "{en_old}");
+        let zh = with_lang(Lang::Zh, || feed_line(&old, true));
+        assert!(
+            zh.contains("Community list") && zh.contains("条规则"),
+            "{zh}"
+        );
+        assert!(zh.contains("已过期，仍按上次内容"), "{zh}");
+        assert!(zh.contains("未采纳 3 项"), "{zh}");
+        assert!(!zh.contains("in effect"), "{zh}");
     }
 }

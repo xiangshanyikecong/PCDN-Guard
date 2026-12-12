@@ -158,6 +158,13 @@ pub struct Config {
     pub sinkhole_quarantine: bool,
     /// JSON rule registry merged over the built-in rules.
     pub rules: Option<String>,
+    /// https URLs of subscribed rule lists, cached under `%LOCALAPPDATA%\pcdn-guard\feeds`.
+    /// Declaring one does not use it; see `use_feeds`.
+    pub feeds: Vec<String>,
+    /// Merge the cached feeds into the rule table. Off by default: a fetched list is somebody else's
+    /// text deciding what this machine can see, and it is capped to attribution and endpoints
+    /// (`rules::feed`) even when it is on — but the operator still asks for it explicitly.
+    pub use_feeds: bool,
     /// Append every decision to this file as JSON lines.
     pub log: Option<String>,
     /// Panel language. `zh` is the default; `--lang` overrides it for one run.
@@ -180,6 +187,8 @@ impl Default for Config {
             // row nobody has confirmed, which is not what "hard" was ever promised to mean.
             sinkhole_quarantine: false,
             rules: None,
+            feeds: Vec::new(),
+            use_feeds: false,
             log: None,
             language: Lang::default(),
         }
@@ -492,6 +501,8 @@ pub const SAMPLE: &str = r#"{
   "sinkhole_domains": true,
   "sinkhole_quarantine": false,
   "rules": null,
+  "feeds": [],
+  "use_feeds": false,
   "log": "decisions.log",
   "language": "zh"
 }
@@ -921,6 +932,10 @@ mod tests {
         // `null`, not `"rules.json"`: the sample has to start a working engine on its own, and a
         // registry path is the one key whose value is a file the operator has to create first.
         assert_eq!(cfg.rules, None);
+        // A shipped sample that subscribed to something would fetch a third party's list on a fresh
+        // install, before anybody decided that was what they wanted.
+        assert!(cfg.feeds.is_empty());
+        assert!(!cfg.use_feeds);
     }
 
     /// A config written before `language` existed still speaks Chinese — the field is defaulted,
