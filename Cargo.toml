@@ -3,6 +3,8 @@ name = "pcdn-guard"
 version = "0.1.0"
 edition = "2021"
 description = "Detect and stop PCDN clients from eating your upload bandwidth"
+# The code. The bundled vendor endpoint list in src/rules/mod.rs is derived from a CC BY-SA 4.0
+# community registry and stays under that licence: see LICENSE-data.md.
 license = "Apache-2.0"
 
 [[bin]]
