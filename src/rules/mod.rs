@@ -52,6 +52,7 @@ pub enum Conf {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub id: String,
     pub family: String,
@@ -429,6 +430,48 @@ pub struct Registry {
     pub rules: Vec<Rule>,
 }
 
+/// Refuse a registry file that would go quietly. Three ways a hand-written rule does nothing while
+/// looking like it does something: a misspelt key (which `deny_unknown_fields` turns into an error
+/// instead of a row with no `domains`), a row that can match neither a process nor an endpoint, and
+/// two rows under one id where the later one wins. Domain *syntax* is not judged here — that is the
+/// hosts layer's door, and it refuses with the reason next to the name the operator asked for.
+fn check(extra: &[Rule]) -> anyhow::Result<()> {
+    let mut ids: Vec<&str> = Vec::new();
+    for r in extra {
+        let id = r.id.as_str();
+        if ids.contains(&id) {
+            let id = id.to_owned();
+            anyhow::bail!(t!(
+                "{id} 在同一份文件里出现两次，后一条会盖掉前一条",
+                "{id} appears twice in one file: the later row would silently win"
+            ));
+        }
+        ids.push(id);
+        if r.id.trim().is_empty() {
+            let fam = r.family.clone();
+            anyhow::bail!(t!(
+                "有一条规则没有 id（{fam}），无法被覆盖或解除",
+                "a rule has no id ({fam}), so it can never be overridden or released"
+            ));
+        }
+        if r.exe.is_empty() && r.path.is_empty() && r.domains.is_empty() {
+            let id = id.to_owned();
+            anyhow::bail!(t!(
+                "{id} 既无进程名也无域名，永远匹配不到任何东西",
+                "{id} names no process and no endpoint, so it can never match anything"
+            ));
+        }
+        if let Some(d) = r.domains.iter().find(|d| is_delivery(d)) {
+            let (id, d) = (id.to_owned(), d.clone());
+            anyhow::bail!(t!(
+                "{id} 点名了 {d} —— 那是分发域名，整份文件已拒绝",
+                "{id} names {d}, a delivery domain; the whole file is refused"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Registry {
     pub fn builtin() -> Self {
         Self { rules: builtin() }
@@ -448,6 +491,10 @@ impl Registry {
             }
             serde_json::from_str::<Wrapper>(&text)?.rules
         };
+        // Judged before anything is merged: a file that fails has to leave the table exactly as it
+        // was, not half applied. A reload that keeps the old rules is a stale policy; a reload that
+        // keeps half of a new one is a policy nobody wrote.
+        check(&extra)?;
         let mut rules = self.rules.clone();
         for r in extra {
             // Replaced in place, not removed and appended: `match_proc` takes the *first* rule that
@@ -508,6 +555,55 @@ pub fn glob(pat: &str, s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{glob, is_delivery, Conf, Kind, Registry, Tier};
+
+    /// A rule file is the one place where an operator writes policy by hand, and the failure mode
+    /// worth refusing is the quiet one: a key misspelt by one letter used to parse into a rule with
+    /// no endpoints, and the panel then reported a policy that had never been installed.
+    #[test]
+    fn a_quietly_useless_file_is_refused() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("rules.json");
+        let base = Registry::builtin();
+        let try_load = |body: &str| {
+            std::fs::write(&f, body).unwrap();
+            base.with_file(&f).err().map(|e| e.to_string())
+        };
+        let typo = try_load(
+            r#"[{"id":"lab","family":"Lab","kind":"vendor-net","tier":"hard-block","weight":0,
+                "note":"n","domain":["node.example.com"]}]"#,
+        );
+        assert!(typo.is_some(), "a misspelt `domains` key loaded: {typo:?}");
+        let inert = try_load(
+            r#"[{"id":"lab","family":"Lab","kind":"node-client","tier":"hard-block","weight":5,
+                "note":"n"}]"#,
+        );
+        assert!(inert.is_some(), "a rule matching nothing loaded: {inert:?}");
+        let shadow = try_load(
+            r#"[{"id":"dup","family":"A","kind":"vendor-net","tier":"observe","weight":0,
+                "note":"n","domains":["node.example.com"]},
+               {"id":"dup","family":"B","kind":"vendor-net","tier":"observe","weight":0,
+                "note":"n","domains":["other.example.com"]}]"#,
+        );
+        assert!(shadow.is_some(), "two rows under one id loaded: {shadow:?}");
+        let delivery = try_load(
+            r#"[{"id":"lab","family":"Lab","kind":"vendor-net","tier":"hard-block","weight":0,
+                "note":"n","domains":["p2p.qpic.cn"]}]"#,
+        )
+        .unwrap_or_default();
+        assert!(
+            delivery.contains("qpic.cn"),
+            "a delivery domain loaded: {delivery}"
+        );
+        // The same file written right still loads, so the refusals above are about the mistake and
+        // not about the schema.
+        let good = try_load(
+            r#"[{"id":"lab","family":"Lab","kind":"vendor-net","tier":"hard-block","weight":0,
+                "note":"n","domains":["node.example.com"]}]"#,
+        );
+        assert!(good.is_none(), "a valid file was refused: {good:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn matches() {
