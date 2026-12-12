@@ -1894,6 +1894,7 @@ mod tests {
                 path: vec![],
                 domains: vec![],
                 tier: Tier::Observe,
+                conf: crate::rules::Conf::Verified,
                 weight: 30,
                 note: String::new(),
             }],

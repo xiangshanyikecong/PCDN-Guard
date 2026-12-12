@@ -22,7 +22,8 @@ pub const SINK6: &str = "::";
 pub struct Report {
     /// Newly sinkholed endpoints.
     pub added: Vec<String>,
-    /// Entries refused because they are not plain hostnames (a wildcard needs the DNS layer).
+    /// Entries refused, reason appended: a wildcard needs the DNS layer, and a delivery name must
+    /// never be blackholed no matter which rule asked for it.
     pub refused: Vec<String>,
     /// Endpoints now in the region, including the ones already there.
     pub total: usize,
@@ -652,6 +653,16 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
             }
             continue;
         }
+        // Checked here rather than in the caller because this is the one door: a rule that names
+        // `img.qpic.cn`, an operator file that names it, and a future list that swallows it all
+        // arrive through the same function. hosts is machine-wide, so the app the operator is
+        // trying to keep working is the one that loses its pictures.
+        if crate::rules::is_delivery(&d) {
+            report
+                .refused
+                .push(format!("{d} (delivery domain: never sinkholed)"));
+            continue;
+        }
         if !have.contains(&d) {
             have.push(d.clone());
             report.added.push(d);
@@ -1023,6 +1034,46 @@ mod tests {
         assert!(
             !text.contains("*.71edge"),
             "hosts would carry a bogus line: {text}"
+        );
+        cleanup(&f);
+    }
+
+    /// A rule can be wrong about a name and the file still cannot be: a keyword list that grows into
+    /// `qpic.cn` blackholes Tencent's pictures, and the operator reads that as a broken app rather
+    /// than a broken rule. The peer name in the same call has to survive the trip.
+    #[test]
+    fn a_delivery_name_is_refused_even_when_a_rule_asks() {
+        let f = tmp("hosts4");
+        std::fs::write(&f, stock()).unwrap();
+        let r = apply(
+            &f,
+            &[
+                "p2p.qpic.cn".into(),
+                "GTIMG.com".into(),
+                "mcdn.bilivideo.cn".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            r.added,
+            vec!["mcdn.bilivideo.cn".to_string()],
+            "the peer endpoint was refused too: {:?}",
+            r.added
+        );
+        assert_eq!(
+            r.refused.len(),
+            2,
+            "a delivery host was accepted: {:?}",
+            r.refused
+        );
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("qpic"),
+            "a delivery host reached the file: {text}"
+        );
+        assert!(
+            text.contains("mcdn.bilivideo.cn"),
+            "the cuttable name did not: {text}"
         );
         cleanup(&f);
     }

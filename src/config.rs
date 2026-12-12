@@ -152,6 +152,10 @@ pub struct Config {
     /// Sinkhole the vendor PCDN endpoints in the hosts file while hard-blocking. Needed for the
     /// players that run P2P inside their own process, where there is no helper to cut.
     pub sinkhole_domains: bool,
+    /// Also cut the quarantined endpoints: names the field has not confirmed, or whose cost is
+    /// telemetry and game patches rather than an upload. Off, because an unproven row should not be
+    /// able to break something by default.
+    pub sinkhole_quarantine: bool,
     /// JSON rule registry merged over the built-in rules.
     pub rules: Option<String>,
     /// Append every decision to this file as JSON lines.
@@ -172,6 +176,9 @@ impl Default for Config {
             allow: Vec::new(),
             // Only ever reached from `--mode hard-block`, which is itself opt-in and needs admin.
             sinkhole_domains: true,
+            // Unlike the above, this stays off even in hard-block: it widens the blast radius of a
+            // row nobody has confirmed, which is not what "hard" was ever promised to mean.
+            sinkhole_quarantine: false,
             rules: None,
             log: None,
             language: Lang::default(),
@@ -483,6 +490,7 @@ pub const SAMPLE: &str = r#"{
   "min_up_bps": 262144.0,
   "allow": ["myapp.exe", "*steam*"],
   "sinkhole_domains": true,
+  "sinkhole_quarantine": false,
   "rules": null,
   "log": "decisions.log",
   "language": "zh"
@@ -907,6 +915,9 @@ mod tests {
         let cfg: Config = serde_json::from_str(super::SAMPLE).unwrap();
         assert_eq!(cfg.release_windows, 3);
         assert!(cfg.sinkhole_domains);
+        // The quarantine stays closed in a fresh config: hard-block is the operator opting into
+        // force, not into every row we happen to have shipped.
+        assert!(!cfg.sinkhole_quarantine);
         // `null`, not `"rules.json"`: the sample has to start a working engine on its own, and a
         // registry path is the one key whose value is a file the operator has to create first.
         assert_eq!(cfg.rules, None);

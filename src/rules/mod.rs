@@ -37,6 +37,20 @@ impl std::fmt::Display for Tier {
     }
 }
 
+/// How much the endpoint list itself is trusted. Borrowed from the community registries, which
+/// colour-grade every row: a name that resolves is a weaker claim than a name somebody's capture
+/// agreed with, and the row that is only a guess belongs where it can be dropped in one move.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Conf {
+    /// Confirmed against a vendor's own traffic, ours or the field's: safe to cut on its own.
+    #[default]
+    Verified,
+    /// Plausible but unconfirmed, or known to cost something. Reported, and only sinkholed when
+    /// `sinkhole_quarantine` says so, so one bad guess is a row to delete rather than an outage.
+    Suspect,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rule {
     pub id: String,
@@ -52,12 +66,15 @@ pub struct Rule {
     #[serde(default)]
     pub domains: Vec<String>,
     pub tier: Tier,
+    /// How far this row may be trusted; an operator file that says nothing is `verified`.
+    #[serde(default)]
+    pub conf: Conf,
     /// Score contributed on a name match; keep it below the behavioural evidence.
     pub weight: u8,
     pub note: String,
 }
 
-/// One built-in family entry. Ten fields, and every one of them is a column of the table the
+/// One built-in family entry. Eleven fields, and every one of them is a column of the table the
 /// registry is made of — a struct argument would only rename them at the call sites.
 #[allow(clippy::too_many_arguments)]
 fn rule(
@@ -78,6 +95,7 @@ fn rule(
         path: path.iter().map(|s| s.to_string()).collect(),
         domains: Vec::new(),
         tier,
+        conf: Conf::Verified,
         weight,
         note: note.into(),
     }
@@ -97,6 +115,7 @@ fn vendor(id: &str, family: &str, domains: &[&str], note: &str) -> Rule {
         // The domain layer is the whole point of these rules; `guard` still needs
         // hard-block mode to touch hosts, and `unblock-all` reverts it.
         tier: Tier::HardBlock,
+        conf: Conf::Verified,
         weight: 0,
         note: note.into(),
     }
@@ -107,6 +126,13 @@ impl Rule {
     /// rule `guard` acts on and the vendor rule `block --rules` authors against.
     fn with(mut self, domains: &[&str]) -> Rule {
         self.domains = domains.iter().map(|s| s.to_string()).collect();
+        self
+    }
+
+    /// Move a row into the quarantine: it is listed, explained, and never cut unless the operator
+    /// opens `sinkhole_quarantine`. Same reason a release note keeps an unproven fix out of a build.
+    fn suspect(mut self) -> Rule {
+        self.conf = Conf::Suspect;
         self
     }
 }
@@ -124,6 +150,105 @@ const TENCENT_ENDPOINTS: &[&str] = &[
     "twns.p2ptun.qq.com",
 ];
 const BILIBILI_ENDPOINTS: &[&str] = &["mcdn.bilivideo.cn", "szbdyd.com"];
+
+/// Peer discovery and upload endpoints for the second batch, taken from the community registry
+/// `ucxn/Ban-PCDN_Anti-P2P` (CC BY-SA 4.0, © 哥哥科技) and kept to the rows that registry publishes
+/// in its own hosts export — a keyword in that workbook is a matcher, not a hostname, so rows that
+/// exist only as keywords (`*httpdns*`, `*tracker*`, `*gslb*`) are absent: hosts cannot hold a
+/// wildcard, and writing an apex for one would sinkhole a name nobody confirmed.
+const DOUYU_ENDPOINTS: &[&str] = &[
+    "p2p.douyucdn.cn",
+    "dyp2p-ali.douyucdn.cn",
+    "dyp2p-hw.douyucdn.cn",
+    "p2p-ali.douyucdn.cn",
+    "p2pchunk-hw.douyucdn.cn",
+    "p2pchunk-table.douyucdn.cn",
+    "p2pchunk-ws.douyucdn.cn",
+    "p2plive-ali.douyucdn.cn",
+    "p2plive-ws.douyucdn.cn",
+    "p2pvod-ws.douyucdn.cn",
+];
+
+/// Reporting channels for the same stack. Cutting these does not stop an upload, it stops the
+/// vendor learning that the upload stopped, so they sit in the quarantine by default: the operator
+/// who wants the telemetry gone has one flag to raise rather than a rule to write.
+const DOUYU_TELEMETRY: &[&str] = &[
+    "p2perrorlog.douyucdn.cn",
+    "p2plog.douyucdn.cn",
+    "p2pupgrade.gamedl.qq.com",
+    "p2pupdate.gamedl.qq.com",
+];
+
+/// STUN servers these clients ask for their own reflexive address. NAT traversal is the load-bearing
+/// part of a node that has to accept inbound peers, and a live app that loses STUN still plays: it
+/// falls back to relayed or CDN delivery.
+const DISCOVERY_ENDPOINTS: &[&str] = &[
+    "stun.douyucdn.cn",
+    "stun1.douyucdn.cn",
+    "stun.hitv.com",
+    "cdnnodedns.cn",
+];
+
+/// Purpose-built bandwidth-revenue vendors: their whole product is a node, and no desktop app a
+/// user pressed lives under these names.
+const NODE_VENDORS: &[&str] = &[
+    "ppio.cloud",
+    "bsccdn.net",
+    "onethingpcs.com",
+    "nexusedgeio.com",
+    "tianwenca.com",
+    "pkoplink.com",
+    "kuiniuca.com",
+    "saxysec.com",
+    "uhabo.com",
+    "ietheivaicai.com",
+    "yfp2p.net",
+    "yfcdn.net",
+    "yfcloud.com",
+    "p2cdn.com",
+];
+
+/// The names that carry pictures, code, logins and licences rather than peer upload. The upstream
+/// registry keeps a reverse list for the same reason: a matcher wide enough to catch `p2p` also
+/// catches `qpic`, and a sinkholed image host is indistinguishable from a broken app. Matched as a
+/// registrable suffix, so `p2p.qq.com` stays cuttable while `p2p.qpic.cn` never is.
+pub const PROTECTED: &[&str] = &[
+    // Bilibili: the video, the art, the site. `bilivideo.cn` is *not* here — that is where mcdn
+    // lives, and `szbdyd.com` is the peer apex.
+    "hdslb.com",
+    "bilivideo.com",
+    "bilibili.com",
+    // Tencent assets and accounts. Not `qq.com`: the HCDN endpoints are under it.
+    "qpic.cn",
+    "qlogo.cn",
+    "gtimg.com",
+    "gtimg.cn",
+    "idqqimg.com",
+    // iQiyi/ByteDance/Alibaba static and object storage. Not `iqiyi.com` (tpa-hcdn is under it)
+    // and not `pstatp.com`'s peers: only the picture and bucket hosts.
+    "qiyipic.com",
+    "myqcloud.com",
+    "myalicdn.com",
+    "alicdn.com",
+    "byteimg.com",
+    "pstatp.com",
+    // The operating system and the app stores: a guard that can isolate a host from its own
+    // updates is a guard nobody should run elevated.
+    "microsoft.com",
+    "windowsupdate.com",
+    "msftconnecttest.com",
+    "apple.com",
+    "mzstatic.com",
+];
+
+/// Whether a name belongs to delivery rather than to a peer. Compared on label boundaries so a
+/// protected apex also protects its own subdomains.
+pub fn is_delivery(domain: &str) -> bool {
+    let d = domain.trim().to_ascii_lowercase();
+    PROTECTED
+        .iter()
+        .any(|p| d == *p || d.ends_with(&format!(".{p}")))
+}
 
 /// A seed list, not an authority: name signals only ever *add* to the behavioural score.
 /// The community registry (same schema, signed JSON) is meant to replace it wholesale.
@@ -205,6 +330,64 @@ pub fn builtin() -> Vec<Rule> {
             BILIBILI_ENDPOINTS,
             "Bilibili's own P2P stack. Not bilivideo.com or hdslb.com: those serve the video and art.",
         ),
+        vendor(
+            "douyu-p2p",
+            "Douyu P2P endpoints",
+            DOUYU_ENDPOINTS,
+            "Chunk and live pull endpoints for Douyu's viewer-to-viewer delivery, plus the ali/hw/ws \
+             scheduling variants. The stream itself comes from the plain *.douyucdn.cn edges, and the \
+             p2p names all say p2p, p2pchunk or p2plive in the label.",
+        ),
+        vendor(
+            "huya-p2p",
+            "Huya P2P endpoints",
+            &["p2p.huya.com"],
+            "The only Huya name the registry publishes as safe to cut; the rest of *.huya.com serves \
+             the stream.",
+        ),
+        vendor(
+            "kuaishou-pcdn",
+            "Kuaishou PCDN endpoints",
+            &[
+                "pcdn.yximgs.com",
+                "p2p.pull.yximgs.com",
+                "p2p-v2.pull.yximgs.com",
+            ],
+            "Short-video PCDN: the pull endpoints are how a phone uploads clips to other viewers. \
+             yximgs.com itself is the image host, so only these three labels are cut.",
+        ),
+        vendor(
+            "xiaohongshu-pcdn",
+            "Xiaohongshu PCDN endpoints",
+            &["xycdn.com"],
+            "Xiaohongshu's own node domain. The apex is cuttable because nothing but the node stack \
+             resolves under it.",
+        ),
+        vendor(
+            "node-vendors",
+            "Bandwidth-revenue vendor domains",
+            NODE_VENDORS,
+            "Commercial PCDN operators: ppio, oneThing, the yf* fleet and the rest. No consumer app \
+             the user pressed is installed under one of these names, which is what makes the apex \
+             safe where a video vendor's is not.",
+        ),
+        vendor(
+            "nat-discovery",
+            "NAT traversal and peer discovery",
+            DISCOVERY_ENDPOINTS,
+            "STUN servers and the node-DNS resolver a client uses to find its own reflexive address. \
+             Losing these leaves relayed and CDN delivery intact; a node that cannot publish its \
+             mapping cannot accept inbound peers.",
+        ),
+        vendor(
+            "p2p-telemetry",
+            "P2P reporting channels (quarantined)",
+            DOUYU_TELEMETRY,
+            "Upload-side logging and the WeGame P2P updater. Cutting them costs the vendor its \
+             feedback and can slow a game patch, while leaving the peer path working, so they stay \
+             behind sinkhole_quarantine rather than in the default cut.",
+        )
+        .suspect(),
         rule(
             "node-by-name",
             "Bandwidth-revenue node client",
@@ -324,7 +507,7 @@ pub fn glob(pat: &str, s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{glob, Kind, Registry, Tier};
+    use super::{glob, is_delivery, Conf, Kind, Registry, Tier};
 
     #[test]
     fn matches() {
@@ -404,6 +587,75 @@ mod tests {
                     r.id
                 );
             }
+        }
+    }
+
+    /// The reverse list is the real guard rail, not one test per vendor: every shipped endpoint,
+    /// builtin or operator-written, has to clear it before it reaches the file.
+    #[test]
+    fn no_builtin_endpoint_lands_on_a_delivery_name() {
+        let reg = Registry::builtin();
+        for r in &reg.rules {
+            for d in &r.domains {
+                assert!(!is_delivery(d), "{}: {d} is on the delivery list", r.id);
+            }
+        }
+    }
+
+    /// Protection is a label boundary, not a substring: `qpic.cn` protects `img.xiaohongshu`-style
+    /// asset hosts and `p2p.qpic.cn`, and it must not be so loose that an attacker-chosen
+    /// `qpic.cn.evil.tld` reads as protected, nor so tight that it spares a peer host merely
+    /// because the apex shares a suffix with something else.
+    #[test]
+    fn protection_stops_at_the_label_boundary() {
+        assert!(is_delivery("qpic.cn"));
+        assert!(is_delivery("IMG.QPIC.CN"));
+        assert!(
+            is_delivery("p2p.qpic.cn"),
+            "an asset host says p2p, that is not a node"
+        );
+        assert!(is_delivery("a.b.windowsupdate.com"));
+        assert!(!is_delivery("qpic.cn.evil.example"));
+        assert!(!is_delivery("notqpic.cn"));
+        assert!(
+            !is_delivery("p2p.qq.com"),
+            "qq.com is not protected: the endpoints live under it"
+        );
+        assert!(
+            !is_delivery("mcdn.bilivideo.cn"),
+            "the bilibili peer apex stays cuttable"
+        );
+    }
+
+    /// Quarantine means the row is still shipped, explained and restorable: a name the field has not
+    /// confirmed belongs in the list with a flag, not in a fork nobody can find later.
+    #[test]
+    fn quarantined_rows_are_kept_and_labeled() {
+        let reg = Registry::builtin();
+        let q = reg
+            .rules
+            .iter()
+            .filter(|r| r.conf == Conf::Suspect)
+            .collect::<Vec<_>>();
+        assert!(
+            !q.is_empty(),
+            "nothing is quarantined: the tier is decoration"
+        );
+        for r in &q {
+            assert!(!r.domains.is_empty(), "{} quarantines no endpoint", r.id);
+        }
+        // The families the registry publishes as safe stay actionable without a flag.
+        for id in [
+            "douyu-p2p",
+            "node-vendors",
+            "nat-discovery",
+            "bilibili-mcdn",
+        ] {
+            assert_eq!(
+                reg.find(id).map(|r| r.conf),
+                Some(Conf::Verified),
+                "{id} is not verified"
+            );
         }
     }
 

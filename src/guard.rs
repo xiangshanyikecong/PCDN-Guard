@@ -513,7 +513,7 @@ impl Engine {
             // whitelist protects gets no endpoint cut either: `allow` means leave it alone. And
             // neither does one they just released by hand, or "restore" would last one window.
             if sink_open && spared_by.is_none() && !held {
-                if let Some(doms) = endpoints_for(&self.reg, v) {
+                if let Some(doms) = endpoints_for(&self.reg, v, self.cfg.sinkhole_quarantine) {
                     let more = endpoints_to_cut(
                         doms,
                         &self.sunk,
@@ -1047,8 +1047,8 @@ impl Engine {
                     self.say(
                         Kind::Sink,
                         &t!(
-                            "hosts：已拒绝 {x}（通配后缀要改 DNS 层）",
-                            "hosts: refused {x} (a suffix needs the DNS layer)"
+                            "hosts：已拒绝 {x}（原因见括号）",
+                            "hosts: refused {x} (the reason is in parentheses)"
                         ),
                     );
                 }
@@ -1730,14 +1730,23 @@ fn earns_block(
 
 /// The endpoints that go with the family a verdict blames. Gated on the same evidence bar as
 /// an action, because a sinkhole is the harsher lever: it affects every process on the machine
-/// and survives the run. A free function on purpose — it is called from inside the verdict loop,
-/// where the judge's mutable borrow is still live and a `&self` method would overlap it.
-fn endpoints_for<'r>(reg: &'r Registry, v: &crate::score::Verdict) -> Option<&'r [String]> {
+/// and survives the run. A quarantined family waits for `sinkhole_quarantine` on top of that bar —
+/// an unconfirmed name is not the same claim as a confirmed one, and hard-block mode alone does not
+/// upgrade a guess into a fact.
+///
+/// Free function on purpose — it is called from inside the verdict loop, where the judge's mutable
+/// borrow is still live and a `&self` method would overlap it.
+fn endpoints_for<'r>(
+    reg: &'r Registry,
+    v: &crate::score::Verdict,
+    quarantine: bool,
+) -> Option<&'r [String]> {
     if v.level < Level::Suspect {
         return None;
     }
     let id = v.rule.as_deref()?;
     reg.find(id)
+        .filter(|r| r.conf == crate::rules::Conf::Verified || quarantine)
         .filter(|r| !r.domains.is_empty())
         .map(|r| r.domains.as_slice())
 }
