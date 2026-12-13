@@ -1693,14 +1693,19 @@ fn feed_line(m: &crate::rules::feed::Meta, on: bool) -> String {
     let r = m.rules;
     let e = m.endpoints;
     let age = m.shown_age();
+    // The switch and the merge are different facts. A cached list the config never names, or one that
+    // clashed and was dropped, is not "in effect" however `use_feeds` reads — and the reason an operator
+    // opens this card is to find out whether a name came from the list they added.
     let state = if !on {
         t!("未启用", "not in effect")
+    } else if !m.merged {
+        t!("已缓存，本次未合并", "cached, not merged this run")
     } else if m.stale() {
         t!("已过期，仍按上次内容", "stale, last content still used")
     } else {
         t!("已生效", "in effect")
     };
-    let cut = m.delivery + m.syntax + m.over_cap + m.shadowed;
+    let cut = m.delivery + m.syntax + m.over_cap + m.shadowed + m.process_count;
     if cut == 0 {
         t!(
             "{a} · {r} 条规则 / {e} 个端点 · {age} · {state}",
@@ -1827,17 +1832,19 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
             ui.label(
                     RichText::new(t!(
                         "没有订阅清单：这里的域名只来自内置规则表。要订阅一份社区清单，先跑 \
-                         `pcdn-guard feed --url https://…` 取回它，再在配置里开启 use_feeds。",
+                         `pcdn-guard feed --url https://…` 取回它，再把同一个地址写进配置的 feeds，并开启 use_feeds。",
                         "no subscribed list: every endpoint here comes from the built-in table. To follow a \
-                         community list, fetch it once with `pcdn-guard feed --url https://...`, then turn \
-                         on `use_feeds` in the config."
+                         community list, fetch it once with `pcdn-guard feed --url https://...`, then write \
+                         that same URL into `feeds` in the config and turn on `use_feeds` — a cached list \
+                         nobody declared is never loaded."
                     ))
                     .size(12.0)
                     .color(p.text_muted),
                 );
         } else {
             for m in &panel.feeds {
-                ui.label(RichText::new(feed_line(m, on)).size(12.0).color(if on {
+                let live = on && m.merged;
+                ui.label(RichText::new(feed_line(m, on)).size(12.0).color(if live {
                     p.text_secondary
                 } else {
                     p.text_muted
@@ -1848,11 +1855,13 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
             ui.add_space(6.0);
             ui.label(
                     RichText::new(t!(
-                        "订阅清单只补充名字与出处：处置哪条流程、断不断，仍由本地规则与档位决定；\
-                         远程清单改不了这些，也不会自己更新 —— 要重新取回，再跑一次 feed。",
-                        "a subscribed list adds names and attribution only: what gets acted on is still \
-                         decided by the local rules and the tier, a fetched file cannot change that, and \
-                         nothing here re-downloads on its own — run `feed` again to refresh a list."
+                        "订阅清单只补充名字与端点：进程匹配会被去掉，处置哪条流程、断不断，仍由本地规则与档位决定；\
+                         要切断订阅里的域名，请用 block --rules <id>。远程清单也不会自己更新 —— \
+                         重新取回请跑 `pcdn-guard feed --all`。",
+                        "a subscribed list adds names and endpoints only: its process matchers are dropped, so \
+                         what gets acted on is still decided by the local rules and the tier, and cutting a \
+                         subscribed domain is `block --rules <id>`. Nothing here re-downloads on its own — \
+                         run `pcdn-guard feed --all` to refresh the declared lists."
                     ))
                     .size(11.5)
                     .color(p.text_muted),
@@ -2731,6 +2740,7 @@ mod tests {
             fetched_at: secs,
             rules: 3,
             endpoints: 61,
+            merged: true,
             ..Default::default()
         };
         let on = with_lang(Lang::En, || feed_line(&m, true));
@@ -2744,9 +2754,19 @@ mod tests {
         assert!(!on.contains("not taken"), "{on}");
         let off = with_lang(Lang::En, || feed_line(&m, false));
         assert!(off.contains("not in effect"), "{off}");
+        // A list sitting in the cache that this run never merged is the third answer, and it must not
+        // borrow either of the other two words.
+        let apart = crate::rules::feed::Meta {
+            merged: false,
+            ..m.clone()
+        };
+        let cached = with_lang(Lang::En, || feed_line(&apart, true));
+        assert!(cached.contains("cached, not merged"), "{cached}");
+        assert!(!cached.contains("in effect"), "{cached}");
         // An undated sidecar is not reported as updated a moment ago.
         let undated = crate::rules::feed::Meta {
             attribution: "Community list".into(),
+            merged: true,
             ..Default::default()
         };
         assert!(
@@ -2760,6 +2780,7 @@ mod tests {
             fetched_at: secs - 8 * 24 * 3600,
             shadowed: 2,
             delivery: 1,
+            merged: true,
             ..Default::default()
         };
         let en_old = with_lang(Lang::En, || feed_line(&old, true));

@@ -189,10 +189,12 @@ pub struct Panel {
     pub floor_bps: f64,
     pub max_actions: usize,
     pub release_windows: u32,
-    /// Subscribed rule lists this run knows about. Present whether or not `feeds_on` says they were
-    /// merged: a support report that showed only a rule count could not tell a fetched name from a
-    /// built-in one, which is the question the report exists to answer.
+    /// Subscribed rule lists this run knows about. Present whether or not they were merged, and each one
+    /// says for itself through `merged`: a support report that showed only a rule count could not tell a
+    /// fetched name from a built-in one, which is the question the report exists to answer.
     pub feeds: Vec<crate::rules::feed::Meta>,
+    /// The config switch, kept beside the per-list answer because the two say different things: this is
+    /// what the operator asked for, `merged` is what this run did.
     pub feeds_on: bool,
 }
 
@@ -265,9 +267,10 @@ pub struct Engine {
     rows: Vec<ProcRow>,
     snap: Option<Snapshot>,
     /// The subscription lists this run knows about, from the sidecars read at start: the ones that
-    /// merged when `use_feeds` is on, otherwise every cached list. Copied to the panel so a front end
-    /// can answer "whose list named this endpoint, and how old is it" without touching the disk or the
-    /// network while the loop runs.
+    /// merged when `use_feeds` is on, otherwise every cached list. Each carries its own `merged`, so a
+    /// list that is on disk but was never declared cannot render as in effect. Copied to the panel so a
+    /// front end can answer "whose list named this endpoint, and how old is it" without touching the
+    /// disk or the network while the loop runs.
     feed_metas: Vec<crate::rules::feed::Meta>,
 }
 
@@ -281,21 +284,7 @@ impl Engine {
         // fatal: the built-ins have to keep working when a publisher's server does not.
         let mut feed_lines: Vec<Line> = Vec::new();
         let feed_metas = if cfg.use_feeds && !cfg.feeds.is_empty() {
-            let (rows, metas, notes) = crate::rules::feed::load_all(&cfg.feeds);
-            for m in &metas {
-                let a = m.shown();
-                let r = m.rules;
-                let e = m.endpoints;
-                let age = m.shown_age();
-                feed_lines.push(Line {
-                    t: 0.0,
-                    kind: Kind::Info,
-                    text: t!(
-                        "订阅生效：{a}，{r} 条规则 / {e} 个端点，{age}（只作归因与端点，处置仍看本地规则）",
-                        "feed in effect: {a}, {r} rule(s) / {e} endpoint(s), {age} (attribution and endpoints only; enforcement stays local)"
-                    ),
-                });
-            }
+            let (rows, mut metas, notes) = crate::rules::feed::load_all(&cfg.feeds);
             for n in &notes {
                 feed_lines.push(Line {
                     t: 0.0,
@@ -306,7 +295,27 @@ impl Engine {
             // Merged once, and on failure the table is left exactly as it was: a feed whose rows clash
             // with the built-ins (two lists naming one id) must not half-apply.
             match reg.with_rows(&rows) {
-                Ok(next) => reg = next,
+                Ok(next) => {
+                    reg = next;
+                    // Said after the merge, because it is the merge that makes it true. A run that logged
+                    // "feed in effect" and then dropped the rows on a clash would leave the operator
+                    // reading a table they do not have.
+                    for m in &mut metas {
+                        m.merged = true;
+                        let a = m.shown();
+                        let r = m.rules;
+                        let e = m.endpoints;
+                        let age = m.shown_age();
+                        feed_lines.push(Line {
+                            t: 0.0,
+                            kind: Kind::Info,
+                            text: t!(
+                                "订阅生效：{a}，{r} 条规则 / {e} 个端点，{age}（只给名字与出处，进程匹配已去掉，处置仍看本地规则）",
+                                "feed in effect: {a}, {r} rule(s) / {e} endpoint(s), {age} (names and attribution only; its process matchers were dropped, enforcement stays local)"
+                            ),
+                        });
+                    }
+                }
                 Err(e) => {
                     let e = e.to_string();
                     feed_lines.push(Line {
@@ -1114,6 +1123,18 @@ impl Engine {
                         ),
                     );
                 }
+                for x in &r.released {
+                    let d = x.clone();
+                    self.say(
+                        Kind::Sink,
+                        &t!(
+                            "hosts：{d} 是本版本保护的分发域名，早前写下的条目已撤下",
+                            "hosts: {d} is a delivery name this build protects, so the entry written under it has been taken back out"
+                        ),
+                    );
+                    self.sunk.remove(&d);
+                    self.own_hosts.remove(&d);
+                }
                 if !r.added.is_empty() {
                     let added = r.added.len();
                     let total = r.total;
@@ -1797,6 +1818,13 @@ fn earns_block(
 /// and survives the run. A quarantined family waits for `sinkhole_quarantine` on top of that bar —
 /// an unconfirmed name is not the same claim as a confirmed one, and hard-block mode alone does not
 /// upgrade a guess into a fact.
+///
+/// `v.rule` is the id of the *process* row the judge matched, so a row that names only endpoints — a
+/// built-in vendor family with no executable, or any subscribed list, which [`crate::rules::feed`]
+/// strips of matchers before it reaches the table — never appears here. Its endpoints are still real
+/// and still listed in `status`, and cutting them stays an act the operator names: `block --rules <id>`.
+/// Feeding a fetched domain list straight into the sinkhole would be exactly the authority this layer
+/// refuses, and it would be machine-wide for every process at once.
 ///
 /// Free function on purpose — it is called from inside the verdict loop, where the judge's mutable
 /// borrow is still live and a `&self` method would overlap it.

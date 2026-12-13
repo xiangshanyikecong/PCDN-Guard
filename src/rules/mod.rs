@@ -262,7 +262,12 @@ pub const PROTECTED: &[&str] = &[
 /// Whether a name belongs to delivery rather than to a peer. Compared on label boundaries so a
 /// protected apex also protects its own subdomains.
 pub fn is_delivery(domain: &str) -> bool {
-    let d = domain.trim().to_ascii_lowercase();
+    // The root dot is dropped first: `qpic.cn.` is the same name to a resolver as `qpic.cn`, and a
+    // sinkhole acts on what the resolver answers. A caller that normalises — the hosts layer, the feed
+    // parser — never notices the difference, but a `rules` row written by hand, or a fetched one from a
+    // publisher who copied names out of a zone file, would step around the one check that is supposed to
+    // make blocking a vendor's static host impossible.
+    let d = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     PROTECTED
         .iter()
         .any(|p| d == *p || d.ends_with(&format!(".{p}")))
@@ -504,8 +509,14 @@ impl Registry {
 
     /// Merge rows that are already in hand. Split from [`Registry::with_file`] because a subscribed
     /// list arrives from a cache the feed layer has already read and capped, and because the order the
-    /// two kinds of source go in matters: feeds first, then the operator's own file, so a name written
-    /// by hand always outranks a name fetched from somebody else's server.
+    /// two kinds of source go in matters: feeds first, then the operator's own file.
+    ///
+    /// The order only holds because of what the feed layer leaves behind. `match_proc` takes the first
+    /// row that matches, so a fetched row carrying `exe` or `path` would sit in front of the local
+    /// policy for that process and decide its tier — which is how a remote list would get to stop a
+    /// hard-block rule from firing. [`crate::rules::feed::tame`] therefore strips both fields, and a
+    /// merged feed row can contribute endpoints and a name and nothing else. Overriding a row by `id`
+    /// still works: it is replaced where it stands, never moved.
     pub fn with_rows(&self, extra: &[Rule]) -> anyhow::Result<Self> {
         // Judged before anything is merged: a file that fails has to leave the table exactly as it
         // was, not half applied. A reload that keeps the old rules is a stale policy; a reload that

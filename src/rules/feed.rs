@@ -11,13 +11,18 @@
 //!
 //! Concretely, every row that arrives through here is rewritten before it can reach the table:
 //!
-//! - `tier` is forced to `Observe` — a fetched row can identify a process and carry endpoints, it can
-//!   never authorise a throttle, a datagram cut or a block. That stays the operator's decision, made
-//!   locally in `rules`, and `mode: hard-block` does not reopen it.
-//! - `conf` is forced to `Suspect` — the row's endpoints land in the quarantine, so they are visible
-//!   in `status`, cuttable by name through `block --rules`, and only auto-sinkholed once
+//! - `exe` and `path` are emptied — a fetched row may carry endpoints, it never gets to name a process.
+//!   This is the load-bearing one, because a process match is the only thing that puts a row in front of
+//!   the judge: kept, one line of somebody else's JSON could take a running process's identity away from
+//!   the rules on this machine, and with it the tier that decides whether anything is done about it.
+//!   A row left holding nothing once its matchers are gone is dropped and counted in `process_count`.
+//!   The consequence, stated plainly: a subscribed endpoint is cut by an operator naming it
+//!   (`block --rules <id>`), not by a verdict about a process the feed pointed at.
+//! - `tier` is forced to `Observe` and `conf` to `Suspect` — the row's endpoints land in the
+//!   quarantine, so they are visible in `status` and only auto-sinkholed once
 //!   `sinkhole_quarantine` is raised. A list cannot promote itself out of the quarantine by asserting
-//!   `"conf": "verified"` in its own file.
+//!   `"conf": "verified"` in its own file, and it cannot pre-authorise an action it is not allowed to
+//!   ask for either.
 //! - `weight` is capped at [`MAX_FEED_WEIGHT`], the highest weight a built-in row carries, so a remote
 //!   name can never out-shout the evidence collected from this machine's own sockets.
 //! - a row whose `id` already belongs to a built-in is dropped rather than merged, and counted: a
@@ -41,6 +46,10 @@ pub const MAX_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_RULES: usize = 400;
 /// Largest number of endpoints accepted across the feed, hosts-format lists included.
 pub const MAX_DOMAINS: usize = 4096;
+/// Largest sidecar read at once. A generation pointer carries a few hundred bytes of JSON; anything
+/// bigger is not one, and reading it anyway would let a replaced metadata file decide how much memory
+/// a startup spends.
+pub const MAX_META_BYTES: u64 = 64 * 1024;
 /// The highest `weight` any built-in row carries, and therefore the ceiling for a fetched one.
 pub const MAX_FEED_WEIGHT: u8 = 25;
 /// Longest declared attribution kept from a feed, in characters.
@@ -71,6 +80,11 @@ pub struct Parsed {
     pub over_cap: usize,
     /// Rows dropped because a built-in already answers to that `id`.
     pub shadowed: usize,
+    /// Rows dropped because the only thing they named was a process, which a remote list may not do.
+    pub process_only: usize,
+    /// Endpoints taken from the feed-wide [`MAX_DOMAINS`] budget so far, shared by the bulk and the
+    /// `rules` shapes so one of them cannot bypass the other.
+    budget: usize,
 }
 
 impl Parsed {
@@ -110,6 +124,14 @@ pub struct Meta {
     pub syntax: usize,
     pub over_cap: usize,
     pub shadowed: usize,
+    /// Rows that named only a process and were therefore not taken at all.
+    pub process_count: usize,
+    /// Whether *this* run merged the list. Written to the cache as false, because a sidecar is a record
+    /// of what was fetched, not a claim about what a later process did with it: the engine sets it when
+    /// the rows actually reach the table, and the panel reads it back. Without the field a list that is
+    /// cached but not declared in `feeds` renders as "in effect", which is the difference between a
+    /// setting to find and a command to run.
+    pub merged: bool,
 }
 
 impl Meta {
@@ -153,7 +175,7 @@ impl Meta {
         }
         let host = https_origin(&self.url)
             .map(|(h, _)| h)
-            .unwrap_or_else(|_| self.url.clone());
+            .unwrap_or_else(|_| redact(&self.url));
         t!("订阅自 {host}", "subscribed from {host}")
     }
 }
@@ -195,18 +217,102 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(root.join("pcdn-guard").join("feeds"))
 }
 
-/// Where a URL's body and sidecar are cached. The digest of the URL is part of both names so two
-/// feeds on the same host (`…/a.json`, `…/b.json`, one host serving two branches) cannot collide into
-/// one file that silently replaces the other.
-pub fn cache_paths(url: &str) -> Option<(PathBuf, PathBuf)> {
-    let dir = cache_dir()?;
+/// The file name a URL's cache is written under. The host and path make it readable in a directory
+/// listing, and the digest of the *whole* URL — scheme, port and query included — is what keeps two
+/// lists apart: `host:443/a.json` and `host:8443/a.json` have the same host, the same path and nothing
+/// in common, and a name built from `{host}{path}` alone would let one overwrite the other.
+fn stem(url: &str) -> Option<String> {
     let (host, path) = https_origin(url).ok()?;
     let digest = crate::win::sha256_hex(url.as_bytes()).ok()?;
-    let stem = format!("{}-{}", slug(&format!("{host}{path}"), 40), &digest[..10]);
-    Some((
-        dir.join(format!("{stem}.feed")),
-        dir.join(format!("{stem}.feed.meta.json")),
+    Some(format!(
+        "{}-{}",
+        slug(&format!("{host}{path}"), 40),
+        &digest[..10]
     ))
+}
+
+/// Where a URL's sidecar lives. It is the only fixed name in the cache: the body of the current
+/// generation is reached through the digest written in here, which is what makes a refresh a pointer
+/// move rather than an edit of the file somebody else is reading.
+pub fn sidecar_path(url: &str) -> Option<PathBuf> {
+    Some(cache_dir()?.join(format!("{}.feed.meta.json", stem(url)?)))
+}
+
+/// The body file for one generation, named after the digest of the bytes it holds. A new list is
+/// therefore a *new file*, and the previous generation is still on disk until the sidecar has been
+/// moved to point at the new one.
+///
+/// `None` for anything that is not shaped like a digest: the value comes out of a file in a
+/// user-writable directory, and slicing it without asking is how a truncated string becomes a panic.
+pub fn body_path(url: &str, digest: &str) -> Option<PathBuf> {
+    let d = digest.trim();
+    if d.len() < 16 || !d.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(cache_dir()?.join(format!("{}.{}.feed", stem(url)?, &d[..16])))
+}
+
+/// Which body the sidecar says is current, and the reason it cannot be trusted when it does not say.
+fn pointed_body(url: &str, meta: &Meta) -> anyhow::Result<PathBuf> {
+    if meta.sha256.trim().is_empty() {
+        anyhow::bail!(t!(
+            "订阅缓存没有记录指纹，请重新取回一次",
+            "the cached feed records no digest; fetch it again"
+        ));
+    }
+    let body = body_path(url, &meta.sha256).ok_or_else(|| {
+        anyhow::anyhow!(t!(
+            "订阅缓存记录的指纹不是一个 SHA-256，请重新取回一次",
+            "the cached feed records something that is not a digest; fetch it again"
+        ))
+    })?;
+    Ok(body)
+}
+
+/// Every body file a URL owns, so a drop or a refresh can clean up the generations that nothing
+/// points at any more.
+fn bodies(url: &str) -> Vec<PathBuf> {
+    let (Some(dir), Some(prefix)) = (cache_dir(), stem(url)) else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with(&prefix) && n.ends_with(".feed")
+                })
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Read a file without letting it decide how much memory this process spends. The limit is checked a
+/// byte at a time past the cap, so an oversized file is named by its size rather than buffered first —
+/// the cache directory is user-writable, and a body replaced by a symlink to something enormous has
+/// to fail this way rather than at the allocator.
+fn read_bounded(path: &Path, limit: u64) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    f.take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    if buf.len() as u64 > limit {
+        let n = std::fs::metadata(path)
+            .map(|m| m.len())
+            .unwrap_or(buf.len() as u64);
+        let at = path.display();
+        anyhow::bail!(t!(
+            "{at} 有 {n} 字节，超过 {limit} 的上限",
+            "{at} is {n} bytes, over the limit of {limit}"
+        ));
+    }
+    Ok(buf)
 }
 
 /// A URL turned into something safe to put in a file name: lowercased, non-name characters folded to
@@ -275,9 +381,10 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
         .strip_prefix("https://")
         .or_else(|| u.strip_prefix("HTTPS://"))
     else {
+        let shown = redact(u);
         anyhow::bail!(t!(
-            "订阅必须是 https:// 开头：{u}",
-            "a feed has to be an https:// URL, and this is not one: {u}"
+            "订阅必须是 https:// 开头：{shown}",
+            "a feed has to be an https:// URL, and this is not one: {shown}"
         ));
     };
     let (authority, path) = match rest.find('/') {
@@ -338,6 +445,65 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
     Ok((host.to_ascii_lowercase(), path.to_owned()))
 }
 
+/// A URL as it may be repeated back to a terminal.
+///
+/// The rejection paths name what the operator typed so the message says which line is wrong, and a
+/// `user:token@` in a feed URL is exactly the thing that must not land in a console scrollback, a log
+/// file, or a screenshot of either. The authority's host and the path — the part that identifies which
+/// list this is — survive; the credential in front of them does not.
+fn redact(u: &str) -> String {
+    let (scheme, rest) = match u.split_once("://") {
+        Some((s, r)) => (Some(s), r),
+        None => (None, u),
+    };
+    let at = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(at);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => match scheme {
+            Some(s) => format!("{s}://***@{host}{path}"),
+            None => format!("***@{host}{path}"),
+        },
+        None => u.to_owned(),
+    }
+}
+
+/// A feed URL in the form this tool is willing to print: the origin, with any credential in front of it
+/// folded to `***`. Every line a run writes about a subscription — a failure, a `status` row, a panel
+/// label — goes through here, because the string that failed a check is the string that may carry a
+/// token, and a console scrollback is not where that belongs.
+pub fn shown_url(url: &str) -> String {
+    match https_origin(url) {
+        Ok((host, path)) => format!("https://{host}{}", cut_query(&path)),
+        Err(_) => redact(url),
+    }
+}
+
+/// The part of a path that is a location rather than a credential: a private feed is often addressed as
+/// `list.json?token=…`, and the token half belongs in the config file, not in the terminal.
+fn cut_query(path: &str) -> &str {
+    let at = path.find(['?', '#']).unwrap_or(path.len());
+    &path[..at]
+}
+
+/// Whether a body opens with an adblock header rather than with JSON. `[Adblock Plus 2.0]` is the first
+/// line of every EasyList-format file, and it begins with the same bracket that sends a body to the JSON
+/// reader — where it fails as malformed and the whole list is lost over a line the text reader discards
+/// as a comment anyway. Anything else that opens with a bracket stays on the JSON path, so a truncated
+/// array still reports the error it actually has.
+fn is_adblock_head(text: &str) -> bool {
+    let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let l = line.to_ascii_lowercase();
+    l.starts_with('[')
+        && l.ends_with(']')
+        && !l.contains('"')
+        && !l.contains(':')
+        && ["adblock", "abp", "ublock"]
+            .iter()
+            .any(|k| l.trim_matches(['[', ']']).starts_with(k))
+}
+
 /// Read a fetched body: detect the format, cap and rewrite every row, and count what was dropped.
 ///
 /// Called with the bytes exactly as they arrived and *before* anything is published, so a list that
@@ -353,7 +519,9 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Parsed> {
         ))
     })?;
     let trimmed = text.trim_start();
-    let mut out = if trimmed.starts_with('[') || trimmed.starts_with('{') {
+    let mut out = if is_adblock_head(trimmed) {
+        from_lines(text)?
+    } else if trimmed.starts_with('[') || trimmed.starts_with('{') {
         from_json(trimmed)?
     } else {
         from_lines(text)?
@@ -367,12 +535,34 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Parsed> {
     }
     let builtins = super::builtin();
     let ids: Vec<&str> = builtins.iter().map(|r| r.id.as_str()).collect();
+    // Every name the file carries is looked at before any of them are dropped: a delivery domain parked
+    // past the endpoint cap has to refuse the feed exactly as one inside the cap does. Truncating first
+    // would turn the cap into a way to hide a name from the check that is supposed to catch it.
+    for r in &out.rows {
+        if let Some(d) = r.domains.iter().find(|d| is_delivery(d)) {
+            let (id, d) = (r.id.clone(), d.clone());
+            anyhow::bail!(t!(
+                "{id} 点名了 {d} —— 那是分发域名，整份清单已拒绝",
+                "{id} names {d}, a delivery domain; the whole feed is refused"
+            ));
+        }
+    }
+    // Counted before anything is truncated: a row that arrived naming only a process is the shape this
+    // layer refuses, and a row the endpoint cap happened to starve is a different fact — one the
+    // `over_cap` figure already tells.
+    out.process_only = out.rows.iter().filter(|r| r.domains.is_empty()).count();
+    // The bulk shapes already paid for the budget while they were read; charging the `rules` rows is the
+    // part `push_domains` could not do, because it never saw them.
+    if out.format == "rules" {
+        out.budget_rows();
+    }
     tame(&mut out.rows, &ids, &mut out.shadowed, out.format);
     if out.rows.is_empty() {
-        let (d, s, k) = (out.delivery, out.syntax, out.shadowed);
+        let (d, s, k, p) = (out.delivery, out.syntax, out.shadowed, out.process_only);
         anyhow::bail!(t!(
-            "订阅清单里没有可用的规则（分发域名 {d} 条、格式不符 {s} 条已忽略，与内置同名的 {k} 条未覆盖）",
-            "the feed yielded no usable rule ({d} delivery names and {s} malformed ones skipped, {k} shadowed by a built-in)"
+            "订阅清单里没有可用的规则（分发域名 {d} 条、格式不符 {s} 条已忽略，与内置同名的 {k} 条未覆盖，只点名进程的 {p} 条不采纳）",
+            "the feed yielded no usable rule ({d} delivery names and {s} malformed ones skipped, {k} shadowed \
+             by a built-in, {p} naming only a process and therefore dropped)"
         ));
     }
     Ok(out)
@@ -500,6 +690,28 @@ impl Parsed {
             syntax: 0,
             over_cap: 0,
             shadowed: 0,
+            process_only: 0,
+            budget: 0,
+        }
+    }
+
+    /// Spend the feed-wide [`MAX_DOMAINS`] budget on rows that arrived already carrying their own names.
+    ///
+    /// The bulk shapes pay as they go, through [`Parsed::push_domains`]. A publisher who writes a
+    /// `rules` array instead picks the one shape the counter did not reach, and 400 rows of 4 096
+    /// names each would load as 1.6 million endpoints; the cap is on what the hosts layer has to
+    /// write, not on how a list chose to group it.
+    fn budget_rows(&mut self) {
+        for r in self.rows.iter_mut() {
+            r.domains.retain(|_| {
+                if self.budget >= MAX_DOMAINS {
+                    self.over_cap += 1;
+                    false
+                } else {
+                    self.budget += 1;
+                    true
+                }
+            });
         }
     }
 
@@ -533,10 +745,11 @@ impl Parsed {
             if kept.iter().any(|k| k == &name) {
                 continue;
             }
-            if kept.len() >= MAX_DOMAINS {
+            if self.budget >= MAX_DOMAINS {
                 self.over_cap += 1;
                 continue;
             }
+            self.budget += 1;
             kept.push(name);
         }
         if kept.is_empty() {
@@ -583,10 +796,17 @@ fn strip_line(raw: &str) -> &str {
             "::1",
             "::",
         ] {
-            if let Some(rest) = l.strip_prefix(addr) {
+            let Some(rest) = l.strip_prefix(addr) else {
+                continue;
+            };
+            // An address counts as a prefix only when a separator ends it. `127.0.0.1.example.com` is
+            // one name that happens to begin with an address-shaped label, and cutting at the digits
+            // would sinkhole `example.com` — a host nobody listed — while the line the publisher wrote
+            // disappears. A bare `0.0.0.0` with nothing after it still means "no name here".
+            if rest.is_empty() || rest.starts_with([' ', '\t']) {
                 l = rest.trim_start();
-                break;
             }
+            break;
         }
     }
     // Everything after the first separator is a note, not part of the hostname:
@@ -594,18 +814,31 @@ fn strip_line(raw: &str) -> &str {
     l.split([' ', '\t']).next().unwrap_or(l).trim()
 }
 
-/// A stable, collision-free id for a feed's own row, from the origin it was fetched from. Both the
-/// host and the path take part: one repository serving `list-a.txt` and `list-b.txt` would otherwise
-/// hand two feeds the same id, and the second would be dropped as a duplicate of the first.
+/// A stable, collision-free id for a feed's own row, from the origin it was fetched from.
+///
+/// The whole URL takes part, through the same digest the cache file names carry. Host and path alone are
+/// not enough twice over: one repository serving `list-a.txt` and `list-b.txt` would hand two feeds the
+/// same id, and so would `host:443/a.json` against `host:8443/a.json` — a shared id makes an override the
+/// operator made for one list apply to the other, and `check` refuses the pair as a duplicate besides.
 fn feed_id(url: &str) -> String {
-    let name = match https_origin(url) {
-        Ok((host, path)) => format!("{host}{path}"),
-        Err(_) => url.to_owned(),
-    };
-    format!("feed-{}", slug(&name, 48))
+    match stem(url) {
+        Some(s) => format!("feed-{s}"),
+        // Only a sidecar written by an older build can carry a URL this rejects, and an empty id would
+        // refuse the whole cache rather than the one row it belongs to.
+        None => format!("feed-{}", or_unnamed(slug(url, 48))),
+    }
 }
 
-/// Apply the authority caps. Returns the rows that survived; `shadowed` counts the ones that did not.
+fn or_unnamed(s: String) -> String {
+    if s.is_empty() {
+        "unnamed".to_owned()
+    } else {
+        s
+    }
+}
+
+/// Apply the authority caps. Returns the rows that survived; `shadowed` counts the ones a built-in
+/// already answers to.
 ///
 /// `format` decides what an unnamed row means. A row from a publisher's own `rules` array with no id
 /// names nothing anybody can override or release, so it goes. The single row a bare name list produces
@@ -627,7 +860,16 @@ fn tame(rows: &mut Vec<Rule>, builtin_ids: &[&str], shadowed: &mut usize, format
         r.tier = Tier::Observe;
         r.conf = Conf::Suspect;
         r.weight = r.weight.min(MAX_FEED_WEIGHT);
+        // The line that makes "a remote list may teach names, not actions" a checkable fact rather than a
+        // claim in a comment: a fetched row keeps its endpoints and loses its matchers, so the process a
+        // verdict blames is always one of the rows on this machine.
+        r.exe.clear();
+        r.path.clear();
     }
+    // A row that named only a process now matches nothing, and a row the endpoint cap starved matches
+    // nothing either; `check` rightly refuses a rule that can never fire, so both leave here instead of
+    // taking the rest of the list down with them.
+    rows.retain(|r| !r.domains.is_empty());
 }
 
 /// Fetch a feed and publish it into the cache. Only ever called from an explicit command or a panel
@@ -641,13 +883,13 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
             "there is no %WINDIR%\\System32\\curl.exe to subscribe with: the built-in list stands"
         ))
     })?;
-    let (body, side) = cache_paths(url).ok_or_else(|| {
+    let side = sidecar_path(url).ok_or_else(|| {
         anyhow::anyhow!(t!(
             "找不到 %LOCALAPPDATA%\\pcdn-guard，订阅没有可写的缓存位置",
             "cannot find %LOCALAPPDATA%\\pcdn-guard, so a subscription has nowhere to be cached"
         ))
     })?;
-    let dir = body.parent().unwrap_or(Path::new("."));
+    let dir = side.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| {
         anyhow::anyhow!(
             "{}: {e}",
@@ -657,10 +899,18 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
             )
         )
     })?;
-    let part = body.with_extension("part");
-    // The temp name is ours and the destination is only ever reached through `replace_atomic`, after
-    // the body has been parsed: a fetch that fails leaves the last good list exactly where it was.
-    let run = std::process::Command::new(&curl)
+    // The generation the pointer is on right now. Held onto until the new one is published, because a
+    // refresh that fails halfway has to leave the previous list loadable, not half-replaced.
+    let previous = std::fs::read(&side)
+        .ok()
+        .and_then(|j| serde_json::from_slice::<Meta>(&j).ok())
+        .and_then(|m| body_path(url, &m.sha256));
+    // `--disable` first, before anything else: pinning the binary does not pin its settings, and curl
+    // reads `%USERPROFILE%\_curlrc` unless told not to. A profile written for convenience — `insecure`,
+    // a proxy, `ssl-no-revoke` — would otherwise apply to a download this process starts while elevated
+    // and would undo the protocol restrictions below, which are the entire reason the URL is trusted.
+    let mut cmd = std::process::Command::new(&curl);
+    cmd.arg("--disable")
         .arg("--silent")
         .arg("--show-error")
         .arg("--fail")
@@ -679,28 +929,82 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
         .arg(TRANSFER_TIMEOUT.to_string())
         .arg("--max-filesize")
         .arg(MAX_BYTES.to_string())
-        .arg("--output")
-        .arg(&part)
-        .arg(url)
-        .output();
-    let out = match run {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            let _ = e;
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // Drained on its own thread: a pipe nobody reads fills, and a curl blocked writing its two lines of
+    // error would be waiting on us forever while we wait on it.
+    let mut child = match cmd.arg(url).spawn() {
+        Ok(c) => c,
+        Err(_) => {
             anyhow::bail!(t!(
-                "订阅下载器启动失败：curl 退出码非零",
+                "订阅下载器启动失败：curl 无法运行",
                 "the downloader would not start"
             ));
         }
     };
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&part);
+    let err = child.stderr.take().map(|e| {
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut v = Vec::new();
+            let _ = e.take(4096).read_to_end(&mut v);
+            v
+        })
+    });
+    // The cap is applied here rather than trusted to `--max-filesize`, which only works when the server
+    // announced a length before the transfer started (curl 8.4.0 made even that reliable). Reading the
+    // pipe a bounded amount means a body that keeps coming is stopped by us at the limit, and nothing of
+    // it ever reaches the disk.
+    let mut bytes: Vec<u8> = Vec::new();
+    match child.stdout.take() {
+        Some(out) => {
+            use std::io::Read;
+            if out.take(MAX_BYTES + 1).read_to_end(&mut bytes).is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                anyhow::bail!(t!(
+                    "订阅内容读不出来，下载已中止",
+                    "the fetched body could not be read, so the transfer was stopped"
+                ));
+            }
+        }
+        None => {
+            let _ = child.kill();
+            anyhow::bail!(t!(
+                "订阅下载器没有给出输出",
+                "the downloader gave us no output to read"
+            ));
+        }
+    }
+    if bytes.len() as u64 > MAX_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        let got = bytes.len();
+        anyhow::bail!(t!(
+            "订阅内容超过 {MAX_BYTES} 字节，下载已中止（已读 {got}）",
+            "the feed passed {MAX_BYTES} bytes, so the transfer was stopped ({got} read)"
+        ));
+    }
+    let status = match child.wait() {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = child.kill();
+            anyhow::bail!(t!(
+                "订阅下载器未能正常结束",
+                "the downloader could not be waited on"
+            ));
+        }
+    };
+    let stderr = match err {
+        Some(h) => h.join().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    if !status.success() {
         // curl writes to stderr in the console codepage, which is how a GBK host turns its own message
         // into mojibake. The exit code is the part that survives translation, so it leads.
-        let why = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        let why = String::from_utf8_lossy(&stderr).trim().to_owned();
         let why = crate::win::trunc(why.trim_start_matches("curl: "), 80);
-        let code = out.status.code().unwrap_or(-1);
+        let code = status.code().unwrap_or(-1);
         if why.is_empty() {
             anyhow::bail!(t!(
                 "下载 {host} 失败（curl 退出码 {code}）",
@@ -712,35 +1016,25 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
             "fetching {host} failed (curl exit {code}): {why}"
         ));
     }
-    let bytes = match std::fs::read(&part) {
-        Ok(b) => b,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            anyhow::bail!(
-                "{}: {e}",
-                t!("订阅内容读不出来", "the fetched body could not be read")
-            );
-        }
-    };
-    let (meta, parsed) = match accept(url, &bytes, expect) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
-        }
-    };
-    // The body first, then the sidecar: a crash between the two leaves a cache that loads and simply
-    // reports as never fetched, which is the honest reading. The reverse order would advertise a list
-    // whose bytes never arrived.
-    if let Err(e) = crate::win::replace_atomic(&body, &bytes).map_err(|e| anyhow::anyhow!("{e}")) {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
-    }
+    let (meta, parsed) = accept(url, &bytes, expect)?;
+    // One generation, and the pointer moves last. The body of a new list is a file named after its own
+    // digest, so publishing it cannot disturb the generation a running guard is reading; only the
+    // sidecar decides which one is current. If the sidecar cannot be written the new body is dropped and
+    // the old pair is exactly where it was — the failure the previous ordering had (a body replaced with
+    // no metadata to describe it) has no room to happen here.
+    let body = body_path(url, &meta.sha256)
+        .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
+    crate::win::replace_atomic(&body, &bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     let json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .and_then(|j| crate::win::replace_atomic(&side, &j).map_err(|e| anyhow::anyhow!("{e}")));
-    let _ = std::fs::remove_file(&part);
-    json?;
+    if let Err(e) = json {
+        let _ = std::fs::remove_file(&body);
+        return Err(e);
+    }
+    if let Some(old) = previous.filter(|p| p != &body) {
+        let _ = std::fs::remove_file(old);
+    }
     Ok((meta, parsed))
 }
 
@@ -775,6 +1069,10 @@ fn accept(url: &str, bytes: &[u8], expect: Option<&str>) -> anyhow::Result<(Meta
         syntax: parsed.syntax,
         over_cap: parsed.over_cap,
         shadowed: parsed.shadowed,
+        process_count: parsed.process_only,
+        // A sidecar is a record of what was fetched. Whether the rows reached this process's table is the
+        // engine's answer, and it writes that one itself.
+        merged: false,
     };
     Ok((meta, parsed))
 }
@@ -796,14 +1094,23 @@ fn sized(bytes: &[u8]) -> anyhow::Result<()> {
 
 /// Everything that has to be true of the cached bytes before a single name is taken from them.
 ///
-/// The sidecar is trusted for one thing only: which URL the body belongs to. Its digest is recomputed
-/// rather than believed, because the file sits in a user-writable directory and an operator's editor is
-/// not the only thing that can change it, and the size limit is re-applied because a body that arrives
-/// truncated is a different list than the one that was approved.
+/// The sidecar is trusted for one thing only: which digest the body of this generation was published
+/// under. That digest is recomputed rather than believed, because the file sits in a user-writable
+/// directory and an operator's editor is not the only thing that can change it, and the size limit is
+/// re-applied because a body that arrives truncated is a different list than the one that was approved.
 fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
     sized(raw)?;
+    // A sidecar without a digest is not a cache this build wrote, and loading it anyway would mean the
+    // one check that tells an edited body from an approved one is simply absent. `fetch` always records
+    // the digest it computed, so requiring one costs an operator nothing but a refresh.
+    if meta.sha256.trim().is_empty() {
+        anyhow::bail!(t!(
+            "订阅缓存没有记录指纹，请重新取回一次",
+            "the cached feed records no digest; fetch it again"
+        ));
+    }
     let digest = crate::win::sha256_hex(raw)?;
-    if !meta.sha256.is_empty() && !meta.sha256.eq_ignore_ascii_case(&digest) {
+    if !meta.sha256.eq_ignore_ascii_case(&digest) {
         anyhow::bail!(t!(
             "订阅缓存与记录里的指纹不一致，已跳过",
             "the cached feed no longer matches its recorded digest; skipped"
@@ -812,30 +1119,29 @@ fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Read a cached feed: the body, re-parsed and re-capped, with the sidecar that describes it.
+/// Read a cached feed: the body, re-parsed and re-capped, with the sidecar that points at it.
 ///
-/// The digest is recomputed rather than trusted from the sidecar, because the file sits in a
-/// user-writable directory and an operator's editor is not the only thing that can change it. A
-/// mismatch is reported and the feed skipped; the built-ins are still the table underneath.
+/// Both files are read under their own limit, and the body's name comes from the digest the sidecar
+/// records — so what is verified is the generation that was approved, not whatever file happens to sit
+/// at a fixed path under it. A mismatch is reported and the feed skipped; the built-ins are still the
+/// table underneath.
 pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
-    let (body, side) = cache_paths(url)
+    let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
-    let raw = std::fs::read(&body).map_err(|e| {
-        anyhow::anyhow!(
-            "{}: {e}",
-            t!(
-                "订阅缓存读不到（先跑一次 `pcdn-guard feed`）",
-                "the feed cache is unreadable (run `pcdn-guard feed` once first)"
-            )
-        )
-    })?;
-    let sidecar = std::fs::read(&side).map_err(|e| {
-        anyhow::anyhow!(
-            "{}: {e}",
-            t!("订阅记录读不到", "the feed sidecar is unreadable")
-        )
+    let sidecar = read_bounded(&side, MAX_META_BYTES).map_err(|_| {
+        anyhow::anyhow!(t!(
+            "订阅缓存读不到（先跑一次 `pcdn-guard feed`）",
+            "the feed cache is unreadable (run `pcdn-guard feed` once first)"
+        ))
     })?;
     let meta: Meta = serde_json::from_slice(&sidecar)?;
+    let body = pointed_body(url, &meta)?;
+    let raw = read_bounded(&body, MAX_BYTES).map_err(|_| {
+        anyhow::anyhow!(t!(
+            "订阅内容读不到（先跑一次 `pcdn-guard feed`）",
+            "the cached body is unreadable (run `pcdn-guard feed` once first)"
+        ))
+    })?;
     verify(&raw, &meta)?;
     let mut parsed = parse(&raw)?;
     // Re-named rather than trusted from the cache: the body is re-derived through the same policy, so
@@ -849,40 +1155,87 @@ pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
 /// Failures are *reported*, not returned: a feed is convenience data, and the guard has to start and
 /// keep enforcing the built-ins when a server is down, the network is gone, or a publisher shipped
 /// broken JSON at 3 a.m. The caller gets the rows it can use plus one line per problem.
+///
+/// Each list is judged on its own, and one that clashes with a name another list already brought takes
+/// the loss: two publishers are free to call their row `vendor-x`, and dropping both — together with the
+/// third subscription nobody complained about — would make one list's typo decide what this machine
+/// knows.
 pub fn load_all(urls: &[String]) -> (Vec<Rule>, Vec<Meta>, Vec<String>) {
-    let mut rows = Vec::new();
-    let mut metas = Vec::new();
+    let mut lists: Vec<(String, Meta, Parsed)> = Vec::new();
     let mut notes = Vec::new();
-    for u in urls {
+    for (i, u) in urls.iter().enumerate() {
         // Judged before the cache is opened: `http://` in a config is a typo with a security answer,
         // and "the cache is unreadable" would send the operator looking in the wrong place.
         if let Err(e) = https_origin(u) {
+            let field = format!("feeds[{i}]");
             notes.push(t!(
-                "订阅 {u} 未生效：{e}",
-                "the feed {u} is not in effect: {e}"
+                "配置 {field} 不是可用的订阅地址：{e}",
+                "config {field} is not a usable feed URL: {e}"
             ));
             continue;
         }
+        let shown = blame(u, i);
         match load(u) {
-            Ok((meta, parsed)) => {
-                rows.extend(parsed.rows);
-                metas.push(meta);
-            }
+            Ok((meta, parsed)) => lists.push((shown, meta, parsed)),
             Err(e) => notes.push(t!(
-                "订阅 {u} 未生效：{e}",
-                "the feed {u} is not in effect: {e}"
+                "订阅 {shown} 未生效：{e}",
+                "the feed {shown} is not in effect: {e}"
             )),
         }
     }
+    let (rows, metas) = disjoint(lists, &mut notes);
     (rows, metas, notes)
 }
 
-/// Drop a cached feed and its sidecar.
+/// Hand back the lists that can share a table, and say which one cannot.
+///
+/// Split out of [`load_all`] because the collision rule is the part worth testing on its own: it needs
+/// three loaded feeds, not a cache directory.
+fn disjoint(lists: Vec<(String, Meta, Parsed)>, notes: &mut Vec<String>) -> (Vec<Rule>, Vec<Meta>) {
+    let mut rows = Vec::new();
+    let mut metas = Vec::new();
+    let mut taken: Vec<String> = Vec::new();
+    for (shown, meta, parsed) in lists {
+        let clash = taken
+            .iter()
+            .find(|id| parsed.rows.iter().any(|r| &r.id == *id))
+            .cloned();
+        if let Some(id) = clash {
+            notes.push(t!(
+                "订阅 {shown} 未生效：规则名 {id} 已被另一份清单占用",
+                "the feed {shown} is not in effect: another list already answers to {id}"
+            ));
+            continue;
+        }
+        taken.extend(parsed.rows.iter().map(|r| r.id.clone()));
+        rows.extend(parsed.rows);
+        metas.push(meta);
+    }
+    (rows, metas)
+}
+
+/// How a feed is named in a line an operator may paste into a bug report. A URL that passed validation
+/// is reported as the origin the downloader would use; one that did not is reported by the field it came
+/// from, because the string that failed the check is precisely the string that may carry a credential.
+fn blame(url: &str, i: usize) -> String {
+    match https_origin(url) {
+        Ok(_) => shown_url(url),
+        Err(_) => format!("feeds[{i}]"),
+    }
+}
+
+/// Drop a cached feed: its pointer and every body generation it owns.
 pub fn forget(url: &str) -> anyhow::Result<()> {
-    let (body, side) = cache_paths(url)
+    // Asked first, because it is the better answer: `sidecar_path` goes quiet about *why* a URL has no
+    // cache file, and a subscription carrying credentials wants to be told that, not to be told the
+    // cache location is unknown.
+    https_origin(url)?;
+    let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
     let mut gone = false;
-    for p in [&body, &side, &body.with_extension("part")] {
+    let mut targets = bodies(url);
+    targets.push(side);
+    for p in &targets {
         match std::fs::remove_file(p) {
             Ok(()) => gone = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -890,9 +1243,10 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
         }
     }
     if !gone {
+        let shown = shown_url(url);
         anyhow::bail!(t!(
-            "{url} 没有已缓存的订阅",
-            "there is no cached feed for {url} to forget"
+            "{shown} 没有已缓存的订阅",
+            "there is no cached feed for {shown} to forget"
         ));
     }
     Ok(())
@@ -917,13 +1271,23 @@ pub fn cached() -> Vec<Meta> {
         if !named {
             continue;
         }
-        if let Ok(b) = std::fs::read(&p) {
+        if let Ok(b) = read_bounded(&p, MAX_META_BYTES) {
             if let Ok(m) = serde_json::from_slice::<Meta>(&b) {
                 out.push(m);
             }
         }
     }
     out.sort_by(|a, b| a.url.cmp(&b.url));
+    out
+}
+
+/// Every URL the cache holds a generation for, which is not the same question as what the config
+/// declares: `feed --forget --all` is the command that cleans up after a list someone has since
+/// removed from the file.
+pub fn cached_urls() -> Vec<String> {
+    let mut out: Vec<String> = cached().into_iter().map(|m| m.url).collect();
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -945,6 +1309,11 @@ mod tests {
 
     fn en<R>(f: impl FnOnce() -> R) -> R {
         with_lang(Lang::En, f)
+    }
+
+    /// A quiet, well-formed row: an id, one endpoint, nothing a feed is not allowed to carry.
+    fn loud_row_id(id: &str) -> String {
+        loud_row(id, r#""domains":["last.example.com"],"#)
     }
 
     #[test]
@@ -1058,10 +1427,57 @@ mod tests {
             "a feed promoted itself out of quarantine"
         );
         assert_eq!(r.weight, MAX_FEED_WEIGHT);
-        // The row keeps the names it published, because that is all it is good for: matching and
-        // attribution. Capping the authority did not cost the information.
+        // The row keeps the names it published, because naming endpoints is all a fetched row is good
+        // for. What it loses is the matchers: `exe: ["*"]` from a remote server would otherwise put this
+        // row in front of every process on the machine and let a published file pick their tier.
         assert_eq!(r.domains, vec!["node.example.com"]);
-        assert_eq!(r.exe, vec!["*"]);
+        assert!(
+            r.exe.is_empty(),
+            "a feed row still matches processes: {:?}",
+            r.exe
+        );
+        assert!(
+            r.path.is_empty(),
+            "a feed row still matches paths: {:?}",
+            r.path
+        );
+        let reg = crate::rules::Registry::builtin()
+            .with_rows(&p.rows)
+            .unwrap();
+        assert!(
+            reg.match_proc("anything.exe", "C:\\x\\anything.exe")
+                .is_none(),
+            "a fetched matcher reached the process table"
+        );
+    }
+
+    /// A row that names only a process is the one shape a feed cannot be allowed to write, and it is also
+    /// the one an operator will write in good faith. Dropping it, with a count, keeps the rest of the
+    /// list working; refusing the whole feed would turn one bad row into a dead subscription.
+    #[test]
+    fn a_row_that_names_only_a_process_is_dropped_and_counted() {
+        let body = format!(
+            "[{},{},{}]",
+            loud_row("feed-proc", ""),
+            loud_row("feed-net", r#""domains":["node.example.com"],"#),
+            loud_row("feed-path", r#""path":["\\vendor\\"],"#)
+        );
+        let p = parse(body.as_bytes()).unwrap();
+        assert_eq!(
+            p.rows.len(),
+            1,
+            "the endpoint row went with the process rows"
+        );
+        assert_eq!(p.rows[0].id, "feed-net");
+        assert_eq!(
+            p.process_only, 2,
+            "a process-only and a path-only row were not both counted"
+        );
+        // And a list that brings nothing but process names is refused outright rather than published as
+        // an empty subscription.
+        let none = format!("[{}]", loud_row("feed-proc", ""));
+        let e = en(|| parse(none.as_bytes())).unwrap_err();
+        assert!(e.to_string().contains("process"), "{e}");
     }
 
     #[test]
@@ -1128,7 +1544,11 @@ mod tests {
         en(|| adopt(&mut p, URL)).unwrap();
         assert_eq!(p.rows.len(), 1);
         let r = &p.rows[0];
-        assert_eq!(r.id, "feed-feeds.example.org_pcdn_list.json");
+        assert_eq!(
+            r.id,
+            format!("feed-{}", stem(URL).unwrap()),
+            "the row id is the cache stem, which is the whole URL"
+        );
         assert_eq!(r.family, "subscribed from feeds.example.org");
         assert!(r.note.contains("no action authorised"));
         assert_eq!(r.kind, Kind::VendorNet);
@@ -1145,6 +1565,11 @@ mod tests {
         let mut other = parse(b"peer.example.net\n").unwrap();
         adopt(&mut other, "https://feeds.example.org/pcdn/other.json").unwrap();
         assert_ne!(other.rows[0].id, r.id);
+        // A port is part of the identity: `:443` and `:8443` on one host are two servers that happen to
+        // share a path, and one id would make an override for either release the other.
+        let mut ported = parse(b"peer.example.net\n").unwrap();
+        adopt(&mut ported, "https://feeds.example.org:8443/pcdn/list.json").unwrap();
+        assert_ne!(ported.rows[0].id, r.id);
         // A `rules` row keeps the publisher's own id; only the unnamed bulk row is relabelled.
         let mut named = parse(
             format!(
@@ -1165,8 +1590,8 @@ mod tests {
         // file and make them look at it. The bulk path skips those names instead, which
         // `a_bulk_list_skips_and_counts_what_it_cannot_use` covers.
         let body = r#"[{"id":"feed-x","family":"F","kind":"vendor-net","domains":["hdslb.com"],"tier":"observe","weight":1,"note":""}]"#;
-        let mut p = parse(body.as_bytes()).unwrap();
-        let e = en(|| adopt(&mut p, URL)).unwrap_err();
+        let e = en(|| parse(body.as_bytes())).unwrap_err();
+        assert!(e.to_string().contains("hdslb.com"), "{e}");
         assert!(e.to_string().contains("refused"), "{e}");
     }
 
@@ -1199,6 +1624,142 @@ mod tests {
         assert_eq!(p.endpoints(), MAX_DOMAINS);
     }
 
+    /// The cap is on what the hosts layer has to write, not on how a list chose to group its names.
+    /// Without this, `{"rules":[…]}` is the shape that steps around `MAX_DOMAINS` entirely: 400 rows of
+    /// a thousand names each is a legal feed and a 400 000-line hosts file.
+    #[test]
+    fn the_endpoint_cap_covers_a_rules_shaped_feed_too() {
+        let rows: Vec<String> = (0..4)
+            .map(|g| {
+                let names: Vec<String> = (0..40)
+                    .map(|i| format!("\"n{g}.{i}.example.com\""))
+                    .collect();
+                format!(
+                    "{{\"id\":\"feed-g{g}\",\"family\":\"G\",\"kind\":\"vendor-net\",\"domains\":[{}],\"tier\":\"observe\",\"weight\":1,\"note\":\"\"}}",
+                    names.join(",")
+                )
+            })
+            .collect();
+        let body = format!("[{}]", rows.join(","));
+        let p = parse(body.as_bytes()).unwrap();
+        assert_eq!(p.endpoints(), 160);
+        assert_eq!(p.over_cap, 0);
+        // Now the same list with a budget that runs out across rows, not inside one.
+        let big: Vec<String> = (0..MAX_DOMAINS + 5)
+            .map(|i| format!("\"n{i}.example.com\""))
+            .collect();
+        let one = format!(
+            "{{\"id\":\"feed-big\",\"family\":\"B\",\"kind\":\"vendor-net\",\"domains\":[{}],\"tier\":\"observe\",\"weight\":1,\"note\":\"\"}}",
+            big.join(",")
+        );
+        let body = format!("[{one},{}]", loud_row_id("feed-after"));
+        let p = parse(body.as_bytes()).unwrap();
+        assert_eq!(
+            p.endpoints(),
+            MAX_DOMAINS,
+            "the cap is the feed's, not the row's"
+        );
+        assert_eq!(
+            p.over_cap, 6,
+            "5 names ran past the first row and the second row's 1 name ran past the budget"
+        );
+        assert_eq!(p.process_only, 0, "a starved row is not a process-only row");
+        assert_eq!(
+            p.rows.len(),
+            1,
+            "a row the budget left with nothing to match still reaches the registry"
+        );
+        assert_eq!(p.rows[0].id, "feed-big");
+    }
+
+    /// A protected name has to be seen whether the cap reaches it or not. Truncating before the check
+    /// would hand a publisher a way to hide one: put `hdslb.com` at position 4 097 of a `rules` feed and
+    /// this tool would load the list having never looked at the name it exists to refuse.
+    #[test]
+    fn a_delivery_name_past_the_cap_still_refuses_the_feed() {
+        let mut names: Vec<String> = (0..MAX_DOMAINS)
+            .map(|i| format!("\"n{i}.example.com\""))
+            .collect();
+        names.push("\"hdslb.com\"".to_owned());
+        let body = format!(
+            "[{{\"id\":\"feed-x\",\"family\":\"X\",\"kind\":\"vendor-net\",\"domains\":[{}],\"tier\":\"observe\",\"weight\":1,\"note\":\"\"}}]",
+            names.join(",")
+        );
+        let e = en(|| parse(body.as_bytes())).unwrap_err();
+        assert!(e.to_string().contains("hdslb.com"), "{e}");
+    }
+
+    /// A host-shaped label that merely begins with an address is a name, not a `hosts` row.
+    #[test]
+    fn an_address_is_only_stripped_where_a_name_ends_it() {
+        assert_eq!(strip_line("0.0.0.0 node.example.com"), "node.example.com");
+        assert_eq!(
+            strip_line("127.0.0.1\tnode.example.com"),
+            "node.example.com"
+        );
+        assert_eq!(
+            strip_line("::1 loopback.example.com"),
+            "loopback.example.com"
+        );
+        assert_eq!(strip_line("0.0.0.0"), "");
+        assert_eq!(strip_line("127.0.0.1.example.com"), "127.0.0.1.example.com");
+        assert_eq!(
+            strip_line("127.0.0.1.example.com # note"),
+            "127.0.0.1.example.com"
+        );
+        let p = parse(b"0.0.0.0 127.0.0.1.example.com\n").unwrap();
+        assert_eq!(p.rows[0].domains, vec!["127.0.0.1.example.com"]);
+    }
+
+    /// `[Adblock Plus 2.0]` opens with the bracket that routes a body to the JSON reader, where the whole
+    /// list fails over a line the text reader throws away as a comment.
+    #[test]
+    fn an_adblock_banner_is_a_text_list_not_a_json_error() {
+        let body = "[Adblock Plus 2.0]\n! a comment\n||node.example.com^\n||peer.example.net^\n";
+        let p = parse(body.as_bytes()).unwrap();
+        assert_eq!(p.format, "hosts");
+        assert_eq!(
+            p.rows[0].domains,
+            vec!["node.example.com", "peer.example.net"]
+        );
+        // A JSON array that opens with the same bracket is still read as JSON: the banner test looks for
+        // the adblock signature, not for a bracket.
+        let json = format!("[{}]", loud_row_id("feed-a"));
+        assert_eq!(parse(json.as_bytes()).unwrap().format, "rules");
+    }
+
+    /// One publisher choosing `vendor-x` is not a reason for a second subscription to stop working, and
+    /// it is certainly not a reason for the third to go quiet.
+    #[test]
+    fn one_clashing_feed_does_not_disable_the_others() {
+        let mut notes = Vec::new();
+        let list = |id: &str, url: &str| -> (String, Meta, Parsed) {
+            let mut p = parse(format!("[{}]", loud_row_id(id)).as_bytes()).unwrap();
+            adopt(&mut p, url).unwrap();
+            (
+                url.to_owned(),
+                Meta {
+                    url: url.to_owned(),
+                    ..Default::default()
+                },
+                p,
+            )
+        };
+        let a = list("vendor-x", URL);
+        let b = list("vendor-x", "https://feeds.example.org/other.json");
+        let c = list("vendor-z", "https://feeds.example.org/third.json");
+        let (rows, metas) = en(|| disjoint(vec![a, b, c], &mut notes));
+        assert_eq!(
+            rows.len(),
+            2,
+            "the clash took a third subscription with it: {notes:?}"
+        );
+        assert_eq!(metas.len(), 2);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("vendor-x"), "{notes:?}");
+        assert!(notes[0].contains("other.json"), "{notes:?}");
+    }
+
     #[test]
     fn publication_waits_for_the_size_and_the_pin() {
         let body = br#"{"domains":["node.example.com"]}"#;
@@ -1219,8 +1780,28 @@ mod tests {
         assert!(en(|| accept(URL, b"", None)).is_err());
         let big = vec![b'#'; MAX_BYTES as usize + 1];
         assert!(en(|| accept(URL, &big, None)).is_err());
-        // Nothing was cached by any of the calls above, so there is no feed to load yet.
-        assert!(en(|| load(URL)).is_err());
+    }
+
+    /// A sidecar names the body generation that was approved, so a sidecar that names none cannot be
+    /// loaded: the digest check is the only thing separating an edited cache from a fetched one, and a
+    /// missing one is not a cache this build wrote.
+    #[test]
+    fn a_cache_without_a_recorded_digest_is_not_a_cache() {
+        let e = en(|| pointed_body(URL, &Meta::default())).unwrap_err();
+        assert!(e.to_string().contains("no digest"), "{e}");
+        // Something in the digest field that is not a digest cannot name a file either — and refusing it
+        // on the shape is what keeps a hand-edited sidecar from panicking on a slice past the end. These
+        // answers come before the cache directory is asked about, so they hold on a machine without one.
+        for bad in ["z".repeat(64), "short".into(), "deadbeef".repeat(7) + "-x"] {
+            assert!(body_path(URL, &bad).is_none(), "{bad:?} named a body");
+            let m = Meta {
+                sha256: bad,
+                ..Default::default()
+            };
+            assert!(en(|| pointed_body(URL, &m)).is_err());
+        }
+        let good = crate::win::sha256_hex(b"x").unwrap();
+        assert_eq!(body_path(URL, &good).is_some(), cache_dir().is_some());
     }
 
     #[test]
@@ -1231,24 +1812,62 @@ mod tests {
             ..Default::default()
         };
         assert!(verify(body, &good).is_ok());
-        // An empty recorded digest is a cache written by an older build: still loaded, still re-capped.
-        assert!(verify(body, &Meta::default()).is_ok());
+        // The digest is honoured in either hex case, and its absence is a refusal rather than a
+        // permission: an unrecorded digest is the one state in which an edited body would load.
+        assert!(verify(
+            body,
+            &Meta {
+                sha256: good.sha256.to_uppercase(),
+                ..Default::default()
+            }
+        )
+        .is_ok());
+        assert!(en(|| verify(body, &Meta::default())).is_err());
         assert!(en(|| verify(b"{\"domains\":[\"evil.example.com\"]}", &good)).is_err());
         assert!(en(|| verify(b"", &Meta::default())).is_err());
     }
 
+    /// Two lists that differ only in the part a readable file name leaves out must not share a cache, and
+    /// one generation must not be reachable under another's name.
     #[test]
     fn two_lists_on_one_host_do_not_share_a_cache_file() {
-        let a = cache_paths("https://feeds.example.org/pcdn/list.json").unwrap();
-        let b = cache_paths("https://feeds.example.org/pcdn/other.json").unwrap();
-        let same = cache_paths("https://feeds.example.org/pcdn/list.json").unwrap();
-        assert_ne!(a.0, b.0);
-        assert_ne!(a.1, b.1);
-        assert_eq!(a.0, same.0);
-        assert!(a.0.to_string_lossy().ends_with(".feed"));
-        assert!(a.1.to_string_lossy().ends_with(".feed.meta.json"));
-        assert!(cache_dir().is_some());
-        assert!(cache_paths("http://feeds.example.org/a.json").is_none());
+        assert!(
+            cache_dir().is_some(),
+            "no %LOCALAPPDATA% to cache a feed under"
+        );
+        let a = "https://feeds.example.org/pcdn/list.json";
+        let b = "https://feeds.example.org/pcdn/other.json";
+        let c = "https://feeds.example.org:8443/pcdn/list.json";
+        let q = "https://feeds.example.org/pcdn/list.json?token=abc";
+        for (x, y) in [(a, b), (a, c), (a, q)] {
+            assert_ne!(
+                sidecar_path(x),
+                sidecar_path(y),
+                "{x} and {y} share a pointer"
+            );
+            assert_ne!(feed_id(x), feed_id(y), "{x} and {y} share a rule id");
+        }
+        let digest = crate::win::sha256_hex(b"body").unwrap();
+        let side = sidecar_path(a).unwrap().to_string_lossy().into_owned();
+        assert!(side.ends_with(".feed.meta.json"), "{side}");
+        assert!(side.contains(&stem(a).unwrap()), "{side}");
+        assert!(body_path(a, &digest)
+            .unwrap()
+            .to_string_lossy()
+            .contains(&digest[..16]));
+        // A generation is named after what it holds, so the same digest under two URLs is two files.
+        assert_ne!(body_path(a, &digest), body_path(b, &digest));
+        // A URL that is not a plain https origin owns no cache path at all, and a rejected fetch says so
+        // without repeating the credential it rejected.
+        assert_eq!(sidecar_path("http://feeds.example.org/a.json"), None);
+        assert_eq!(stem("file:///C:/rules.json"), None);
+        let shown = shown_url("https://tok:pw@feeds.example.org/a.json");
+        assert!(!shown.contains("tok"), "{shown}");
+        assert_eq!(shown_url(a), a);
+        assert_eq!(
+            shown_url("https://feeds.example.org/pcdn/list.json?token=abc"),
+            "https://feeds.example.org/pcdn/list.json"
+        );
     }
 
     #[test]

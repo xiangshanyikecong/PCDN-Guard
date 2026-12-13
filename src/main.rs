@@ -195,7 +195,8 @@ enum Cmd {
         /// Drop a cached list (needs --url), or every cached list with --all
         #[arg(long)]
         forget: bool,
-        /// Every list in the cache, rather than the ones the config declares
+        /// All lists at once: the ones the config declares when fetching, the ones the cache holds
+        /// when forgetting — which is how a list removed from the file still gets cleaned up
         #[arg(long)]
         all: bool,
     },
@@ -870,6 +871,7 @@ fn block_domain(
     };
     let real: Vec<IpAddr> = addrs.iter().copied().filter(|a| pinnable(*a)).collect();
     let file = hosts_path()?;
+    let mut hosts_refused = false;
     if !no_hosts {
         let r = hosts::apply(&file, std::slice::from_ref(&write))?;
         if let Some(w) = &suffix {
@@ -877,13 +879,28 @@ fn block_domain(
                 "hosts: {w} is a suffix, which hosts cannot express — sinkholed the apex {write} instead"
             ));
         }
-        match r.added.first() {
-            Some(_) => out.push(format!(
+        hosts_refused = r
+            .refused
+            .iter()
+            .any(|x| x == &write || x.starts_with(&format!("{write} ")));
+        for x in &r.released {
+            let why = x.clone();
+            out.push(t!(
+                "hosts：{why} 是受保护的分发域名，早前写入的条目已撤下",
+                "hosts: took {why} out of the region — this build protects that name"
+            ));
+        }
+        match (r.added.first(), hosts_refused) {
+            (Some(_), _) => out.push(format!(
                 "hosts: {write} -> {} in {}",
                 hosts::SINK4,
                 file.display()
             )),
-            None => out.push(format!(
+            // The refusal below says what happened. "Already sinkholed" here would describe an entry
+            // this build refuses to write, and the operator would go and look for a block that is not
+            // in the file.
+            (None, true) => {}
+            (None, false) => out.push(format!(
                 "hosts: {write} already sinkholed in {}",
                 file.display()
             )),
@@ -931,6 +948,14 @@ fn block_domain(
         // With hosts skipped, the pin *is* the block. Reporting success having installed nothing
         // would leave the operator defending a peer that was never touched.
         anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
+    }
+    if pinned.is_empty() && hosts_refused {
+        // The other half of the same promise: hosts was not allowed to take the name, so a quiet
+        // success here reports a block that exists in neither layer.
+        anyhow::bail!(t!(
+            "{d}：hosts 拒绝写入这个域名，也没有装上 WFP 过滤器，等于没有阻断",
+            "{d}: hosts refused this name and no WFP filter went in, so nothing was blocked"
+        ));
     }
     // A ledger that refuses the pins hides them from `unblock --domain`, which finds filters only
     // through the record. The hosts half really did land and is undone by that same command, so the
@@ -2460,7 +2485,10 @@ fn feed_cmd(
     if forget {
         let targets: Vec<String> = match (&url, all) {
             (Some(u), _) => vec![u.clone()],
-            (None, true) => feed_list(&cfg),
+            // Every URL the cache holds, read off the sidecars rather than off the config: a list removed
+            // from the file is the one nobody would name by hand, and a declared URL that was never fetched
+            // has nothing on disk to drop.
+            (None, true) => rules::feed::cached_urls(),
             (None, false) => {
                 anyhow::bail!(t!(
                     "删除订阅缓存需要 --url，或明确用 --all 删除全部",
@@ -2468,20 +2496,55 @@ fn feed_cmd(
                 ))
             }
         };
+        let mut left: Vec<String> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
         for u in &targets {
+            let why = rules::feed::shown_url(u);
             match rules::feed::forget(u) {
-                Ok(()) => println!("{}", t!("已删除缓存：{u}", "cache dropped: {u}")),
-                Err(e) => println!("{}", t!("未删除 {u}：{e}", "not dropped {u}: {e}")),
+                Ok(()) => gone.push(why),
+                Err(e) => {
+                    if !json {
+                        println!("{}", t!("未删除 {why}：{e}", "not dropped {why}: {e}"));
+                    }
+                    left.push(format!("{why}: {e}"));
+                }
             }
         }
-        println!(
-            "{}",
-            t!(
-            "缓存删掉不等于解除处置：已经写进 hosts 的域名用 unblock --domain 或 unblock-all 还原",
-            "dropping a cache is not a release: names already in the hosts file go back through \
-             `unblock --domain` or `unblock-all`"
-        )
-        );
+        // The same rule as everywhere else in this command: `--json` answers with one document on stdout
+        // and nothing else, so the prose below — including which names are still on disk — goes to stderr.
+        if json {
+            for l in &left {
+                eprintln!("{l}");
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dropped": gone, "left": left,
+                }))?
+            );
+        } else {
+            for d in &gone {
+                println!("{}", t!("已删除缓存：{d}", "cache dropped: {d}"));
+            }
+            println!(
+                "{}",
+                t!(
+                "缓存删掉不等于解除处置：已经写进 hosts 的域名用 unblock --domain 或 unblock-all 还原",
+                "dropping a cache is not a release: names already in the hosts file go back through \
+                 `unblock --domain` or `unblock-all`"
+            )
+            );
+        }
+        // A command that says what it could not do and still exits 0 is a cleanup step that gets
+        // reported as finished. The names that are still on disk are the part worth a non-zero exit.
+        if !left.is_empty() {
+            let n = left.len();
+            let list = left.join(", ");
+            anyhow::bail!(t!(
+                "{n} 份订阅缓存没有删掉：{list}",
+                "{n} cached feed(s) could not be dropped: {list}"
+            ));
+        }
         return Ok(());
     }
     let targets: Vec<String> = match &url {
@@ -2495,27 +2558,49 @@ fn feed_cmd(
         ));
     }
     let mut failed = 0usize;
+    let mut docs: Vec<rules::feed::Meta> = Vec::new();
     for u in &targets {
         match rules::feed::fetch(u, pin.as_deref()) {
             Ok((meta, _)) => {
                 let declared = cfg.feeds.iter().any(|x| x == &meta.url);
-                print_feed_fetched(&meta, cfg.use_feeds, declared);
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&meta)?);
+                    docs.push(meta);
+                } else {
+                    print_feed_fetched(&meta, cfg.use_feeds, declared);
                 }
             }
             Err(e) => {
                 failed += 1;
-                println!("{}", t!("订阅 {u} 失败：{e}", "the feed {u} failed: {e}"));
-                println!(
-                    "{}",
-                    t!(
-                        "上一次的缓存仍然有效，规则表未改动",
-                        "the previous cache stands; no rule table was changed"
-                    )
-                );
+                // A rejected URL is repeated through `shown_url`, not as typed: the one string a
+                // subscription can carry that must not reach a scrollback is a `user:token@` in front of
+                // the host, and this line is exactly where an operator looks.
+                let why = rules::feed::shown_url(u);
+                if json {
+                    eprintln!(
+                        "{}",
+                        t!("订阅 {why} 失败：{e}", "the feed {why} failed: {e}")
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        t!("订阅 {why} 失败：{e}", "the feed {why} failed: {e}")
+                    );
+                    println!(
+                        "{}",
+                        t!(
+                            "上一次的缓存仍然有效，规则表未改动",
+                            "the previous cache stands; no rule table was changed"
+                        )
+                    );
+                }
             }
         }
+    }
+    // `--json` answers with a document. Prose in front of it is not a courtesy, it is a parse error for
+    // whatever piped this into a dashboard.
+    if !docs.is_empty() {
+        println!("{}", serde_json::to_string_pretty(&docs)?);
+        return Ok(());
     }
     if failed == targets.len() {
         anyhow::bail!(t!("{failed} 个订阅全部失败", "all {failed} feed(s) failed"));
@@ -2523,8 +2608,7 @@ fn feed_cmd(
     Ok(())
 }
 
-/// The URLs a run would look at: the one asked for, or everything the config declares, or — with
-/// `--all` — everything the cache holds even if the config has since dropped it.
+/// The URLs a run would fetch: everything the config declares.
 fn feed_list(cfg: &Config) -> Vec<String> {
     cfg.feeds.clone()
 }
@@ -2532,11 +2616,12 @@ fn feed_list(cfg: &Config) -> Vec<String> {
 fn feed_show(cfg: &Config, one: Option<&str>, json: bool) -> anyhow::Result<()> {
     let mut metas = rules::feed::cached();
     if let Some(u) = one {
-        if let Some(m) = rules::feed::cache_paths(u).and_then(|(_, side)| std::fs::read(side).ok())
-        {
-            if let Ok(m) = serde_json::from_slice::<rules::feed::Meta>(&m) {
-                metas.retain(|x| x.url != m.url);
-                metas.push(m);
+        if let Some(side) = rules::feed::sidecar_path(u) {
+            if let Ok(b) = std::fs::read(&side) {
+                if let Ok(m) = serde_json::from_slice::<rules::feed::Meta>(&b) {
+                    metas.retain(|x| x.url != m.url);
+                    metas.push(m);
+                }
             }
         }
     }
@@ -2601,8 +2686,14 @@ fn print_feed_meta(m: &rules::feed::Meta, declared: bool) {
     let fmt = m.format.clone();
     let b = m.bytes;
     let digest: String = m.sha256.chars().take(16).collect();
-    let (d, s2, o, k) = (m.delivery, m.syntax, m.over_cap, m.shadowed);
-    println!("  {}", m.url);
+    let (d, s2, o, k, p) = (
+        m.delivery,
+        m.syntax,
+        m.over_cap,
+        m.shadowed,
+        m.process_count,
+    );
+    println!("  {}", rules::feed::shown_url(&m.url));
     println!(
         "{}",
         t!(
@@ -2617,10 +2708,11 @@ fn print_feed_meta(m: &rules::feed::Meta, declared: bool) {
             "    digest {digest} ({fmt}, {b} bytes)"
         )
     );
-    if d + s2 + o + k > 0 {
+    if d + s2 + o + k + p > 0 {
         println!("{}", t!(
-            "    已忽略：分发域名 {d} 条、格式不符 {s2} 条、超出上限 {o} 条、与内置同名 {k} 条",
-            "    skipped: {d} delivery name(s), {s2} malformed, {o} over the cap, {k} shadowed by a built-in"
+            "    已忽略：分发域名 {d} 条、格式不符 {s2} 条、超出上限 {o} 条、与内置同名 {k} 条、只点名进程 {p} 条",
+            "    skipped: {d} delivery name(s), {s2} malformed, {o} over the cap, {k} shadowed by a built-in, \
+             {p} naming only a process"
         ));
     }
 }
@@ -2631,7 +2723,7 @@ fn print_feed_meta(m: &rules::feed::Meta, declared: bool) {
 /// command line is cached but unused, and saying "declared in config" over it would send the operator
 /// off to look for a setting they never wrote.
 fn print_feed_fetched(m: &rules::feed::Meta, enabled: bool, declared: bool) {
-    let host = m.url.clone();
+    let host = rules::feed::shown_url(&m.url);
     let r = m.rules;
     let e = m.endpoints;
     let a = m.shown();
@@ -2645,9 +2737,9 @@ fn print_feed_fetched(m: &rules::feed::Meta, enabled: bool, declared: bool) {
     println!(
         "{}",
         t!(
-        "远程清单只作归因与端点：层级一律 observe、端点一律进隔离层，处置仍由本地规则决定",
-        "a remote list carries attribution and endpoints only: every row is capped to observe and \
-         quarantined, and enforcement stays in the local rules"
+        "远程清单只给名字与出处：进程匹配会被去掉，端点进隔离层，要切断它请用 block --rules <id>；处置仍看本地规则",
+        "a remote list supplies names and attribution only: its process matchers are dropped, its endpoints \
+         land in the quarantine, and cutting them is your call through `block --rules <id>`; enforcement stays local"
     )
     );
     if !enabled {
@@ -2659,7 +2751,7 @@ fn print_feed_fetched(m: &rules::feed::Meta, enabled: bool, declared: bool) {
             )
         );
     }
-    if m.delivery + m.syntax + m.over_cap + m.shadowed > 0 {
+    if m.delivery + m.syntax + m.over_cap + m.shadowed + m.process_count > 0 {
         print_feed_meta(m, declared);
     }
 }
@@ -2742,6 +2834,14 @@ struct StatusReport {
     /// rules could not tell a fetched list from a built-in one.
     feeds: Vec<rules::feed::Meta>,
     feeds_enabled: bool,
+    /// Endpoints and rows the cache holds, summed from the sidecars — a list that was refused at load
+    /// still counts here, because these bytes are on disk.
+    feeds_cached_rules: usize,
+    feeds_cached_endpoints: usize,
+    /// What a run would actually merge. The difference between the two pairs *is* the feed that failed;
+    /// one number alone cannot say whether an empty table means "never fetched" or "fetched, refused".
+    feeds_loaded_rules: usize,
+    feeds_loaded_endpoints: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -2860,7 +2960,10 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         Some(p) => match Config::load(&p) {
             Ok(c) => Some(c),
             Err(e) => {
-                println!(
+                // A diagnostic, not part of the report: `status --json` is what a dashboard reads, and a
+                // sentence ahead of the document makes the pipe fail on a machine whose config has a
+                // comma in the wrong place.
+                eprintln!(
                     "config: {} is not usable ({e}); feeds reported from the cache only",
                     p.display()
                 );
@@ -2878,8 +2981,13 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let feeds_enabled = fcfg
         .as_ref()
         .is_some_and(|c| c.use_feeds && !c.feeds.is_empty());
-    let feed_rules = feed_rows.len();
-    let feed_endpoints: usize = feed_rows.iter().map(|r| r.domains.len()).sum();
+    // Two questions, two numbers. The sidecars say what the cache *holds*, including a list that was
+    // refused at load; `feed_rows` says what a run would *merge*. Reporting only the second makes a
+    // feed that failed its digest check look like a cache nobody ever fetched.
+    let cached_rules: usize = feed_metas.iter().map(|m| m.rules).sum();
+    let cached_endpoints: usize = feed_metas.iter().map(|m| m.endpoints).sum();
+    let loaded_rules = feed_rows.len();
+    let loaded_endpoints: usize = feed_rows.iter().map(|r| r.domains.len()).sum();
 
     if json {
         println!(
@@ -2914,6 +3022,10 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 blocked_images: blocked,
                 feeds: feed_metas,
                 feeds_enabled,
+                feeds_cached_rules: cached_rules,
+                feeds_cached_endpoints: cached_endpoints,
+                feeds_loaded_rules: loaded_rules,
+                feeds_loaded_endpoints: loaded_endpoints,
             })?
         );
         return Ok(());
@@ -2940,8 +3052,9 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
             t!("未启用", "not loaded")
         };
         println!("{}", t!(
-            "feeds: 声明 {declared} 个地址，缓存 {feed_rules} 条规则 / {feed_endpoints} 个端点（{state}）",
-            "feeds: {declared} URL(s) declared, {feed_rules} rule(s) / {feed_endpoints} endpoint(s) cached ({state})"
+            "feeds: 声明 {declared} 个地址，缓存 {cached_rules} 条规则 / {cached_endpoints} 个端点，本次载入 {loaded_rules} 条 / {loaded_endpoints} 个端点（{state}）",
+            "feeds: {declared} URL(s) declared, {cached_rules} rule(s) / {cached_endpoints} endpoint(s) cached, \
+             {loaded_rules} rule(s) / {loaded_endpoints} endpoint(s) loaded ({state})"
         ));
         for m in &feed_metas {
             let a = m.shown();

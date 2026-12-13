@@ -25,6 +25,10 @@ pub struct Report {
     /// Entries refused, reason appended: a wildcard needs the DNS layer, and a delivery name must
     /// never be blackholed no matter which rule asked for it.
     pub refused: Vec<String>,
+    /// Entries taken *out* of the region by this merge. A build that protects an apex has to undo the
+    /// entry an older one wrote under it, or the refusal above is a statement about new writes only
+    /// while the vendor's pictures stay broken on this machine.
+    pub released: Vec<String>,
     /// Endpoints now in the region, including the ones already there.
     pub total: usize,
     pub backup: Option<PathBuf>,
@@ -639,7 +643,17 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
         ))
     }
     let mut report = Report::default();
-    let mut have = domains(&text);
+    // The region as it stands, minus any name this build protects. Refusing to *add* a delivery domain
+    // is not the same as leaving one that is already there: an older build, or a build with a shorter
+    // protection list, wrote the line, and the pictures are still missing today because of it.
+    let mut have: Vec<String> = Vec::new();
+    for d in domains(&text) {
+        if crate::rules::is_delivery(&d) {
+            report.released.push(d);
+        } else {
+            have.push(d);
+        }
+    }
     for d in add {
         let d = canonical(d);
         if !valid(&d) {
@@ -671,7 +685,7 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
     have.sort();
     have.dedup();
     report.total = have.len();
-    if report.added.is_empty() {
+    if report.added.is_empty() && report.released.is_empty() {
         if locate(&text).is_some() {
             let bak = backup_path(file);
             report.backup = bak.exists().then_some(bak);
@@ -679,7 +693,15 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
         return Ok(report);
     }
     report.backup = backup(file)?;
-    let wrote = commit(file, &text, &splice(&text, &have))?;
+    // Releasing the last entry in the region has to take the region's header out with it, the same way
+    // `remove` does: a marker block that promises endpoints and holds none is what a later run reads as
+    // "the tool's own section is empty, so it is safe to delete".
+    let next = if have.is_empty() {
+        strip(&text).unwrap_or_else(|| text.clone())
+    } else {
+        splice(&text, &have)
+    };
+    let wrote = commit(file, &text, &next)?;
     report.readonly_pending = wrote == Written::BitPending;
     flush_if_system(file);
     if report.readonly_pending {
@@ -1078,6 +1100,66 @@ mod tests {
         cleanup(&f);
     }
 
+    /// A protection list that grows has to undo what an earlier build wrote, not just decline to add
+    /// more: the operator's pictures stay broken either way, and a refusal line beside an entry that is
+    /// still in the file describes a block that is in fact live.
+    #[test]
+    fn a_name_that_became_protected_is_taken_back_out_of_the_region() {
+        let f = tmp("hosts-released");
+        std::fs::write(&f, stock()).unwrap();
+        // A protected name cannot arrive through `apply`, so the older build's row is written directly:
+        // what is under test is the merge reading the region, not how the bytes got there.
+        let seeded = splice(
+            &std::fs::read(&f).unwrap(),
+            &["img.qpic.cn".to_string(), "mcdn.bilivideo.cn".to_string()],
+        );
+        std::fs::write(&f, &seeded).unwrap();
+        let r = apply(&f, &["peer.example.net".into()]).unwrap();
+        assert_eq!(
+            r.released,
+            vec!["img.qpic.cn".to_string()],
+            "the protected row stayed put: {:?}",
+            r.released
+        );
+        assert_eq!(r.added, vec!["peer.example.net".to_string()]);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("img.qpic.cn"),
+            "the delivery name is still sinkholed: {text}"
+        );
+        assert!(
+            text.contains("mcdn.bilivideo.cn"),
+            "a peer name was lost: {text}"
+        );
+        assert!(
+            text.contains("peer.example.net"),
+            "the new name is missing: {text}"
+        );
+        cleanup(&f);
+    }
+
+    /// Releasing the last entry in the region leaves no empty marker block behind, which is what
+    /// `remove` does and what a later `clear` has to agree with.
+    #[test]
+    fn releasing_the_only_entry_closes_the_region() {
+        let f = tmp("hosts-release-last");
+        std::fs::write(&f, stock()).unwrap();
+        std::fs::write(
+            &f,
+            splice(&std::fs::read(&f).unwrap(), &["p.qpic.cn".to_string()]),
+        )
+        .unwrap();
+        let r = apply(&f, &[]).unwrap();
+        assert_eq!(r.released, vec!["p.qpic.cn".to_string()]);
+        assert_eq!(r.total, 0);
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "an empty region was left in the file"
+        );
+        cleanup(&f);
+    }
+
     #[test]
     fn injection_and_junk_are_refused() {
         assert!(valid("mcdn.bilivideo.cn"));
@@ -1128,7 +1210,7 @@ mod tests {
 
     #[test]
     fn remove_takes_one_entry_and_keeps_the_rest() {
-        let f = tmp("hosts4");
+        let f = tmp("hosts-remove");
         std::fs::write(&f, stock()).unwrap();
         apply(&f, &["a.com".to_string(), "b.com".to_string()]).unwrap();
         assert_eq!(remove(&f, &["a.com".to_string()]).unwrap(), 1);
