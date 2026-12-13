@@ -445,12 +445,9 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
     Ok((host.to_ascii_lowercase(), path.to_owned()))
 }
 
-/// A URL as it may be repeated back to a terminal.
-///
-/// The rejection paths name what the operator typed so the message says which line is wrong, and a
-/// `user:token@` in a feed URL is exactly the thing that must not land in a console scrollback, a log
-/// file, or a screenshot of either. The authority's host and the path — the part that identifies which
-/// list this is — survive; the credential in front of them does not.
+/// A URL as it may be repeated back to a terminal: the authority and the path, with a credential in
+/// front of the host folded to `***` and a query or fragment dropped, because a private list is often
+/// addressed as `list.json?token=…` and that half belongs in the config file.
 fn redact(u: &str) -> String {
     let (scheme, rest) = match u.split_once("://") {
         Some((s, r)) => (Some(s), r),
@@ -458,12 +455,18 @@ fn redact(u: &str) -> String {
     };
     let at = rest.find('/').unwrap_or(rest.len());
     let (authority, path) = rest.split_at(at);
+    let path = cut_query(path);
     match authority.rsplit_once('@') {
         Some((_, host)) => match scheme {
             Some(s) => format!("{s}://***@{host}{path}"),
             None => format!("***@{host}{path}"),
         },
-        None => u.to_owned(),
+        // Reassembled rather than returned as typed: the query has to go whether or not a credential
+        // also sits in front of the host.
+        None => match scheme {
+            Some(s) => format!("{s}://{authority}{path}"),
+            None => format!("{authority}{path}"),
+        },
     }
 }
 
@@ -1868,6 +1871,17 @@ mod tests {
             shown_url("https://feeds.example.org/pcdn/list.json?token=abc"),
             "https://feeds.example.org/pcdn/list.json"
         );
+        // A URL that fails the origin check still goes through the same redaction: the rejection message
+        // is the one place a raw string is printed, and `?token=` survives a scheme nobody accepted.
+        assert_eq!(
+            redact("http://feeds.example.org/a.json?token=abc"),
+            "http://feeds.example.org/a.json"
+        );
+        assert_eq!(
+            redact("https://tok:pw@feeds.example.org/a.json#frag"),
+            "https://***@feeds.example.org/a.json"
+        );
+        assert_eq!(redact("not a url at all"), "not a url at all");
     }
 
     #[test]
