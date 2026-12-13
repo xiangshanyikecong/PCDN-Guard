@@ -1822,9 +1822,11 @@ fn earns_block(
 /// `v.rule` is the id of the *process* row the judge matched, so a row that names only endpoints — a
 /// built-in vendor family with no executable, or any subscribed list, which [`crate::rules::feed`]
 /// strips of matchers before it reaches the table — never appears here. Its endpoints are still real
-/// and still listed in `status`, and cutting them stays an act the operator names: `block --rules <id>`.
-/// Feeding a fetched domain list straight into the sinkhole would be exactly the authority this layer
-/// refuses, and it would be machine-wide for every process at once.
+/// and still listed in `status`, and cutting them stays an act the operator names: one endpoint with
+/// `block --domain <name>`, or the whole family once those names are written into the local rule file,
+/// which is the layer this lookup is allowed to act on. Feeding a fetched domain list straight into the
+/// sinkhole would be exactly the authority this layer refuses, and it would be machine-wide for every
+/// process at once.
 ///
 /// Free function on purpose — it is called from inside the verdict loop, where the judge's mutable
 /// borrow is still live and a `&self` method would overlap it.

@@ -17,7 +17,7 @@
 //!   the rules on this machine, and with it the tier that decides whether anything is done about it.
 //!   A row left holding nothing once its matchers are gone is dropped and counted in `process_count`.
 //!   The consequence, stated plainly: a subscribed endpoint is cut by an operator naming it
-//!   (`block --rules <id>`), not by a verdict about a process the feed pointed at.
+//!   (`block --domain <name>`), not by a verdict about a process the feed pointed at.
 //! - `tier` is forced to `Observe` and `conf` to `Suspect` — the row's endpoints land in the
 //!   quarantine, so they are visible in `status` and only auto-sinkholed once
 //!   `sinkhole_quarantine` is raised. A list cannot promote itself out of the quarantine by asserting

@@ -2737,9 +2737,9 @@ fn print_feed_fetched(m: &rules::feed::Meta, enabled: bool, declared: bool) {
     println!(
         "{}",
         t!(
-        "远程清单只给名字与出处：进程匹配会被去掉，端点进隔离层，要切断它请用 block --rules <id>；处置仍看本地规则",
+        "远程清单只给名字与出处：进程匹配会被去掉，端点进隔离层，要切断它请用 block --domain <域名>；处置仍看本地规则",
         "a remote list supplies names and attribution only: its process matchers are dropped, its endpoints \
-         land in the quarantine, and cutting them is your call through `block --rules <id>`; enforcement stays local"
+         land in the quarantine, and cutting one is your call through `block --domain <name>`; enforcement stays local"
     )
     );
     if !enabled {

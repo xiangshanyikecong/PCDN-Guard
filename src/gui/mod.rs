@@ -1856,11 +1856,11 @@ fn endpoints(ui: &mut Ui, p: &Palette, a: &mut App) {
             ui.label(
                     RichText::new(t!(
                         "订阅清单只补充名字与端点：进程匹配会被去掉，处置哪条流程、断不断，仍由本地规则与档位决定；\
-                         要切断订阅里的域名，请用 block --rules <id>。远程清单也不会自己更新 —— \
+                         要切断订阅里的域名，请用 block --domain <域名>。远程清单也不会自己更新 —— \
                          重新取回请跑 `pcdn-guard feed --all`。",
                         "a subscribed list adds names and endpoints only: its process matchers are dropped, so \
                          what gets acted on is still decided by the local rules and the tier, and cutting a \
-                         subscribed domain is `block --rules <id>`. Nothing here re-downloads on its own — \
+                         subscribed domain is `block --domain <name>`. Nothing here re-downloads on its own — \
                          run `pcdn-guard feed --all` to refresh the declared lists."
                     ))
                     .size(11.5)
