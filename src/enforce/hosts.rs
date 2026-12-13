@@ -654,6 +654,18 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
             have.push(d);
         }
     }
+    // The strict reader above decides what this build is willing to write back out, and it is the wrong
+    // instrument for the other half of the question: a row an earlier build left as
+    // `0.0.0.0 img.qpic.cn # legacy` reads its last token as `old`, so `domains` never sees the name and
+    // the entry keeps starving the vendor's pictures while the run reports that nothing needed releasing.
+    // Release detection therefore uses the reader that follows a name through a comment.
+    for d in region_names(&text) {
+        if crate::rules::is_delivery(&d) && !report.released.contains(&d) {
+            report.released.push(d);
+        }
+    }
+    report.released.sort();
+    report.released.dedup();
     for d in add {
         let d = canonical(d);
         if !valid(&d) {
@@ -1134,6 +1146,44 @@ mod tests {
         assert!(
             text.contains("peer.example.net"),
             "the new name is missing: {text}"
+        );
+        cleanup(&f);
+    }
+
+    /// A protected name on a row an older build annotated, with nothing else for the run to do. The
+    /// strict reader takes the *last* token of a line, so it reads `build` where the entry says
+    /// `img.qpic.cn`, never sees the name, and reports a region with nothing to release — while the row
+    /// keeps starving the vendor's pictures. Release detection therefore goes through the reader that
+    /// follows a name into the comment, and a release with no additions still has to commit.
+    #[test]
+    fn a_protected_row_with_a_note_behind_it_is_taken_back_too() {
+        let f = tmp("hosts-released-noted");
+        std::fs::write(&f, stock()).unwrap();
+        let legacy = format!(
+            "{BEGIN}\r\n0.0.0.0\timg.qpic.cn # written by an older build\r\n0.0.0.0\tpeer.example.net\r\n{END}\r\n"
+        );
+        std::fs::write(&f, legacy.as_bytes()).unwrap();
+        // Nothing to add: the only thing this call can do is take the protected row out.
+        let r = apply(&f, &[]).unwrap();
+        assert_eq!(
+            r.released,
+            vec!["img.qpic.cn".to_string()],
+            "a noted row was not read back as an entry: {:?}",
+            r.released
+        );
+        assert!(r.added.is_empty(), "an entry was invented: {:?}", r.added);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("img.qpic.cn"),
+            "the delivery name is still sinkholed: {text}"
+        );
+        assert!(
+            text.contains("peer.example.net"),
+            "the peer row an operator wrote was lost: {text}"
+        );
+        assert_eq!(
+            domains(&std::fs::read(&f).unwrap()),
+            vec!["peer.example.net"]
         );
         cleanup(&f);
     }

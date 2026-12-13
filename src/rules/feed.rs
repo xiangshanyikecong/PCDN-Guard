@@ -1,5 +1,6 @@
 //! Remote subscription lists — a community rule/domain list fetched over https, kept in the user's
-//! own cache directory, and merged over the built-ins only after it has been read in full and judged.
+//! own cache directory, and merged into the table only after it has been read in full and judged, and
+//! only *behind* whatever the operator's own rule file already says.
 //!
 //! Borrowed from the community tools that already do this (`luci-app-fuck-pcdn` ships an online JSON
 //! list with a built-in fallback; `pcdn-detector` validates a reload before it replaces anything).
@@ -25,8 +26,10 @@
 //!   ask for either.
 //! - `weight` is capped at [`MAX_FEED_WEIGHT`], the highest weight a built-in row carries, so a remote
 //!   name can never out-shout the evidence collected from this machine's own sockets.
-//! - a row whose `id` already belongs to a built-in is dropped rather than merged, and counted: a
-//!   network response must not be able to move a vendor family's endpoints into a row the guard trusts.
+//! - a row whose `id` already belongs to a built-in or to a rule the operator wrote is dropped rather
+//!   than merged, and counted: a network response must not be able to move a vendor family's endpoints
+//!   into a row the guard trusts, nor take a local rule's place in the order that decides which row a
+//!   process reaches first. A new id from a feed joins at the end and never shifts a local row.
 //!
 //! Everything else is the ordinary failure story: https only, a size cap, a digest the operator can
 //! pin, a bad body that leaves the previous cache standing, and a line in `status` saying where the
@@ -50,6 +53,10 @@ pub const MAX_DOMAINS: usize = 4096;
 /// bigger is not one, and reading it anyway would let a replaced metadata file decide how much memory
 /// a startup spends.
 pub const MAX_META_BYTES: u64 = 64 * 1024;
+/// How many generations [`load`] will chase before it calls a cached feed unusable. Two refreshes of one
+/// URL can hand a reader a pointer whose body has just been retired, so one attempt is enough to lose a
+/// working subscription and three is enough to stop chasing a cache that is genuinely broken.
+const LOAD_TRIES: usize = 3;
 /// The highest `weight` any built-in row carries, and therefore the ceiling for a fetched one.
 pub const MAX_FEED_WEIGHT: u8 = 25;
 /// Longest declared attribution kept from a feed, in characters.
@@ -62,6 +69,10 @@ pub const CONNECT_TIMEOUT: u64 = 10;
 pub const TRANSFER_TIMEOUT: u64 = 60;
 /// Redirects followed before the fetch is called a failure.
 pub const MAX_REDIRECTS: u32 = 3;
+/// Seconds a writer waits for another writer's hold on one feed's cache before the command says who is in
+/// the way. Short on purpose: the steps under the lock are file moves, not transfers, so a holder that
+/// outlasts this is a process the operator has to hear about rather than one to keep queueing behind.
+const LOCK_WAIT: u64 = 5;
 
 /// What a feed resolved to, after the authority caps have been applied.
 #[derive(Debug)]
@@ -108,8 +119,11 @@ impl Parsed {
 /// The sidecar written beside a cached body: what was fetched, when, and what it turned into.
 ///
 /// Every field defaults so a cache written by an older build still loads. Refusing an old meta over
-/// a new key would silently stop a subscription the operator set up and never touched again.
+/// a new key would silently stop a subscription the operator set up and never touched again — which is
+/// why the keys below are read with defaults rather than demanded: a build that added `merged` has to
+/// still read the cache a build without it wrote.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Meta {
     pub url: String,
     pub sha256: String,
@@ -177,6 +191,20 @@ impl Meta {
             .map(|(h, _)| h)
             .unwrap_or_else(|_| redact(&self.url));
         t!("订阅自 {host}", "subscribed from {host}")
+    }
+
+    /// This record with the URL cut back to what a report may carry: the host and the path, no
+    /// credential in front and no query behind.
+    ///
+    /// A `--json` document is the output an operator pastes into a bug report and a dashboard keeps in a
+    /// table, which is precisely where a private list addressed as `list.json?token=…` would publish its
+    /// own key. The text views already answer through [`shown_url`]; the machine-readable ones have to be
+    /// held to the same line, and the full URL stays in the sidecar because lookup and cache identity
+    /// need the string that was actually fetched.
+    pub fn for_report(&self) -> Meta {
+        let mut m = self.clone();
+        m.url = shown_url(&m.url);
+        m
     }
 }
 
@@ -554,12 +582,18 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Parsed> {
     // layer refuses, and a row the endpoint cap happened to starve is a different fact — one the
     // `over_cap` figure already tells.
     out.process_only = out.rows.iter().filter(|r| r.domains.is_empty()).count();
+    // Rows this layer cannot carry at all leave before the budget is spent, and the delivery scan above
+    // still saw every name: the order matters twice over. A `qykernel` row that shadows a built-in is
+    // dropped whichever way it is written, so letting it claim 4 096 endpoints first would starve the
+    // rows behind it for a rule that never reaches the table — a cap that a refused row can hide behind
+    // is not a cap, and it is not a budget either.
+    reject_ids(&mut out.rows, &ids, &mut out.shadowed, out.format);
     // The bulk shapes already paid for the budget while they were read; charging the `rules` rows is the
     // part `push_domains` could not do, because it never saw them.
     if out.format == "rules" {
         out.budget_rows();
     }
-    tame(&mut out.rows, &ids, &mut out.shadowed, out.format);
+    tame(&mut out.rows);
     if out.rows.is_empty() {
         let (d, s, k, p) = (out.delivery, out.syntax, out.shadowed, out.process_only);
         anyhow::bail!(t!(
@@ -840,13 +874,16 @@ fn or_unnamed(s: String) -> String {
     }
 }
 
-/// Apply the authority caps. Returns the rows that survived; `shadowed` counts the ones a built-in
-/// already answers to.
+/// Drop the rows this layer may not hold under any spelling: one that shadows a built-in id, and — in
+/// the structured shape — one that arrived with no id of its own.
 ///
 /// `format` decides what an unnamed row means. A row from a publisher's own `rules` array with no id
 /// names nothing anybody can override or release, so it goes. The single row a bare name list produces
 /// is unnamed *by design* — [`adopt`] gives it the origin's id afterwards — so it stays.
-fn tame(rows: &mut Vec<Rule>, builtin_ids: &[&str], shadowed: &mut usize, format: &str) {
+///
+/// This runs before [`Parsed::budget_rows`], because a row that leaves here takes its names with it, and
+/// the endpoint budget is a promise about what the table holds rather than about what a file contained.
+fn reject_ids(rows: &mut Vec<Rule>, builtin_ids: &[&str], shadowed: &mut usize, format: &str) {
     let bulk = matches!(format, "domains" | "hosts");
     rows.retain(|r| {
         let keep = if r.id.trim().is_empty() {
@@ -859,6 +896,10 @@ fn tame(rows: &mut Vec<Rule>, builtin_ids: &[&str], shadowed: &mut usize, format
         }
         keep
     });
+}
+
+/// Hold every surviving row to what a remote list is allowed to say, and drop the ones left with nothing.
+fn tame(rows: &mut Vec<Rule>) {
     for r in rows.iter_mut() {
         r.tier = Tier::Observe;
         r.conf = Conf::Suspect;
@@ -902,12 +943,8 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
             )
         )
     })?;
-    // The generation the pointer is on right now. Held onto until the new one is published, because a
-    // refresh that fails halfway has to leave the previous list loadable, not half-replaced.
-    let previous = std::fs::read(&side)
-        .ok()
-        .and_then(|j| serde_json::from_slice::<Meta>(&j).ok())
-        .and_then(|m| body_path(url, &m.sha256));
+    // The generation this refresh retires is read under the same lock that moves the pointer, further
+    // down — not here, where a download of up to a minute would sit on it.
     // `--disable` first, before anything else: pinning the binary does not pin its settings, and curl
     // reads `%USERPROFILE%\_curlrc` unless told not to. A profile written for convenience — `insecure`,
     // a proxy, `ssl-no-revoke` — would otherwise apply to a download this process starts while elevated
@@ -1027,12 +1064,30 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
     // no metadata to describe it) has no room to happen here.
     let body = body_path(url, &meta.sha256)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
+    // The lock covers the three filesystem steps — read which generation is current, publish, retire the
+    // one that is not — and nothing before them. Two refreshes of one URL otherwise interleave exactly as
+    // the transport lets them: the one that finishes second deletes a body the other has just pointed at,
+    // and the cache is left with a pointer to a file that is not on disk. A transfer is deliberately
+    // outside it; a slow endpoint is no reason to make another process wait.
+    let _lock = lock(&side)?;
+    // Read under the lock, bounded like every other sidecar read: `load` refuses an oversized pointer,
+    // and a refresh that buffered one anyway would let the file this tool cannot parse decide how much
+    // memory the process spends before it repairs it.
+    let previous = read_bounded(&side, MAX_META_BYTES)
+        .ok()
+        .and_then(|j| serde_json::from_slice::<Meta>(&j).ok())
+        .and_then(|m| body_path(url, &m.sha256));
     crate::win::replace_atomic(&body, &bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     let json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .and_then(|j| crate::win::replace_atomic(&side, &j).map_err(|e| anyhow::anyhow!("{e}")));
     if let Err(e) = json {
-        let _ = std::fs::remove_file(&body);
+        // A refresh of unchanged bytes wrote over the generation the standing pointer already names.
+        // Removing it would take a working cache apart in the middle of a failed refresh, so only a body
+        // that nothing points at is cleaned up here.
+        if previous.as_ref() != Some(&body) {
+            let _ = std::fs::remove_file(&body);
+        }
         return Err(e);
     }
     if let Some(old) = previous.filter(|p| p != &body) {
@@ -1128,10 +1183,47 @@ fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
 /// records — so what is verified is the generation that was approved, not whatever file happens to sit
 /// at a fixed path under it. A mismatch is reported and the feed skipped; the built-ins are still the
 /// table underneath.
+///
+/// Retried while the pointer keeps moving, because a refresh publishes its sidecar and then deletes the
+/// generation it replaced, and a reader that read the old pointer a moment earlier is chasing a body that
+/// has just left. That is a working subscription being reported as a dead one — and [`load_all`] reports
+/// a failed feed without asking again, so the asking happens here.
 pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
     let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
-    let sidecar = read_bounded(&side, MAX_META_BYTES).map_err(|_| {
+    let mut err = match attempt(&side, url) {
+        Ok(v) => return Ok(v),
+        Err(e) => e,
+    };
+    let mut seen = pointer(&side);
+    for _ in 1..LOAD_TRIES {
+        // The next attempt is only paid for when the pointer is not where this failure last saw it. A
+        // cache with a truncated body, or a body that is not the one the digest approved, says the same
+        // thing twice, and reading it twice buys nothing but a slower start.
+        let now = pointer(&side);
+        if now == seen {
+            break;
+        }
+        seen = now;
+        err = match attempt(&side, url) {
+            Ok(v) => return Ok(v),
+            Err(e) => e,
+        };
+    }
+    Err(err)
+}
+
+/// Which generation the pointer names, as far as it can be read: the digest it records, or `None` for a
+/// pointer that is missing or unreadable. Compared across attempts by [`load`] to tell a generation that
+/// moved under the reader from a cache that is simply broken.
+fn pointer(side: &Path) -> Option<String> {
+    let raw = read_bounded(side, MAX_META_BYTES).ok()?;
+    Some(serde_json::from_slice::<Meta>(&raw).ok()?.sha256)
+}
+
+/// One pass at one generation: pointer, body, verification, policy.
+fn attempt(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
+    let sidecar = read_bounded(side, MAX_META_BYTES).map_err(|_| {
         anyhow::anyhow!(t!(
             "订阅缓存读不到（先跑一次 `pcdn-guard feed`）",
             "the feed cache is unreadable (run `pcdn-guard feed` once first)"
@@ -1235,6 +1327,9 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
     https_origin(url)?;
     let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
+    // The same lock a refresh takes, for the same reason: a drop that swept the generations while another
+    // process was publishing one would delete the body its sidecar had just named.
+    let _lock = lock(&side)?;
     let mut gone = false;
     let mut targets = bodies(url);
     targets.push(side);
@@ -1253,6 +1348,57 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The cross-process lock over one feed's cache. Publishing a generation, retiring the one it replaced,
+/// and dropping the whole pair all happen under it: two writers each deciding which body is current is how
+/// a sidecar ends up naming a file that is not on disk.
+fn lock(side: &Path) -> anyhow::Result<crate::win::FileLock> {
+    crate::win::FileLock::acquire(side, std::time::Duration::from_secs(LOCK_WAIT))
+}
+
+/// Remove one file the feed cache owns, under the hold of the feed it belongs to.
+///
+/// `feed --forget --all` has to reach the generations no sidecar can describe, so it cannot come by the
+/// URL that names them — but the stem in the filename is enough to find the pointer they share, and taking
+/// the same lock a refresh takes is what keeps a cleanup from deleting a body while it is being published.
+/// `Ok(false)` for a file that was already gone.
+pub fn forget_file(path: &Path) -> anyhow::Result<bool> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let side = if name.ends_with(".feed.meta.json") {
+        path.to_path_buf()
+    } else if let Some(stem) = stem_of_body(&name) {
+        path.with_file_name(format!("{stem}.feed.meta.json"))
+    } else {
+        // Not a name this layer writes; a cleanup that guesses at what a cache file looks like would
+        // delete something in the directory that is not its business.
+        anyhow::bail!(t!(
+            "{name} 不是订阅缓存的文件名，未删除",
+            "{name} is not a feed cache filename, so it was left alone"
+        ));
+    };
+    let _lock = lock(&side)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let at = path.display();
+            Err(anyhow::anyhow!("{at}: {e}"))
+        }
+    }
+}
+
+/// The stem a body filename carries: `{stem}.{digest}.feed` → `{stem}`. `None` for anything not shaped
+/// like one, since the digest half comes from a file somebody else may have edited.
+fn stem_of_body(name: &str) -> Option<String> {
+    let head = name.strip_suffix(".feed")?;
+    let at = head.rfind('.')?;
+    let digest = &head[at + 1..];
+    (digest.len() == 16 && digest.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| head[..at].to_owned())
 }
 
 /// Every cached feed this install knows about, found by reading the sidecars rather than trusting the
@@ -1281,6 +1427,47 @@ pub fn cached() -> Vec<Meta> {
         }
     }
     out.sort_by(|a, b| a.url.cmp(&b.url));
+    out
+}
+
+/// One feed's sidecar, read for the sake of a command that was pointed at it by URL.
+///
+/// Bounded for the same reason [`cached`] skips an oversized pointer: a targeted question is not a licence
+/// to buffer a file this build would refuse to load, and `feed --show --url` has no business being able to
+/// read what `status` cannot.
+pub fn read_meta(url: &str) -> Option<Meta> {
+    let side = sidecar_path(url)?;
+    let raw = read_bounded(&side, MAX_META_BYTES).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+/// Every file the feed cache owns, whether or not its sidecar can still be read.
+///
+/// [`cached`] answers what the cache *means*; this answers what the cache *occupies*, which is the
+/// question a cleanup has to ask. A body whose pointer was cut short is invisible to the first, so a
+/// `--forget --all` built only from it reports a cache emptied with the generation still in the directory.
+pub fn cache_files() -> Vec<PathBuf> {
+    let Some(dir) = cache_dir() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    // Both halves of a generation, and only those: the `FileLock` sidecars this directory
+                    // also holds end in `.lock` and belong to whatever process is still using them.
+                    n.ends_with(".feed") || n.ends_with(".feed.meta.json")
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    out.sort();
     out
 }
 
@@ -1675,6 +1862,34 @@ mod tests {
         assert_eq!(p.rows[0].id, "feed-big");
     }
 
+    /// A row this layer refuses outright may not spend the endpoint budget on its way out. The list below
+    /// opens with a `qykernel` row — a built-in id, so it is dropped whichever way it is written — holding
+    /// the whole 4 096. Charging that first starves the one row this tool can actually use, and the feed
+    /// then fails as an empty table instead of loading an endpoint: a cap decided by a row nothing in the
+    /// registry will ever hold is not a budget, it is a way for a publisher to spend one.
+    #[test]
+    fn a_refused_row_spends_no_part_of_the_endpoint_budget() {
+        let big: Vec<String> = (0..MAX_DOMAINS)
+            .map(|i| format!("\"n{i}.example.com\""))
+            .collect();
+        let shadow = format!(
+            "{{\"id\":\"qykernel\",\"family\":\"K\",\"kind\":\"vendor-net\",\"domains\":[{}],\"tier\":\"observe\",\"weight\":1,\"note\":\"\"}}",
+            big.join(",")
+        );
+        let body = format!("[{shadow},{}]", loud_row_id("feed-kept"));
+        let p = parse(body.as_bytes()).unwrap();
+        assert_eq!(p.shadowed, 1, "the built-in id was not counted");
+        assert_eq!(p.rows.len(), 1, "the usable row left with it");
+        assert_eq!(p.rows[0].id, "feed-kept");
+        assert_eq!(p.over_cap, 0, "a dropped row was charged against the cap");
+        assert_eq!(p.endpoints(), 1);
+        // The delivery scan still runs over the refused row's names before any of it is dropped: hiding a
+        // protected name inside a row that will be discarded is still naming it.
+        let hidden = loud_row("qykernel", r#""domains":["hdslb.com"],"#);
+        let e = en(|| parse(format!("[{hidden}]").as_bytes())).unwrap_err();
+        assert!(e.to_string().contains("hdslb.com"), "{e}");
+    }
+
     /// A protected name has to be seen whether the cap reaches it or not. Truncating before the check
     /// would hand a publisher a way to hide one: put `hdslb.com` at position 4 097 of a `rules` feed and
     /// this tool would load the list having never looked at the name it exists to refuse.
@@ -1882,6 +2097,85 @@ mod tests {
             "https://***@feeds.example.org/a.json"
         );
         assert_eq!(redact("not a url at all"), "not a url at all");
+    }
+
+    /// A `--json` report is the output an operator pastes into a bug report and a dashboard keeps in a
+    /// table, so it carries the same redacted origin the prose does — and only the report does: the
+    /// sidecar has to keep the string the cache is named after, or the next refresh cannot find its own
+    /// generation.
+    #[test]
+    fn a_report_carries_the_origin_and_not_the_credential() {
+        let m = Meta {
+            url: "https://priv.example.org/list.json?key=abcdefgh".into(),
+            ..Default::default()
+        };
+        let r = m.for_report();
+        assert_eq!(r.url, "https://priv.example.org/list.json");
+        assert_eq!(
+            m.url, "https://priv.example.org/list.json?key=abcdefgh",
+            "the record itself was rewritten"
+        );
+        let cred = Meta {
+            url: "https://tok:pw@priv.example.org/l.txt".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cred.for_report().url,
+            "https://***@priv.example.org/l.txt",
+            "a credential in front of the host survived the projection"
+        );
+        // Every other field is the same record: the projection is about the URL and nothing else, so a
+        // report that dropped the counts would answer a different question than the sidecar.
+        assert_eq!(cred.rules, cred.for_report().rules);
+        assert_eq!(cred.sha256, cred.for_report().sha256);
+    }
+
+    /// Which generation a pointer names, as far as it can be read. `load` spends another attempt only on
+    /// a cache whose pointer moved, so this has to tell a refresh from a broken file — and from a directory
+    /// with nothing in it, which is the answer on a machine that never fetched a feed.
+    #[test]
+    fn a_pointer_answers_with_the_generation_it_names() {
+        let d = std::env::temp_dir().join(format!("pcdn-guard-ptr-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("host-abc1234567.feed.meta.json");
+        std::fs::remove_file(&f).ok();
+        assert_eq!(pointer(&f), None, "a missing pointer names a generation");
+        std::fs::write(
+            &f,
+            br#"{"url":"https://x.example.org/a.json","sha256":"abc"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pointer(&f).as_deref(),
+            Some("abc"),
+            "a sidecar from before the newest key was written does not read"
+        );
+        std::fs::write(&f, b"{ not json").unwrap();
+        assert_eq!(
+            pointer(&f),
+            None,
+            "an unreadable pointer names a generation"
+        );
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    /// The cleanup that works from filenames has to get back the feed each body belongs to, and refuse a
+    /// name it does not own: the cache directory also holds the `FileLock` sidecars, and a sweep that
+    /// guessed at what a generation looks like would delete a hold another process is standing on.
+    #[test]
+    fn a_body_filename_gives_back_the_feed_it_belongs_to() {
+        assert_eq!(
+            stem_of_body("hosts.example-a1b2c3d4e5.deadbeef00112233.feed").as_deref(),
+            Some("hosts.example-a1b2c3d4e5")
+        );
+        for not in [
+            "hosts.example-a1b2c3d4e5.feed.meta.json",
+            "hosts.example-a1b2c3d4e5.feed.meta.json.pcdn-guard.lock",
+            "hosts.example-a1b2c3d4e5.not-hex.feed",
+            "no-digest-separator.feed",
+        ] {
+            assert_eq!(stem_of_body(not), None, "{not} was read as a body");
+        }
     }
 
     #[test]

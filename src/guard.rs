@@ -279,9 +279,21 @@ impl Engine {
         // The GUI builds its config from live panel numbers, so the window is checked here as well
         // as on the CLI paths: this is the last point before a sampler thread starts sleeping on it.
         cfg.check()?;
-        let mut reg = Registry::builtin();
-        // Feeds go in before the operator's file, and a feed that cannot load is reported rather than
-        // fatal: the built-ins have to keep working when a publisher's server does not.
+        let mut reg = match &cfg.rules {
+            // Applied to the built-ins first, in the order the operator wrote it: which of two local
+            // rules a process reaches is decided by this file, and by nothing a server sent.
+            Some(p) => Registry::builtin()
+                .with_file(std::path::Path::new(p))
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
+                             null for the built-in registry"
+                    )
+                })?,
+            None => Registry::builtin(),
+        };
+        // Feeds go in after the local table, and a feed that cannot load is reported rather than fatal:
+        // the built-ins have to keep working when a publisher's server does not.
         let mut feed_lines: Vec<Line> = Vec::new();
         let feed_metas = if cfg.use_feeds && !cfg.feeds.is_empty() {
             let (rows, mut metas, notes) = crate::rules::feed::load_all(&cfg.feeds);
@@ -293,10 +305,31 @@ impl Engine {
                 });
             }
             // Merged once, and on failure the table is left exactly as it was: a feed whose rows clash
-            // with the built-ins (two lists naming one id) must not half-apply.
-            match reg.with_rows(&rows) {
+            // with the built-ins (two lists naming one id) must not half-apply. A fetched row whose id
+            // one of the local rules already holds loses its place, and with it its endpoints — which is
+            // the price of the rule above, that a name from a server cannot decide what this machine's
+            // own file matches first, so it is said out loud rather than left as a shorter list.
+            let clash: Vec<String> = rows
+                .iter()
+                .map(|r| r.id.clone())
+                .filter(|id| reg.find(id).is_some())
+                .collect();
+            match reg.with_added_rows(&rows) {
                 Ok(next) => {
                     reg = next;
+                    if !clash.is_empty() {
+                        let n = clash.len();
+                        let c = crate::win::trunc(&clash.join(", "), 80);
+                        feed_lines.push(Line {
+                            t: 0.0,
+                            kind: Kind::Info,
+                            text: t!(
+                                "订阅里 {n} 条规则与本地同名规则冲突，未采纳其端点：{c}",
+                                "{n} subscribed row(s) answer to a local rule's id, so their endpoints were \
+                                 not taken: {c}"
+                            ),
+                        });
+                    }
                     // Said after the merge, because it is the merge that makes it true. A run that logged
                     // "feed in effect" and then dropped the rows on a clash would leave the operator
                     // reading a table they do not have.
@@ -338,17 +371,7 @@ impl Engine {
             // command to run, and only the card distinguishes them.
             crate::rules::feed::cached()
         };
-        let reg = match &cfg.rules {
-            Some(p) => {
-                std::sync::Arc::new(reg.with_file(std::path::Path::new(p)).map_err(|e| {
-                    anyhow::anyhow!(
-                        "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
-                             null for the built-in registry"
-                    )
-                })?)
-            }
-            None => std::sync::Arc::new(reg),
-        };
+        let reg = std::sync::Arc::new(reg);
         let sampler = Sampler::start()?;
         // WFP needs admin; observe and soft-limit still work without it.
         let judge = Judge::new(reg.clone());
@@ -1133,7 +1156,9 @@ impl Engine {
                         ),
                     );
                     self.sunk.remove(&d);
-                    self.own_hosts.remove(&d);
+                    // `own_hosts` keeps the name on purpose: the ledger entry this run did not write but
+                    // has just made untrue is retired by the flush, and a set that forgot the name would
+                    // leave `state.json` reporting a sinkhole that is no longer in the file.
                 }
                 if !r.added.is_empty() {
                     let added = r.added.len();

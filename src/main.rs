@@ -874,15 +874,19 @@ fn block_domain(
     let mut hosts_refused = false;
     if !no_hosts {
         let r = hosts::apply(&file, std::slice::from_ref(&write))?;
-        if let Some(w) = &suffix {
-            out.push(format!(
-                "hosts: {w} is a suffix, which hosts cannot express — sinkholed the apex {write} instead"
-            ));
-        }
         hosts_refused = r
             .refused
             .iter()
             .any(|x| x == &write || x.starts_with(&format!("{write} ")));
+        if let Some(w) = &suffix {
+            // The apex line is a claim about the file, so it waits for the report that says the entry went
+            // in — added now or already there — rather than repeating the intention the operator stated.
+            if !hosts_refused {
+                out.push(format!(
+                    "hosts: {w} is a suffix, which hosts cannot express — sinkholed the apex {write} instead"
+                ));
+            }
+        }
         for x in &r.released {
             let why = x.clone();
             out.push(t!(
@@ -908,8 +912,10 @@ fn block_domain(
         if let Some(b) = &r.backup {
             out.push(format!("hosts: original kept at {}", b.display()));
         }
-        for x in &r.refused {
-            out.push(format!("hosts: refused {x}"));
+        if !suffix.is_some() {
+            for x in &r.refused {
+                out.push(format!("hosts: refused {x}"));
+            }
         }
     } else {
         out.push("hosts: skipped (--no-hosts), so this expires with the DNS answer".into());
@@ -944,12 +950,16 @@ fn block_domain(
             }
         }
     }
-    if pinned.is_empty() && no_hosts {
-        // With hosts skipped, the pin *is* the block. Reporting success having installed nothing
-        // would leave the operator defending a peer that was never touched.
-        anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
-    }
-    if pinned.is_empty() && hosts_refused {
+    if pinned.is_empty() && (no_hosts || hosts_refused) {
+        // Both halves below are a nonzero exit, and the lines above may describe a change that already
+        // happened: a protected entry taken out of hosts is a file the operator has to know was edited.
+        // Printing the report first keeps the failure the failure and loses the receipt.
+        println!("{}", out.join("\n"));
+        if no_hosts {
+            // With hosts skipped, the pin *is* the block. Reporting success having installed nothing
+            // would leave the operator defending a peer that was never touched.
+            anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
+        }
         // The other half of the same promise: hosts was not allowed to take the name, so a quiet
         // success here reports a block that exists in neither layer.
         anyhow::bail!(t!(
@@ -2510,6 +2520,21 @@ fn feed_cmd(
                 }
             }
         }
+        // Whatever the pointers could not account for: a generation whose sidecar is truncated or missing
+        // never reaches `cached_urls`, and a cleanup that exits successfully with it still in the cache
+        // directory is a cleanup step that got reported as finished.
+        if url.is_none() && all {
+            for p in rules::feed::cache_files() {
+                let name = p.display().to_string();
+                match rules::feed::forget_file(&p) {
+                    Ok(true) => gone.push(name),
+                    // Already gone between the listing and the removal: nothing was left behind, so
+                    // nothing is worth reporting.
+                    Ok(false) => {}
+                    Err(e) => left.push(e.to_string()),
+                }
+            }
+        }
         // The same rule as everywhere else in this command: `--json` answers with one document on stdout
         // and nothing else, so the prose below — including which names are still on disk — goes to stderr.
         if json {
@@ -2564,7 +2589,10 @@ fn feed_cmd(
             Ok((meta, _)) => {
                 let declared = cfg.feeds.iter().any(|x| x == &meta.url);
                 if json {
-                    docs.push(meta);
+                    // The receipt is printed on the same stdout a dashboard keeps, and a private list is
+                    // often addressed `list.json?token=…`: what leaves here is the report projection, not
+                    // the string the cache is named after.
+                    docs.push(meta.for_report());
                 } else {
                     print_feed_fetched(&meta, cfg.use_feeds, declared);
                 }
@@ -2616,17 +2644,14 @@ fn feed_list(cfg: &Config) -> Vec<String> {
 fn feed_show(cfg: &Config, one: Option<&str>, json: bool) -> anyhow::Result<()> {
     let mut metas = rules::feed::cached();
     if let Some(u) = one {
-        if let Some(side) = rules::feed::sidecar_path(u) {
-            if let Ok(b) = std::fs::read(&side) {
-                if let Ok(m) = serde_json::from_slice::<rules::feed::Meta>(&b) {
-                    metas.retain(|x| x.url != m.url);
-                    metas.push(m);
-                }
-            }
+        if let Some(m) = rules::feed::read_meta(u) {
+            metas.retain(|x| x.url != m.url);
+            metas.push(m);
         }
     }
     if json {
-        println!("{}", serde_json::to_string_pretty(&metas)?);
+        let out: Vec<_> = metas.iter().map(|m| m.for_report()).collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
     if metas.is_empty() {
@@ -2974,20 +2999,30 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     };
     // No config, or a config that declares nothing: the cache is still worth naming, or an operator
     // who fetched a list and then deleted the config sees no trace of either.
-    let (feed_rows, feed_metas, feed_notes) = match &fcfg {
-        Some(c) if !c.feeds.is_empty() => rules::feed::load_all(&c.feeds),
-        _ => (Vec::new(), rules::feed::cached(), Vec::new()),
+    let (feed_rows, feed_notes) = match &fcfg {
+        Some(c) if !c.feeds.is_empty() => {
+            let (rows, _, notes) = rules::feed::load_all(&c.feeds);
+            (rows, notes)
+        }
+        _ => (Vec::new(), Vec::new()),
     };
     let feeds_enabled = fcfg
         .as_ref()
         .is_some_and(|c| c.use_feeds && !c.feeds.is_empty());
-    // Two questions, two numbers. The sidecars say what the cache *holds*, including a list that was
-    // refused at load; `feed_rows` says what a run would *merge*. Reporting only the second makes a
-    // feed that failed its digest check look like a cache nobody ever fetched.
-    let cached_rules: usize = feed_metas.iter().map(|m| m.rules).sum();
-    let cached_endpoints: usize = feed_metas.iter().map(|m| m.endpoints).sum();
-    let loaded_rules = feed_rows.len();
-    let loaded_endpoints: usize = feed_rows.iter().map(|r| r.domains.len()).sum();
+    // Two questions, two numbers, read from two places. The sidecars say what the cache *holds* — a list
+    // whose body stopped matching its recorded digest is still a cached list, and taking the figure from
+    // the load results would report it as never fetched at all. `feed_rows` says what a run would *merge*.
+    let on_disk = rules::feed::cached();
+    let cached_rules: usize = on_disk.iter().map(|m| m.rules).sum();
+    let cached_endpoints: usize = on_disk.iter().map(|m| m.endpoints).sum();
+    // Loaded means merged: with `use_feeds` off the engine takes no subscribed row into the table, so a
+    // count here would report a subscription every verdict on this machine ignores.
+    let (loaded_rules, loaded_endpoints) = if feeds_enabled {
+        let eps = feed_rows.iter().map(|r| r.domains.len()).sum();
+        (feed_rows.len(), eps)
+    } else {
+        (0, 0)
+    };
 
     if json {
         println!(
@@ -3020,7 +3055,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 hosts_backup: hosts_backup.map(|b| b.to_string_lossy().into_owned()),
                 throttled,
                 blocked_images: blocked,
-                feeds: feed_metas,
+                feeds: on_disk.iter().map(|m| m.for_report()).collect(),
                 feeds_enabled,
                 feeds_cached_rules: cached_rules,
                 feeds_cached_endpoints: cached_endpoints,
@@ -3045,7 +3080,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         vendor_domains.len()
     );
     let declared = fcfg.as_ref().map(|c| c.feeds.len()).unwrap_or(0);
-    if declared > 0 || !feed_metas.is_empty() {
+    if declared > 0 || !on_disk.is_empty() {
         let state = if feeds_enabled {
             t!("已启用", "in effect")
         } else {
@@ -3056,7 +3091,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
             "feeds: {declared} URL(s) declared, {cached_rules} rule(s) / {cached_endpoints} endpoint(s) cached, \
              {loaded_rules} rule(s) / {loaded_endpoints} endpoint(s) loaded ({state})"
         ));
-        for m in &feed_metas {
+        for m in &on_disk {
             let a = m.shown();
             let age = m.shown_age();
             let stale = if m.stale() {

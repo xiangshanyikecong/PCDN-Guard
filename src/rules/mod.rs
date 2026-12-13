@@ -507,16 +507,34 @@ impl Registry {
         self.with_rows(&extra)
     }
 
-    /// Merge rows that are already in hand. Split from [`Registry::with_file`] because a subscribed
-    /// list arrives from a cache the feed layer has already read and capped, and because the order the
-    /// two kinds of source go in matters: feeds first, then the operator's own file.
+    /// Merge rows that may only be *added*: a row whose id the table already answers to is dropped
+    /// rather than moved, and a new one joins at the end.
     ///
-    /// The order only holds because of what the feed layer leaves behind. `match_proc` takes the first
-    /// row that matches, so a fetched row carrying `exe` or `path` would sit in front of the local
-    /// policy for that process and decide its tier — which is how a remote list would get to stop a
-    /// hard-block rule from firing. [`crate::rules::feed::tame`] therefore strips both fields, and a
-    /// merged feed row can contribute endpoints and a name and nothing else. Overriding a row by `id`
-    /// still works: it is replaced where it stands, never moved.
+    /// This is the door a subscribed list comes through, and the difference from [`Registry::with_rows`]
+    /// is the whole point. `match_proc` takes the first row that matches, so a fetched row that shares
+    /// an id with a rule the operator wrote would take over that rule's position — and which of two
+    /// local policies fires would then depend on where somebody else's server happened to put it. An
+    /// override by id means the operator's own file, which arrives through `with_rows` and keeps the
+    /// right to replace a built-in where it stands.
+    pub fn with_added_rows(&self, extra: &[Rule]) -> anyhow::Result<Self> {
+        check(extra)?;
+        let mut rules = self.rules.clone();
+        for r in extra {
+            if rules.iter().any(|x| x.id == r.id) {
+                continue;
+            }
+            rules.push(r.clone());
+        }
+        Ok(Self { rules })
+    }
+
+    /// Merge rows that are already in hand. Split from [`Registry::with_file`] because a subscribed
+    /// list arrives from a cache the feed layer has already read and capped.
+    ///
+    /// `match_proc` takes the first row that matches, so a row carrying `exe` or `path` sits in front of
+    /// whatever the table already had for that process and decides its tier — which is how a remote list
+    /// would get to stop a hard-block rule from firing. [`crate::rules::feed::tame`] therefore strips
+    /// both fields, and a fetched row can contribute endpoints and a name and nothing else.
     pub fn with_rows(&self, extra: &[Rule]) -> anyhow::Result<Self> {
         // Judged before anything is merged: a file that fails has to leave the table exactly as it
         // was, not half applied. A reload that keeps the old rules is a stale policy; a reload that
@@ -837,8 +855,10 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// The order the layers of the table go in is the whole point of the merge entry point: a name
-    /// written by hand has to outrank a name fetched from somebody else's server.
+    /// The order the layers of the table go in is the whole point of the two merge entry points: the
+    /// operator's file is applied first and a fetched row joins behind it, so a name written by hand
+    /// outranks a name fetched from somebody else's server without anyone having to remember which call
+    /// the engine makes in which order.
     #[test]
     fn rows_merge_in_the_order_the_layers_are_offered() {
         let base = Registry::builtin();
@@ -854,33 +874,96 @@ mod tests {
             weight: 1,
             note: String::new(),
         };
-        // A subscribed row joins at the end, where only a process no builtin answers to reaches it.
-        let with_feed = base
-            .with_rows(&[row("feed-a", &["node.example.com"])])
-            .unwrap();
-        assert_eq!(
-            with_feed.rules.last().map(|r| r.id.as_str()),
-            Some("feed-a")
-        );
-        // The operator's own file, merged afterwards, wins the id the feed introduced — in place, so
-        // the builtin rows ahead of it keep matching what they always matched.
-        let with_both = with_feed
+        // Standing in for the local file here: an id this machine chose, in the order it chose it.
+        let local = base
             .with_rows(&[row("feed-a", &["peer.example.com"])])
             .unwrap();
-        let at = with_both
-            .rules
-            .iter()
-            .position(|r| r.id == "feed-a")
+        // The fetched row that answers to the same id is dropped, not laid over it: the table keeps the
+        // endpoint list the operator wrote, and the row that arrived later cannot shorten it.
+        let with_feed = local
+            .with_added_rows(&[row("feed-a", &["node.example.com"])])
             .unwrap();
         assert_eq!(
-            with_both.rules.len(),
             with_feed.rules.len(),
-            "the id was duplicated instead of overridden"
+            local.rules.len(),
+            "the fetched id was duplicated"
         );
-        assert_eq!(with_both.rules[at].domains, vec!["peer.example.com"]);
-        // A row that can never match anything refuses the whole merge: a half-read feed cannot leave a
-        // table with one rule short of what the operator thinks is loaded.
-        assert!(base.with_rows(&[row("feed-b", &[])]).is_err());
-        assert_eq!(base.with_rows(&[]).unwrap().rules.len(), base.rules.len());
+        assert_eq!(
+            with_feed
+                .rules
+                .iter()
+                .find(|r| r.id == "feed-a")
+                .unwrap()
+                .domains,
+            vec!["peer.example.com"],
+            "a fetched row replaced a local one"
+        );
+        // A fetched row with an id nobody on this machine holds still joins at the end, where only a
+        // process the builtins leave alone can reach it.
+        let with_new = local
+            .with_added_rows(&[row("feed-new", &["node.example.com"])])
+            .unwrap();
+        assert_eq!(
+            with_new.rules.last().map(|r| r.id.as_str()),
+            Some("feed-new")
+        );
+        // A row that can never match anything refuses the merge: a half-read feed cannot leave a table
+        // with one rule short of what the operator thinks is loaded.
+        assert!(base.with_added_rows(&[row("feed-b", &[])]).is_err());
+        assert_eq!(
+            base.with_added_rows(&[]).unwrap().rules.len(),
+            base.rules.len()
+        );
+    }
+
+    /// Which of two local rules a process reaches is a fact about the operator's file, and a subscribed
+    /// list used to be able to change it without matching anything itself: the feed was merged first, so
+    /// its row took a position in the table, and the local row of the same id replaced *that* one —
+    /// ahead of the local row written above it. A remote file deciding which local policy fires is the
+    /// one thing this layer is not for.
+    #[test]
+    fn a_fetched_row_cannot_reorder_the_local_rules() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("rules.json");
+        std::fs::write(
+            &f,
+            r#"[{"id":"rule-a","family":"lab","kind":"node-client","exe":["*myagent*"],
+                   "tier":"observe","weight":10,"note":"watch it"},
+                  {"id":"rule-b","family":"lab","kind":"node-client","exe":["*myagent*"],
+                   "tier":"hard-block","weight":10,"note":"cut it"}]"#,
+        )
+        .unwrap();
+        let local = Registry::builtin().with_file(&f).unwrap();
+        let hit = |r: &Registry| {
+            r.match_proc("myagent.exe", "d:\\tools\\myagent.exe")
+                .map(|x| x.id.clone())
+        };
+        assert_eq!(hit(&local).as_deref(), Some("rule-a"));
+        // The same list, with a feed that happens to publish a row called `rule-b`.
+        let feed = Rule {
+            id: "rule-b".into(),
+            family: "Somebody else".into(),
+            kind: Kind::VendorNet,
+            exe: Vec::new(),
+            path: Vec::new(),
+            domains: vec!["node.example.com".into()],
+            tier: Tier::Observe,
+            conf: Conf::Suspect,
+            weight: 1,
+            note: String::new(),
+        };
+        let merged = local.with_added_rows(&[feed]).unwrap();
+        assert_eq!(
+            hit(&merged).as_deref(),
+            Some("rule-a"),
+            "a fetched row's position decided which local rule matched"
+        );
+        assert_eq!(
+            merged.rules.iter().filter(|r| r.id == "rule-b").count(),
+            1,
+            "the fetched row was added beside the local one"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
