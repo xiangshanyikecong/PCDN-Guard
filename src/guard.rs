@@ -103,7 +103,7 @@ pub struct Pin {
 
 /// Why a line was emitted, so a graphical front end can colour it without re-parsing text and
 /// the CLI can keep printing plain sentences.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// The periodic status heartbeat: printed bare, without the elapsed-seconds prefix.
     Pulse,
@@ -308,46 +308,13 @@ impl Engine {
             // with the built-ins (two lists naming one id) must not half-apply. A fetched row whose id
             // one of the local rules already holds loses its place, and with it its endpoints — which is
             // the price of the rule above, that a name from a server cannot decide what this machine's
-            // own file matches first, so it is said out loud rather than left as a shorter list.
-            let clash: Vec<String> = rows
-                .iter()
-                .map(|r| r.id.clone())
-                .filter(|id| reg.find(id).is_some())
-                .collect();
+            // own file matches first. It is said per list rather than as one total, because a card that
+            // reads "in effect" for a list that contributed nothing describes a table the run does not have.
+            let admitted = reg.admits(&rows);
             match reg.with_added_rows(&rows) {
                 Ok(next) => {
                     reg = next;
-                    if !clash.is_empty() {
-                        let n = clash.len();
-                        let c = crate::win::trunc(&clash.join(", "), 80);
-                        feed_lines.push(Line {
-                            t: 0.0,
-                            kind: Kind::Info,
-                            text: t!(
-                                "订阅里 {n} 条规则与本地同名规则冲突，未采纳其端点：{c}",
-                                "{n} subscribed row(s) answer to a local rule's id, so their endpoints were \
-                                 not taken: {c}"
-                            ),
-                        });
-                    }
-                    // Said after the merge, because it is the merge that makes it true. A run that logged
-                    // "feed in effect" and then dropped the rows on a clash would leave the operator
-                    // reading a table they do not have.
-                    for m in &mut metas {
-                        m.merged = true;
-                        let a = m.shown();
-                        let r = m.rules;
-                        let e = m.endpoints;
-                        let age = m.shown_age();
-                        feed_lines.push(Line {
-                            t: 0.0,
-                            kind: Kind::Info,
-                            text: t!(
-                                "订阅生效：{a}，{r} 条规则 / {e} 个端点，{age}（只给名字与出处，进程匹配已去掉，处置仍看本地规则）",
-                                "feed in effect: {a}, {r} rule(s) / {e} endpoint(s), {age} (names and attribution only; its process matchers were dropped, enforcement stays local)"
-                            ),
-                        });
-                    }
+                    feed_lines.extend(admit_lists(&mut metas, &admitted));
                 }
                 Err(e) => {
                     let e = e.to_string();
@@ -1804,6 +1771,75 @@ impl Engine {
              pid(s), {cut} endpoint(s) still cut{left}"
         )
     }
+}
+
+/// Say what each subscribed list actually contributed to the table this run, and set the flag the panel
+/// renders as "in effect".
+///
+/// Split out of the merge because it is the half that can be tested without a sampler, an elevated engine
+/// or a cache directory: given the rows the registry took and the lists those rows came from, it decides
+/// which list may claim to be loaded. `merged` used to be set for every list that reached this branch,
+/// which was true while the feeds were merged ahead of the operator's file and stopped being true the
+/// moment they went behind it — a list whose only row answered to a local rule's id entered nothing, and
+/// the same run could report it in effect with the cached counts beside it.
+fn admit_lists(
+    metas: &mut [crate::rules::feed::Meta],
+    admitted: &[&crate::rules::Rule],
+) -> Vec<Line> {
+    let mut out = Vec::new();
+    for m in metas.iter_mut() {
+        let took: Vec<&crate::rules::Rule> = admitted
+            .iter()
+            .copied()
+            .filter(|r| m.ids.iter().any(|i| i == &r.id))
+            .collect();
+        let left: Vec<String> = m
+            .ids
+            .iter()
+            .filter(|i| !took.iter().any(|r| &r.id == *i))
+            .cloned()
+            .collect();
+        m.merged = !took.is_empty();
+        let n = took.len();
+        let e: usize = took.iter().map(|r| r.domains.len()).sum();
+        let a = m.shown();
+        let age = m.shown_age();
+        let (kind, text) = if left.is_empty() {
+            (
+                Kind::Info,
+                t!(
+                    "订阅生效：{a}，{n} 条规则 / {e} 个端点，{age}（只给名字与出处，进程匹配已去掉，处置仍看本地规则）",
+                    "feed in effect: {a}, {n} rule(s) / {e} endpoint(s), {age} (names and attribution only; \
+                     its process matchers were dropped, enforcement stays local)"
+                ),
+            )
+        } else {
+            // Named rather than counted: the fix is to rename one of the two rules, and that needs the id,
+            // not the number of rows that lost to it.
+            let d = win::trunc(&left.join(", "), 80);
+            let l = left.len();
+            if took.is_empty() {
+                (
+                    Kind::Fail,
+                    t!(
+                        "订阅未生效：{a} 的 {l} 条规则与本地规则同名，一条都没有并入：{d}",
+                        "{a} merged nothing: its {l} row(s) answer to a local rule's id: {d}"
+                    ),
+                )
+            } else {
+                (
+                    Kind::Info,
+                    t!(
+                        "订阅部分生效：{a}，并入 {n} 条规则 / {e} 个端点，另有 {l} 条与本地同名未采纳：{d}",
+                        "{a} merged part of itself: {n} rule(s) / {e} endpoint(s) in, {l} row(s) left out \
+                         for answering to a local rule's id: {d}"
+                    ),
+                )
+            }
+        };
+        out.push(Line { t: 0.0, kind, text });
+    }
+    out
 }
 
 /// Whether a live datagram cut earns the step up to a full block.
@@ -3699,11 +3735,11 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        action_stands, adopt_rows, claim_holds, earns_block, endpoints_to_cut, finalise_row,
-        fold_row, fold_rows, handover_owned, merge_record, orphaned_by_store, owed_anywhere,
-        owes_catch_up, reconcile, recover_row, refused_all, release_sweep, released_hosts,
-        restorable_row, restore_outcome, restore_row, retires_pin, rollback_row, row_stands,
-        row_survives, settle_row, wanted, Seen,
+        action_stands, admit_lists, adopt_rows, claim_holds, earns_block, endpoints_to_cut,
+        finalise_row, fold_row, fold_rows, handover_owned, merge_record, orphaned_by_store,
+        owed_anywhere, owes_catch_up, reconcile, recover_row, refused_all, release_sweep,
+        released_hosts, restorable_row, restore_outcome, restore_row, retires_pin, rollback_row,
+        row_stands, row_survives, settle_row, wanted, Kind, Seen,
     };
     use crate::collect::procs;
     use crate::enforce::throttle;
@@ -5475,5 +5511,73 @@ mod tests {
             merge_record(stamped, written).power,
             "the union an instance owes was refused along with the one nobody inherits"
         );
+    }
+
+    /// `merged` is what the panel renders as "in effect", and since the subscribed rows go *behind* the
+    /// operator's file, a list can reach the merge and contribute nothing: every one of its rows answers
+    /// to an id this machine already holds and is dropped. Reporting that list as in effect, with the
+    /// counts its cache happens to hold, is how an operator ends up defending a name no rule carries.
+    #[test]
+    fn a_list_shadowed_by_the_local_table_is_not_reported_in_effect() {
+        use crate::rules::feed::Meta;
+        use crate::rules::{Conf, Rule, Tier};
+        let row = |id: &str, domains: &[&str]| Rule {
+            id: id.into(),
+            family: "F".into(),
+            kind: crate::rules::Kind::VendorNet,
+            exe: Vec::new(),
+            path: Vec::new(),
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            tier: Tier::Observe,
+            conf: Conf::Suspect,
+            weight: 1,
+            note: String::new(),
+        };
+        let list = |ids: &[&str]| Meta {
+            url: "https://pub.example/lists/community.json".into(),
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            rules: ids.len(),
+            endpoints: 4,
+            ..Default::default()
+        };
+        // Two feeds, and the registry took one row out of the six they offered.
+        let mut metas = vec![list(&["qykernel"]), list(&["mine-net", "vendor-x"])];
+        let rows = [row("mine-net", &["a.example", "b.example"])];
+        let admitted: Vec<&Rule> = rows.iter().collect();
+        let lines = admit_lists(&mut metas, &admitted);
+
+        assert!(
+            !metas[0].merged,
+            "a fully shadowed list claimed to be merged"
+        );
+        assert!(metas[1].merged, "a list with a row in the table is merged");
+        assert_eq!(lines.len(), 2, "one line per list, either way");
+        assert_eq!(
+            lines[0].kind,
+            Kind::Fail,
+            "nothing entered the table and the run called it information"
+        );
+        // The id is the actionable half: the fix is to rename one of the two rules.
+        assert!(
+            lines[0].text.contains("qykernel"),
+            "the shadowed row was not named: {}",
+            lines[0].text
+        );
+        assert!(
+            lines[1].text.contains("vendor-x"),
+            "the row left out of a partial merge was not named: {}",
+            lines[1].text
+        );
+        // A partial list reports what entered, not what the cache holds: two endpoints here, four there.
+        assert!(
+            lines[1].text.contains("2"),
+            "the admitted endpoint count is missing: {}",
+            lines[1].text
+        );
+        // A list that named no ids at all merged nothing, whatever its sidecar claims.
+        let mut orphan = vec![list(&[])];
+        let l = admit_lists(&mut orphan, &[]);
+        assert!(!orphan[0].merged, "an empty list reported itself in effect");
+        assert_eq!(l.len(), 1);
     }
 }

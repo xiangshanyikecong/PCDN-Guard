@@ -146,6 +146,12 @@ pub struct Meta {
     /// cached but not declared in `feeds` renders as "in effect", which is the difference between a
     /// setting to find and a command to run.
     pub merged: bool,
+    /// Which rule ids this list contributed to a run, filled by [`load_all`] from the rows it hands back.
+    /// Not written to the sidecar: the cache records what was fetched, and these ids are a fact about one
+    /// load. The engine needs the pairing to say which list a row came from once the table has refused
+    /// some of them, and a report that cannot attribute a dropped row can only report a total.
+    #[serde(skip, default)]
+    pub ids: Vec<String>,
 }
 
 impl Meta {
@@ -245,16 +251,21 @@ pub fn cache_dir() -> Option<PathBuf> {
     Some(root.join("pcdn-guard").join("feeds"))
 }
 
-/// The file name a URL's cache is written under. The host and path make it readable in a directory
-/// listing, and the digest of the *whole* URL — scheme, port and query included — is what keeps two
-/// lists apart: `host:443/a.json` and `host:8443/a.json` have the same host, the same path and nothing
+/// The file name a URL's cache is written under. The host and the path's location make it readable in a
+/// directory listing, and the digest of the *whole* URL — scheme, port and query included — is what keeps
+/// two lists apart: `host:443/a.json` and `host:8443/a.json` have the same host, the same path and nothing
 /// in common, and a name built from `{host}{path}` alone would let one overwrite the other.
+///
+/// The query is cut out of the readable half on purpose. A private list is addressed
+/// `list.json?token=…`, and a filename is printed by `--forget`, quoted by a deletion error, and read by
+/// anything that lists the directory — the digest is the half that carries the identity, so the token has
+/// no job here.
 fn stem(url: &str) -> Option<String> {
     let (host, path) = https_origin(url).ok()?;
     let digest = crate::win::sha256_hex(url.as_bytes()).ok()?;
     Some(format!(
         "{}-{}",
-        slug(&format!("{host}{path}"), 40),
+        slug(&format!("{host}{}", cut_query(&path)), 40),
         &digest[..10]
     ))
 }
@@ -1129,8 +1140,9 @@ fn accept(url: &str, bytes: &[u8], expect: Option<&str>) -> anyhow::Result<(Meta
         shadowed: parsed.shadowed,
         process_count: parsed.process_only,
         // A sidecar is a record of what was fetched. Whether the rows reached this process's table is the
-        // engine's answer, and it writes that one itself.
+        // engine's answer, and it writes that one itself — the ids travel the same way, filled by a load.
         merged: false,
+        ids: Vec::new(),
     };
     Ok((meta, parsed))
 }
@@ -1303,6 +1315,8 @@ fn disjoint(lists: Vec<(String, Meta, Parsed)>, notes: &mut Vec<String>) -> (Vec
             continue;
         }
         taken.extend(parsed.rows.iter().map(|r| r.id.clone()));
+        let mut meta = meta;
+        meta.ids = parsed.rows.iter().map(|r| r.id.clone()).collect();
         rows.extend(parsed.rows);
         metas.push(meta);
     }
@@ -1357,38 +1371,118 @@ fn lock(side: &Path) -> anyhow::Result<crate::win::FileLock> {
     crate::win::FileLock::acquire(side, std::time::Duration::from_secs(LOCK_WAIT))
 }
 
-/// Remove one file the feed cache owns, under the hold of the feed it belongs to.
+/// Drop every generation the cache directory holds, one feed at a time and under that feed's hold.
 ///
-/// `feed --forget --all` has to reach the generations no sidecar can describe, so it cannot come by the
-/// URL that names them — but the stem in the filename is enough to find the pointer they share, and taking
-/// the same lock a refresh takes is what keeps a cleanup from deleting a body while it is being published.
-/// `Ok(false)` for a file that was already gone.
-pub fn forget_file(path: &Path) -> anyhow::Result<bool> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let side = if name.ends_with(".feed.meta.json") {
-        path.to_path_buf()
-    } else if let Some(stem) = stem_of_body(&name) {
-        path.with_file_name(format!("{stem}.feed.meta.json"))
-    } else {
-        // Not a name this layer writes; a cleanup that guesses at what a cache file looks like would
-        // delete something in the directory that is not its business.
-        anyhow::bail!(t!(
-            "{name} 不是订阅缓存的文件名，未删除",
-            "{name} is not a feed cache filename, so it was left alone"
-        ));
-    };
-    let _lock = lock(&side)?;
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => {
-            let at = path.display();
-            Err(anyhow::anyhow!("{at}: {e}"))
+/// The pointer-driven loop in [`forget`] cannot reach a generation whose sidecar is unreadable or gone, and
+/// a cleanup that exits successfully with that body still in the directory is a step reported as finished.
+/// Grouping first is what makes the hold mean anything: removing each file under its own lock gave a refresh
+/// running beside the sweep room to publish a new generation between deleting a body and deleting its
+/// pointer, and that second removal then deleted the *new* pointer — leaving a body on disk that nothing
+/// describes, which is the exact state this command is supposed to clear.
+///
+/// Returns the names removed and one line per file left where it was. A `*.feed` name this layer would not
+/// have written is reported rather than deleted: guessing at what a generation looks like is how a cleanup
+/// takes something in the directory that is not its business.
+pub fn forget_all() -> (Vec<String>, Vec<String>) {
+    let mut gone = Vec::new();
+    let mut left = Vec::new();
+    for (side, files) in generations() {
+        let _hold = match lock(&side) {
+            Ok(h) => h,
+            Err(e) => {
+                let why = e.to_string();
+                for p in &files {
+                    let name = shown_name(p);
+                    left.push(t!(
+                        "{name} 未删除，订阅缓存正被占用：{why}",
+                        "{name} was not dropped, the feed cache is held: {why}"
+                    ));
+                }
+                continue;
+            }
+        };
+        for p in &files {
+            let name = shown_name(p);
+            match std::fs::remove_file(p) {
+                Ok(()) => gone.push(name),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => left.push(format!("{name}: {e}")),
+            }
         }
     }
+    (gone, left)
+}
+
+/// The file name a receipt prints: the name, not the directory in front of it. The readable half of a
+/// cache name is a host and a path, and the directory is the same for every feed on this machine.
+fn shown_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+/// Every file the cache owns, sorted into the generation groups a removal has to hold together: the
+/// pointer and every body it has named. Bodies are removed before their pointer so an interrupted sweep
+/// leaves a sidecar that fails to load — which is reported — rather than a body nothing points at.
+fn generations() -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let Some(dir) = cache_dir() else {
+        return Vec::new();
+    };
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    group_stems(&dir, rd.flatten().map(|e| e.path()).collect())
+}
+
+/// The same grouping with the directory handed in, so the rule that decides which files are one
+/// generation can be read without a real cache to point at.
+fn group_stems(dir: &Path, files: Vec<PathBuf>) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let mut groups: std::collections::BTreeMap<String, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    for p in files {
+        let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let stem = if let Some(s) = name.strip_suffix(".feed.meta.json") {
+            s.to_owned()
+        } else if let Some(s) = stem_of_body(&name) {
+            s
+        } else {
+            // The `FileLock` sidecars end in `.lock`, and anything else in here was not written by this
+            // layer. Leaving it is the only answer that cannot destroy somebody else's file.
+            continue;
+        };
+        if !owned_stem(&stem) {
+            continue;
+        }
+        groups.entry(stem).or_default().push(p);
+    }
+    let mut out: Vec<(PathBuf, Vec<PathBuf>)> = groups
+        .into_iter()
+        .map(|(stem, mut files)| {
+            let side = dir.join(format!("{stem}.feed.meta.json"));
+            // The pointer goes last whatever the listing order was, and it belongs to the group even when
+            // the file is already gone — that is what a refresh in the middle of a sweep leaves.
+            files.retain(|p| p != &side);
+            files.push(side.clone());
+            (side, files)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Whether a stem is one this layer writes.
+///
+/// The readable half comes out of whatever host and path the URL carried, so it proves nothing on its own;
+/// the digest tail is the mark. Without it a sweep would delete any `*.feed.meta.json` somebody dropped in
+/// the directory and then print the name it invented — which is how a cleanup ends up reporting a file it
+/// has no business touching.
+fn owned_stem(stem: &str) -> bool {
+    let Some((_, tail)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    tail.len() == 10 && tail.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// The stem a body filename carries: `{stem}.{digest}.feed` → `{stem}`. `None` for anything not shaped
@@ -1439,36 +1533,6 @@ pub fn read_meta(url: &str) -> Option<Meta> {
     let side = sidecar_path(url)?;
     let raw = read_bounded(&side, MAX_META_BYTES).ok()?;
     serde_json::from_slice(&raw).ok()
-}
-
-/// Every file the feed cache owns, whether or not its sidecar can still be read.
-///
-/// [`cached`] answers what the cache *means*; this answers what the cache *occupies*, which is the
-/// question a cleanup has to ask. A body whose pointer was cut short is invisible to the first, so a
-/// `--forget --all` built only from it reports a cache emptied with the generation still in the directory.
-pub fn cache_files() -> Vec<PathBuf> {
-    let Some(dir) = cache_dir() else {
-        return Vec::new();
-    };
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut out: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .map(|n| {
-                    let n = n.to_string_lossy();
-                    // Both halves of a generation, and only those: the `FileLock` sidecars this directory
-                    // also holds end in `.lock` and belong to whatever process is still using them.
-                    n.ends_with(".feed") || n.ends_with(".feed.meta.json")
-                })
-                .unwrap_or(false)
-        })
-        .collect();
-    out.sort();
-    out
 }
 
 /// Every URL the cache holds a generation for, which is not the same question as what the config
@@ -2176,6 +2240,111 @@ mod tests {
         ] {
             assert_eq!(stem_of_body(not), None, "{not} was read as a body");
         }
+    }
+
+    /// A private list is addressed `list.json?token=…`, and the readable half of its cache name is not
+    /// only a filename: `--forget` prints it, a deletion error quotes it, and anything that can list the
+    /// directory reads it. The digest half is what separates two lists, so the query earns nothing here.
+    #[test]
+    fn a_query_token_stays_out_of_the_cache_filename() {
+        let a = "https://priv.example/lists/p.json?token=abcd1234";
+        let b = "https://priv.example/lists/p.json?token=eeee5678";
+        let na = sidecar_path(a)
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let nb = sidecar_path(b)
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for leak in ["token", "abcd1234", "eeee5678"] {
+            assert!(!na.contains(leak), "{leak} survived into {na}");
+        }
+        assert!(
+            na.starts_with("priv.example_lists_p.json-"),
+            "the name stopped saying which feed it is: {na}"
+        );
+        assert_ne!(na, nb, "two lists addressed by query share a cache");
+        // The bodies of the same feed carry the same readable half, so a directory listing still answers
+        // the question a cleanup needs: which origin does this file belong to.
+        let body = body_path(a, &"f".repeat(64))
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let stem = na.strip_suffix(".feed.meta.json").unwrap();
+        assert!(
+            body.starts_with(&format!("{stem}.")) && body.ends_with(".feed"),
+            "a body is not named after its feed: {body}"
+        );
+        assert!(!body.contains("abcd1234"), "the token reached {body}");
+    }
+
+    /// The sweep removes one feed's files under one hold, so the grouping decides both what belongs
+    /// together and what is nobody's business. A body whose pointer is gone has no URL to find it by — that
+    /// is the whole reason the sweep exists — and a lock sidecar or an unrelated file in the directory is
+    /// not a generation, however much a cleared cache is wanted.
+    #[test]
+    fn a_sweep_groups_a_body_with_the_pointer_that_should_belong_to_it() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-sweep-{}", std::process::id()));
+        let files: Vec<std::path::PathBuf> = [
+            "pub.example-a1b2c3d4e5.deadbeefdeadbeef.feed",
+            "pub.example-a1b2c3d4e5.00112233aabbccdd.feed",
+            "pub.example-a1b2c3d4e5.feed.meta.json",
+            "pub.example-a1b2c3d4e5.feed.meta.json.pcdn-guard.lock",
+            "zzz.example-9f8e7d6c5b.cafebabecafebabe.feed",
+            // Not this layer's names: no digest tail on the pointer, and an ordinary file beside it.
+            "evil?token=abcd.feed.meta.json",
+            "notes.txt",
+        ]
+        .iter()
+        .map(|n| dir.join(n))
+        .collect();
+        let groups = group_stems(&dir, files);
+        assert_eq!(
+            groups.len(),
+            2,
+            "one group per feed, not per file: {groups:?}"
+        );
+        let (side, list) = &groups[0];
+        assert_eq!(
+            side.file_name().unwrap().to_string_lossy(),
+            "pub.example-a1b2c3d4e5.feed.meta.json",
+            "the hold is taken on the pointer the feed would have"
+        );
+        assert_eq!(list.len(), 3, "two generations and their pointer: {list:?}");
+        assert_eq!(
+            list.last().unwrap().file_name().unwrap().to_string_lossy(),
+            "pub.example-a1b2c3d4e5.feed.meta.json",
+            "the pointer goes last, so an interrupted sweep leaves no body nothing describes"
+        );
+        // An orphan body is still a cleanup target, held under the pointer it lost — which the group
+        // carries even when that file is not on disk, because removing something already gone is the
+        // success case here, not a reason to skip the body beside it.
+        assert_eq!(
+            groups[1].1.len(),
+            2,
+            "the orphan body was skipped: {:?}",
+            groups[1]
+        );
+        // A hand-made pointer name is not a feed, and the only claim on it would be a deletion receipt
+        // printing a name this tool never wrote.
+        let all: Vec<String> = groups
+            .iter()
+            .flat_map(|(_, f)| f.iter())
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !all.iter()
+                .any(|n| n.contains("evil") || n.contains("notes")),
+            "the sweep claimed a file it does not own: {all:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -507,6 +507,23 @@ impl Registry {
         self.with_rows(&extra)
     }
 
+    /// Which of these rows the table would take, in the order it would take them: a row whose id the
+    /// table already answers to is left out, and a second row repeating one of the new ids is left out
+    /// too. This is the admission rule [`Registry::with_added_rows`] applies, kept in one place so a
+    /// report can say what a run merged without merging anything.
+    pub fn admits<'a>(&self, extra: &'a [Rule]) -> Vec<&'a Rule> {
+        let mut taken: Vec<&str> = self.rules.iter().map(|r| r.id.as_str()).collect();
+        let mut out = Vec::new();
+        for r in extra {
+            if taken.iter().any(|id| *id == r.id) {
+                continue;
+            }
+            taken.push(r.id.as_str());
+            out.push(r);
+        }
+        out
+    }
+
     /// Merge rows that may only be *added*: a row whose id the table already answers to is dropped
     /// rather than moved, and a new one joins at the end.
     ///
@@ -519,10 +536,7 @@ impl Registry {
     pub fn with_added_rows(&self, extra: &[Rule]) -> anyhow::Result<Self> {
         check(extra)?;
         let mut rules = self.rules.clone();
-        for r in extra {
-            if rules.iter().any(|x| x.id == r.id) {
-                continue;
-            }
+        for r in self.admits(extra) {
             rules.push(r.clone());
         }
         Ok(Self { rules })
@@ -913,6 +927,61 @@ mod tests {
         assert_eq!(
             base.with_added_rows(&[]).unwrap().rules.len(),
             base.rules.len()
+        );
+    }
+
+    /// The answer a report gives about what a run merged has to come from the same rule the merge applies,
+    /// or the two drift the first time the admission changes. One batch, asked and then merged: the rows
+    /// that survive are exactly the ones it names, in the order it names them — including the second row
+    /// that repeats an id the batch itself introduced, which is a duplicate like any other.
+    #[test]
+    fn the_admission_answer_is_the_merge_answer() {
+        let row = |id: &str, domains: &[&str]| Rule {
+            id: id.into(),
+            family: "lab".into(),
+            kind: Kind::VendorNet,
+            exe: Vec::new(),
+            path: Vec::new(),
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            tier: Tier::Observe,
+            conf: Conf::Suspect,
+            weight: 1,
+            note: String::new(),
+        };
+        let local = Registry::builtin()
+            .with_rows(&[row("mine", &["peer.example.com"])])
+            .unwrap();
+        let batch = [
+            row("mine", &["shadow.example"]),
+            row("fresh", &["a.example", "b.example"]),
+        ];
+        let admitted = local.admits(&batch);
+        assert_eq!(
+            admitted.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["fresh"],
+            "admits kept a row the table already answers to"
+        );
+        let merged = local.with_added_rows(&batch).unwrap();
+        assert_eq!(
+            merged.rules.len(),
+            local.rules.len() + admitted.len(),
+            "the merge and the admission disagree about how many rows went in"
+        );
+        assert_eq!(merged.rules.last().unwrap().id, "fresh");
+        // A report counts endpoints as well as rows, so the admitted rows have to be the real ones.
+        assert_eq!(admitted.iter().map(|r| r.domains.len()).sum::<usize>(), 2);
+        assert!(local.admits(&[]).is_empty());
+        // An id repeated inside one batch is a duplicate like any other to the admission — and a batch
+        // shaped like that never reaches the merge anyway, because `check` refuses the file first.
+        let twice = [row("newly", &["x.example"]), row("newly", &["y.example"])];
+        assert_eq!(
+            local.admits(&twice).len(),
+            1,
+            "a repeated id was taken twice"
+        );
+        assert!(
+            local.with_added_rows(&twice).is_err(),
+            "a batch with one id twice was merged instead of refused"
         );
     }
 

@@ -2523,18 +2523,13 @@ fn feed_cmd(
         }
         // Whatever the pointers could not account for: a generation whose sidecar is truncated or missing
         // never reaches `cached_urls`, and a cleanup that exits successfully with it still in the cache
-        // directory is a cleanup step that got reported as finished.
+        // directory is a cleanup step that got reported as finished. One hold per feed covers a body and its
+        // pointer together, so a refresh running beside this cannot have a new generation deleted out from
+        // under it.
         if url.is_none() && all {
-            for p in rules::feed::cache_files() {
-                let name = p.display().to_string();
-                match rules::feed::forget_file(&p) {
-                    Ok(true) => gone.push(name),
-                    // Already gone between the listing and the removal: nothing was left behind, so
-                    // nothing is worth reporting.
-                    Ok(false) => {}
-                    Err(e) => left.push(e.to_string()),
-                }
-            }
+            let (swept, kept) = rules::feed::forget_all();
+            gone.extend(swept);
+            left.extend(kept);
         }
         // The same rule as everywhere else in this command: `--json` answers with one document on stdout
         // and nothing else, so the prose below — including which names are still on disk — goes to stderr.
@@ -3016,11 +3011,13 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let on_disk = rules::feed::cached();
     let cached_rules: usize = on_disk.iter().map(|m| m.rules).sum();
     let cached_endpoints: usize = on_disk.iter().map(|m| m.endpoints).sum();
-    // Loaded means merged: with `use_feeds` off the engine takes no subscribed row into the table, so a
-    // count here would report a subscription every verdict on this machine ignores.
+    // Loaded means merged, and merged means *this* table: the engine lays the operator's file over the
+    // built-ins first and only then adds the subscribed rows, so a row answering to a local rule's id is
+    // cached, counted by its sidecar, and absent from every verdict. Summing `feed_rows` here reported a
+    // subscription the run had refused; asking the same registry the merge uses answers with what is in.
     let (loaded_rules, loaded_endpoints) = if feeds_enabled {
-        let eps = feed_rows.iter().map(|r| r.domains.len()).sum();
-        (feed_rows.len(), eps)
+        let took = reg.admits(&feed_rows);
+        (took.len(), took.iter().map(|r| r.domains.len()).sum())
     } else {
         (0, 0)
     };
