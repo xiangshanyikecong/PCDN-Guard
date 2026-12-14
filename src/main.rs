@@ -912,10 +912,11 @@ fn block_domain(
         if let Some(b) = &r.backup {
             out.push(format!("hosts: original kept at {}", b.display()));
         }
-        if !suffix.is_some() {
-            for x in &r.refused {
-                out.push(format!("hosts: refused {x}"));
-            }
+        for x in &r.refused {
+            // A refusal is the receipt for the one thing this call did not do, and it is printed whether or
+            // not the name came from widening a suffix: a run that pinned addresses and quietly dropped the
+            // name the operator typed is the run they have to be able to see.
+            out.push(format!("hosts: refused {x}"));
         }
     } else {
         out.push("hosts: skipped (--no-hosts), so this expires with the DNS answer".into());
