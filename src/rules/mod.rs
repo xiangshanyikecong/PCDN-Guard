@@ -126,7 +126,7 @@ fn vendor(id: &str, family: &str, domains: &[&str], note: &str) -> Rule {
 
 impl Rule {
     /// Attach the endpoints that must go with this family. One list, used by both the process
-    /// rule `guard` acts on and the vendor rule `block --rules` authors against.
+    /// rule `guard` acts on and the vendor rows `block --domain` lifts a name out of.
     fn with(mut self, domains: &[&str]) -> Rule {
         self.domains = domains.iter().map(|s| s.to_string()).collect();
         self
