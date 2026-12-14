@@ -34,6 +34,11 @@
 //! Everything else is the ordinary failure story: https only, a size cap, a digest the operator can
 //! pin, a bad body that leaves the previous cache standing, and a line in `status` saying where the
 //! names came from and how old they are.
+//!
+//! One rule runs through all of it: a private list is often addressed as `list.json?token=…`, so the
+//! query travels only in the config file. It is cut out of every printed URL, out of the cache filename,
+//! and — because an older build wrote names that carried it — out of the cleanup receipts too, which name
+//! a cached file by a digest of its name instead of by the name.
 
 use std::path::{Path, PathBuf};
 
@@ -416,24 +421,31 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
             "the feed URL holds whitespace or a quote, so it cannot be handed to a downloader safely"
         ));
     }
+    // Computed once, for every rejection below: the string that failed a check is the string most likely
+    // to carry the query, and none of these messages may repeat it.
+    let shown = redact(u);
     let Some(rest) = u
         .strip_prefix("https://")
         .or_else(|| u.strip_prefix("HTTPS://"))
     else {
-        let shown = redact(u);
         anyhow::bail!(t!(
             "订阅必须是 https:// 开头：{shown}",
             "a feed has to be an https:// URL, and this is not one: {shown}"
         ));
     };
-    let (authority, path) = match rest.find('/') {
-        Some(i) => (&rest[..i], &rest[i..]),
-        None => (rest, "/"),
+    // The authority stops at the first `/`, `?` or `#`, not at the first slash: `https://host?token=…`
+    // names no path at all, and a slash-only split leaves that query inside the half checked as a host and
+    // inside the host printed by a rejection.
+    let at = authority_end(rest);
+    let authority = &rest[..at];
+    let path = match rest.get(at..) {
+        Some(tail) if tail.starts_with('/') => tail,
+        _ => "/",
     };
     if authority.is_empty() {
         anyhow::bail!(t!(
-            "订阅地址没有主机名：{u}",
-            "the feed URL names no host: {u}"
+            "订阅地址没有主机名：{shown}",
+            "the feed URL names no host: {shown}"
         ));
     }
     if authority.contains('@') {
@@ -459,14 +471,14 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
     };
     if host.is_empty() {
         anyhow::bail!(t!(
-            "订阅地址没有主机名：{u}",
-            "the feed URL names no host: {u}"
+            "订阅地址没有主机名：{shown}",
+            "the feed URL names no host: {shown}"
         ));
     }
     if port.is_some() && !host.contains('.') {
         anyhow::bail!(t!(
-            "订阅地址没有主机名：{u}",
-            "the feed URL names no host: {u}"
+            "订阅地址没有主机名：{shown}",
+            "the feed URL names no host: {shown}"
         ));
     }
     if !host.contains('.') {
@@ -487,12 +499,16 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
 /// A URL as it may be repeated back to a terminal: the authority and the path, with a credential in
 /// front of the host folded to `***` and a query or fragment dropped, because a private list is often
 /// addressed as `list.json?token=…` and that half belongs in the config file.
+///
+/// The query is looked for before the authority is split off, not only inside the path: a URL with no path
+/// at all carries its token where the slash would have been, and this is the branch that prints the URLs
+/// which failed every other check.
 fn redact(u: &str) -> String {
     let (scheme, rest) = match u.split_once("://") {
         Some((s, r)) => (Some(s), r),
         None => (None, u),
     };
-    let at = rest.find('/').unwrap_or(rest.len());
+    let at = authority_end(rest);
     let (authority, path) = rest.split_at(at);
     let path = cut_query(path);
     match authority.rsplit_once('@') {
@@ -525,6 +541,14 @@ pub fn shown_url(url: &str) -> String {
 fn cut_query(path: &str) -> &str {
     let at = path.find(['?', '#']).unwrap_or(path.len());
     &path[..at]
+}
+
+/// Where an authority stops: the first `/`, `?` or `#`, whichever comes first. A list addressed
+/// `https://host?token=…` has no path in front of its query, so a split on the slash alone files the token
+/// under the host — and a host is the half this module validates, builds a cache name from, and prints back
+/// when the check fails.
+fn authority_end(rest: &str) -> usize {
+    rest.find(['/', '?', '#']).unwrap_or(rest.len())
 }
 
 /// Whether a body opens with an adblock header rather than with JSON. `[Adblock Plus 2.0]` is the first
@@ -1200,14 +1224,18 @@ fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
 /// generation it replaced, and a reader that read the old pointer a moment earlier is chasing a body that
 /// has just left. That is a working subscription being reported as a dead one — and [`load_all`] reports
 /// a failed feed without asking again, so the asking happens here.
+///
+/// The generation is recorded *before* a pass, never after it failed: a refresh that finished during the
+/// failed read had already moved the pointer by the time it was sampled afterwards, and comparing that
+/// later value against the next sample says "nothing moved" about the one move that broke the read.
 pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
     let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
+    let mut seen = pointer(&side);
     let mut err = match attempt(&side, url) {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
-    let mut seen = pointer(&side);
     for _ in 1..LOAD_TRIES {
         // The next attempt is only paid for when the pointer is not where this failure last saw it. A
         // cache with a truncated body, or a body that is not the one the digest approved, says the same
@@ -1234,7 +1262,13 @@ fn pointer(side: &Path) -> Option<String> {
 }
 
 /// One pass at one generation: pointer, body, verification, policy.
+///
+/// Held under the same lock a refresh takes, across both reads: a generation is retired only inside that
+/// hold, so the body this pass names cannot leave the disk while it is being opened. A cache some other
+/// process is busy with is still read unlocked rather than failed — a directory with a waiting writer is
+/// not a broken subscription, and the guard has to start either way.
 fn attempt(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
+    let _hold = lock(side).ok();
     let sidecar = read_bounded(side, MAX_META_BYTES).map_err(|_| {
         anyhow::anyhow!(t!(
             "订阅缓存读不到（先跑一次 `pcdn-guard feed`）",
@@ -1343,7 +1377,16 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
     // The same lock a refresh takes, for the same reason: a drop that swept the generations while another
     // process was publishing one would delete the body its sidecar had just named.
-    let _lock = lock(&side)?;
+    //
+    // Refused without the reason quoted: `FileLock` phrases a refusal with the path it could not take, and
+    // a cache name written by an older build carries the URL's query — the token is not information a
+    // command's failure text gets to publish.
+    let _lock = lock(&side).map_err(|_| {
+        anyhow::anyhow!(t!(
+            "订阅缓存正被另一个进程占用，未删除",
+            "the feed cache is held by another process, so nothing was dropped"
+        ))
+    })?;
     let mut gone = false;
     let mut targets = bodies(url);
     targets.push(side);
@@ -1351,7 +1394,10 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
         match std::fs::remove_file(p) {
             Ok(()) => gone = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => anyhow::bail!("{}: {e}", p.display()),
+            Err(e) => {
+                let name = shown_name(p);
+                anyhow::bail!("{name}: {e}");
+            }
         }
     }
     if !gone {
@@ -1380,27 +1426,39 @@ fn lock(side: &Path) -> anyhow::Result<crate::win::FileLock> {
 /// pointer, and that second removal then deleted the *new* pointer — leaving a body on disk that nothing
 /// describes, which is the exact state this command is supposed to clear.
 ///
-/// Returns the names removed and one line per file left where it was. A `*.feed` name this layer would not
-/// have written is reported rather than deleted: guessing at what a generation looks like is how a cleanup
-/// takes something in the directory that is not its business.
+/// The group is listed *again* once its hold is held, for the same reason one step earlier: the directory was
+/// read before the lock was waited for, so a refresh that finished during that wait had already added a
+/// generation the first listing could not contain.
+///
+/// Returns one entry per file removed and one line per file left where it was. A `*.feed` name this layer
+/// would not have written is reported rather than deleted: guessing at what a generation looks like is how
+/// a cleanup takes something in the directory that is not its business.
 pub fn forget_all() -> (Vec<String>, Vec<String>) {
     let mut gone = Vec::new();
     let mut left = Vec::new();
-    for (side, files) in generations() {
+    for (side, listed) in generations() {
         let _hold = match lock(&side) {
             Ok(h) => h,
-            Err(e) => {
-                let why = e.to_string();
-                for p in &files {
+            Err(_) => {
+                // No reason is quoted: `FileLock` phrases a refusal with the path it could not take, and
+                // that path is the cache filename this receipt must not print.
+                for p in &listed {
                     let name = shown_name(p);
                     left.push(t!(
-                        "{name} 未删除，订阅缓存正被占用：{why}",
-                        "{name} was not dropped, the feed cache is held: {why}"
+                        "{name} 未删除，订阅缓存正被占用",
+                        "{name} was not dropped, the feed cache is held by another process"
                     ));
                 }
                 continue;
             }
         };
+        // Listed again inside the hold, so a generation published while this sweep waited for the lock is
+        // removed too instead of being left orphaned behind the pointer deleted below it.
+        let stem = side.file_name().and_then(|n| {
+            let n = n.to_string_lossy();
+            n.strip_suffix(".feed.meta.json").map(|s| s.to_owned())
+        });
+        let files = stem.as_deref().and_then(group_of).unwrap_or(listed);
         for p in &files {
             let name = shown_name(p);
             match std::fs::remove_file(p) {
@@ -1413,12 +1471,71 @@ pub fn forget_all() -> (Vec<String>, Vec<String>) {
     (gone, left)
 }
 
-/// The file name a receipt prints: the name, not the directory in front of it. The readable half of a
-/// cache name is a host and a path, and the directory is the same for every feed on this machine.
+/// The identity a cleanup receipt prints for a cache file: a digest of the name and which half of a
+/// generation it is, never the name itself.
+///
+/// The readable half of the names an older build wrote was a host plus a path *with its query*, so a token
+/// can already be sitting in a filename on disk. A receipt that echoes that name puts the key in the
+/// terminal, in the `--json` document, and in the error line beside it — and a cleanup is exactly the
+/// command an operator runs and pastes. The tag still locates the file in a listing, and the stem's digest
+/// tail says which subscription it belonged to.
 fn shown_name(p: &Path) -> String {
-    p.file_name()
+    let name = p
+        .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| p.display().to_string())
+        .unwrap_or_default();
+    let kind = if name.ends_with(".feed.meta.json") {
+        t!("指针", "pointer")
+    } else {
+        t!("内容", "body")
+    };
+    let tag = crate::win::sha256_hex(name.as_bytes())
+        .map(|d| d.chars().take(8).collect::<String>())
+        .unwrap_or_else(|_| "--------".to_owned());
+    let list = name_stem(&name)
+        .and_then(|s| s.rsplit('-').next().map(|t| t.to_owned()))
+        .filter(|t| t.len() == 10 && t.chars().all(|c| c.is_ascii_hexdigit()));
+    match list {
+        Some(l) => t!("{kind} {tag}（清单 {l}）", "{kind} {tag} (list {l})"),
+        None => t!("{kind} {tag}", "{kind} {tag}"),
+    }
+}
+
+/// Which generation a cache filename belongs to, or `None` for a file this layer does not own.
+fn name_stem(name: &str) -> Option<String> {
+    if let Some(s) = name.strip_suffix(".feed.meta.json") {
+        return owned_stem(s).then(|| s.to_owned());
+    }
+    let s = stem_of_body(name)?;
+    owned_stem(&s).then_some(s)
+}
+
+/// One generation's files, listed again under that generation's hold.
+///
+/// [`generations`] can only speak for the directory as it stood *before* the lock was taken. A refresh that
+/// published while the sweep was waiting for it added a body the first listing never saw, and removing the
+/// pointer around it is the orphan this command exists to prevent. `None` when the directory cannot be read
+/// a second time — then the earlier listing is the better answer than deleting nothing.
+fn group_of(stem: &str) -> Option<Vec<PathBuf>> {
+    let dir = cache_dir()?;
+    let rd = std::fs::read_dir(&dir).ok()?;
+    let side = dir.join(format!("{stem}.feed.meta.json"));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for p in rd.flatten().map(|e| e.path()) {
+        if p == side {
+            continue;
+        }
+        let owned = p
+            .file_name()
+            .map(|n| name_stem(&n.to_string_lossy()).as_deref() == Some(stem))
+            .unwrap_or(false);
+        if owned {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out.push(side);
+    Some(out)
 }
 
 /// Every file the cache owns, sorted into the generation groups a removal has to hold together: the
@@ -1443,18 +1560,11 @@ fn group_stems(dir: &Path, files: Vec<PathBuf>) -> Vec<(PathBuf, Vec<PathBuf>)> 
         let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
             continue;
         };
-        let stem = if let Some(s) = name.strip_suffix(".feed.meta.json") {
-            s.to_owned()
-        } else if let Some(s) = stem_of_body(&name) {
-            s
-        } else {
+        let Some(stem) = name_stem(&name) else {
             // The `FileLock` sidecars end in `.lock`, and anything else in here was not written by this
             // layer. Leaving it is the only answer that cannot destroy somebody else's file.
             continue;
         };
-        if !owned_stem(&stem) {
-            continue;
-        }
         groups.entry(stem).or_default().push(p);
     }
     let mut out: Vec<(PathBuf, Vec<PathBuf>)> = groups
@@ -2191,7 +2301,41 @@ mod tests {
         // Every other field is the same record: the projection is about the URL and nothing else, so a
         // report that dropped the counts would answer a different question than the sidecar.
         assert_eq!(cred.rules, cred.for_report().rules);
+        assert_eq!(cred.endpoints, cred.for_report().endpoints);
         assert_eq!(cred.sha256, cred.for_report().sha256);
+    }
+
+    /// A list addressed with no path at all — `https://host?token=…` — puts its query where the first slash
+    /// would have been, so the authority split has to look for `?` and `#` too. Otherwise the token lands
+    /// inside the half validated as a host and inside the host echoed by a rejection, which is the one place
+    /// a URL that failed every check still gets printed.
+    #[test]
+    fn a_pathless_address_loses_its_query_like_any_other() {
+        assert_eq!(
+            redact("http://feeds.example.org?token=abc"),
+            "http://feeds.example.org",
+            "a query in front of the first slash survived"
+        );
+        assert_eq!(
+            shown_url("https://feeds.example.org?token=abc"),
+            "https://feeds.example.org/",
+            "the origin of a path-less list still prints with its query"
+        );
+        let (host, path) = https_origin("https://feeds.example.org?token=abc").unwrap();
+        assert_eq!(host, "feeds.example.org");
+        assert_eq!(path, "/", "a query became a location");
+        // A rejection names the field that is wrong, and the wrong field never carries the key with it.
+        for bad in [
+            "https://:8443?token=abc",
+            "http://feeds.example.org?token=abc",
+            "https:///x.json?token=abc",
+        ] {
+            let why = en(|| https_origin(bad)).unwrap_err().to_string();
+            assert!(!why.contains("abc"), "{bad} leaked into {why}");
+        }
+        // A fragment is not a path either, and it is not a location the cache should remember.
+        let (host, path) = https_origin("https://feeds.example.org#token=abc").unwrap();
+        assert_eq!((host.as_str(), path.as_str()), ("feeds.example.org", "/"));
     }
 
     /// Which generation a pointer names, as far as it can be read. `load` spends another attempt only on
@@ -2345,6 +2489,50 @@ mod tests {
             "the sweep claimed a file it does not own: {all:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A cleanup receipt is printed for files this build did not necessarily name. The readable half of a
+    /// cache file written by an older build was a host plus a path *with its query*, so a token can already
+    /// be sitting in a filename on disk, and echoing that name puts the key in the terminal, in the
+    /// `--json` document, and in the error line beside it.
+    #[test]
+    fn a_cleanup_receipt_names_a_file_without_repeating_it() {
+        let dir = std::path::Path::new("feeds");
+        let legacy = "priv.example_lists_p.json_token_abcd1234-1a2b3c4d5e";
+        let side = dir.join(format!("{legacy}.feed.meta.json"));
+        let body = dir.join(format!("{legacy}.ffeed00ffeed00ff.feed"));
+        let shown = en(|| shown_name(&side));
+        for leak in ["token", "abcd1234", "priv.example"] {
+            assert!(!shown.contains(leak), "{leak} survived into {shown}");
+        }
+        assert!(
+            shown.contains("pointer") && shown.contains("1a2b3c4d5e"),
+            "the receipt stopped saying which feed and which half: {shown}"
+        );
+        let shown_body = en(|| shown_name(&body));
+        assert!(
+            !shown_body.contains("abcd1234") && shown_body.contains("body"),
+            "{shown_body}"
+        );
+        assert_ne!(
+            shown, shown_body,
+            "a pointer and its body printed as the same thing"
+        );
+        // The grouping rule still sees both names as one generation, so they stay under one hold even
+        // though neither name can be printed.
+        assert_eq!(
+            name_stem(legacy).as_deref(),
+            None,
+            "a bare stem is not a cache file name"
+        );
+        assert_eq!(
+            name_stem(&side.file_name().unwrap().to_string_lossy()).as_deref(),
+            Some(legacy)
+        );
+        assert_eq!(
+            name_stem(&body.file_name().unwrap().to_string_lossy()).as_deref(),
+            Some(legacy)
+        );
     }
 
     #[test]
