@@ -185,6 +185,26 @@ impl Meta {
         self.age().is_some_and(|a| a > STALE_AFTER)
     }
 
+    /// Which of these rows the table took from this list, in the batch's order.
+    ///
+    /// The pairing is [`Meta::ids`], filled by [`load_all`] from the rows one load produced, because a row that
+    /// reaches the table under the publisher's own id belongs to the list that published it: the origin's name
+    /// cannot decide the question, since a hand-authored `rules` array carries ids this layer never assigned. A
+    /// meta read back off disk answers with nothing — its ids are empty, being a fact about a load rather than a
+    /// fetch — so a report that pairs a sidecar with a row set has to ask the meta from the same load.
+    pub fn rows_from<'a>(&self, admitted: &[&'a Rule]) -> Vec<&'a Rule> {
+        admitted
+            .iter()
+            .copied()
+            .filter(|r| self.ids.iter().any(|i| i == &r.id))
+            .collect()
+    }
+
+    /// Whether a run that took these rows put anything at all from this list into its table.
+    pub fn contributed(&self, admitted: &[&Rule]) -> bool {
+        !self.rows_from(admitted).is_empty()
+    }
+
     /// The age as a line of prose says it, in the language of the run asking: `3 天前更新` /
     /// `updated 3 days ago`, and `更新时间未知` / `update time unknown` for a sidecar that predates the
     /// field. The word for "updated" lives here rather than in each caller's template, because the
@@ -1209,7 +1229,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// standing generation, [`load`] reads it when nothing stands at the pointer's path, and a cleanup of the group
 /// takes it with everything else. A pointer that has to be parked and cannot be stops the refresh before it
 /// starts, rather than after it has taken the cache apart — and so does a pointer that stands where it belongs
-/// and cannot be read, because the copy beside it is not free to overrule a pointer that is still there.
+/// and cannot be read, because the copy beside it is not free to overrule a pointer that is still there. A copy
+/// that stands where the pointer belongs and cannot be read stops the refresh in the same place: with nothing at
+/// the pointer's path, that copy is the only thing saying which body the cache is living on.
 fn publish(
     side: &Path,
     body: &Path,
@@ -1248,6 +1270,25 @@ fn publish(
         )));
     }
     let kept_at = kept_pointer(side);
+    // The copy is asked under the same rule as the primary. Where this run found no pointer at its path, the
+    // parked copy *is* the answer to which generation the feed was living on, and a copy that occupies that
+    // name without yielding its bytes leaves the question unanswered: `kept_for` hands back `None` for a copy
+    // that cannot be read exactly as it does for a copy that describes somebody else, and the second of those
+    // is a copy this refresh is free to retire. Deciding the retirement from `None` then lets a run of bytes
+    // identical to the live body write over it, and the failed pointer write below removes what it wrote —
+    // which is the same cache taken apart by the same refresh, one path further along.
+    if standing.is_none() {
+        if let Some(k) = kept_at.as_deref() {
+            if read_bounded(k, MAX_META_BYTES).is_err() && !no_pointer_stands(&k.metadata()) {
+                let name = shown_name(k);
+                return Err(anyhow::anyhow!(t!(
+                    "{name} 还在旁边却读不出来，本次刷新没有动缓存",
+                    "{name} still stands beside the pointer's path and could not be read, so this refresh left \
+                     the cache where it was"
+                )));
+            }
+        }
+    }
     let copy = kept_for_reader(side, &meta.url);
     let prior = standing.clone().or_else(|| copy.clone());
     let kept = park_pointer(kept_at.as_deref(), standing.as_deref(), copy.as_deref())?;
@@ -2270,28 +2311,34 @@ fn removal_plan(
     files: &[PathBuf],
 ) -> anyhow::Result<(Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>)> {
     let side = files.iter().find(|p| is_pointer(p)).cloned();
-    let mut want = match side.as_deref() {
-        Some(p) => pointed_in_group(p)?,
-        None => None,
-    };
+    let mut want = None;
+    let mut vacant = false;
+    if let Some(p) = side.as_deref() {
+        match primary_in_group(p)? {
+            Primary::Standing(b) => want = b,
+            Primary::Vacant => vacant = true,
+        }
+    }
     // A group with no pointer at its path is not automatically a group with no live generation: a copy parked by
     // a failed publication is the pointer an offline restart loads, and the body it names is the one this order
     // exists to leave until last. Retiring it among the dead bodies is how the sweep deletes the only generation
     // the cache can still read, and then reports the failure that stopped it as a partial cleanup.
     //
-    // Only a pointer whose path is proven empty gives up that decision. A pointer that stands is authoritative
-    // whatever the copy beside it says, and `pointed_in_group` already refuses to order a group around one it
-    // cannot read. The copy is asked by the name it is parked at rather than out of the listing, which
-    // [`pair_of`] has already stripped of side files.
-    if want.is_none() {
-        let primary_absent = match side.as_deref() {
-            None => true,
-            Some(p) => no_pointer_stands(&p.metadata()),
-        };
-        if primary_absent {
-            if let Some(k) = side.as_deref().and_then(kept_pointer) {
-                want = kept_pointed_in_group(&k)?;
-            }
+    // Only a pointer whose path is proven empty gives up that decision, and *proven* is the whole rule: the path
+    // is looked at once, and the same look that finds nothing at it is the one that lets the copy decide. A path
+    // occupied by something that is not a pointer file, or a path that will not describe itself, is an obstacle
+    // rather than an empty place — the first is a file this code cannot remove, so starting the sweep means
+    // taking the live generation out and then reporting the residue, and the second may be standing over a
+    // generation nobody has named. `primary_in_group` already refuses a group around a pointer it cannot read;
+    // the copy fallback is held to the same standard, because asking twice is how two answers to one question
+    // disagree: a path that changes between the look inside the pointer and the look at it leaves this plan
+    // treating a pointer it never read as an authority over which body to spare.
+    //
+    // The copy is asked by the name it is parked at rather than out of the listing, which [`pair_of`] has
+    // already stripped of side files.
+    if want.is_none() && vacant {
+        if let Some(k) = side.as_deref().and_then(kept_pointer) {
+            want = kept_pointed_in_group(&k)?;
         }
     }
     // Resolved against the listing rather than trusted as built: `verify` accepts a digest in whatever case the
@@ -2351,11 +2398,12 @@ fn debris_of(files: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Whether the answer to "what stands at this path" is that no pointer does.
 ///
-/// Split out of [`pointed_in_group`] because the two refusals a cleanup meets look identical from the read
-/// that failed and mean opposite things: a path with nothing at it has no generation to hold back, and a
-/// path whose attributes were denied has one it cannot name. Absence therefore has to be the answer the
-/// filesystem gave — its own `NotFound`, or something at the path that is not a file — rather than the
-/// default when a question went unanswered.
+/// Whether the answer to "what stands at this path" is that no pointer does.
+///
+/// The reader-side half of [`stand_at`]'s question, for the places that only need to know whether to ask the
+/// copy: a path with nothing at it has no generation to hold back, and a path whose attributes were denied has
+/// one it cannot name. Absence therefore has to be the answer the filesystem gave — its own `NotFound`, or
+/// something at the path that is not a file — rather than the default when a question went unanswered.
 fn no_pointer_stands(probe: &Result<std::fs::Metadata, std::io::Error>) -> bool {
     match probe {
         Ok(m) => !m.is_file(),
@@ -2363,56 +2411,93 @@ fn no_pointer_stands(probe: &Result<std::fs::Metadata, std::io::Error>) -> bool 
     }
 }
 
-/// The body a sidecar names, rebuilt from the sidecar's own path instead of from a URL.
+/// Whether a group's pointer path is free, and what a pointer on it points at.
+enum Primary {
+    /// A pointer file stands at the path. Its body, if the sidecar names one, is the generation to leave
+    /// until last — and a file that names nothing is still the authority that says none is.
+    Standing(Option<PathBuf>),
+    /// The filesystem's own answer that nothing is at the path, which is the only state in which the copy a
+    /// failed run parked gets to say which body is live.
+    Vacant,
+}
+
+/// What a path describes itself as, which is not the same question as whether a pointer can be read there.
+enum Stand {
+    /// Nothing is at the path.
+    Vacant,
+    /// A file is at the path.
+    Held,
+    /// Something that is not a file is at the path: no removal in this plan can take it out.
+    Occupied,
+    /// The filesystem refused to describe the path, so none of the above is known.
+    Unsettled,
+}
+
+/// Ask a path what stands at it, once.
 ///
-/// [`pointed_body`] works out the readable half of the name from the subscription, which is the right source
-/// while fetching and the wrong one during a cleanup: the group on disk may have been written by an older
-/// build under a different readable half, and the pointer's stem is the only name that generation has.
+/// The two refusals a cleanup meets look identical from the read that failed and mean opposite things: a path
+/// with nothing at it has no generation to hold back, and a path whose attributes were denied has one it cannot
+/// name. Absence therefore has to be the answer the filesystem gave — its own `NotFound` — rather than the
+/// default when a question went unanswered, and the answer that came back is used for the whole decision:
+/// a second look at the same path can disagree with the first, and a plan built from two answers to one
+/// question protects whichever body the older answer named.
+fn stand_at(path: &Path) -> Stand {
+    match path.metadata() {
+        Ok(m) if m.is_file() => Stand::Held,
+        Ok(_) => Stand::Occupied,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Stand::Vacant,
+        Err(_) => Stand::Unsettled,
+    }
+}
+
+/// The body a group's own pointer protects, and whether that pointer is there at all.
 ///
-/// `Ok(None)` is the answer for a sidecar that names nothing this pass has to protect: no file at that path, a
-/// file this build cannot parse, or a recorded digest that is not a digest. A file that is there and cannot be
-/// *opened* is not that answer — an external handle can deny reading while the body beside it stays deletable,
-/// and the feed lock holds only its own sentinel. Neither is a path whose attributes were denied: the listing
-/// named it, and a probe that was refused says nothing about the generation it protects. Ordering a group on
-/// the assumption that its sidecar names nothing would then delete the live generation first, so either
-/// failure is returned for the caller to report as a group left where it is.
-fn pointed_in_group(side: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let Some(stem) = pointer_stem(side) else {
-        return Ok(None);
-    };
-    let raw = match read_bounded(side, MAX_META_BYTES) {
-        Ok(r) => r,
-        Err(_) => {
-            let probe = side.metadata();
-            if no_pointer_stands(&probe) {
-                return Ok(None);
-            }
-            let name = shown_name(side);
-            // Two refusals, one for each half of what is unknown: the file is there and its bytes are not
-            // reachable, or the path cannot even be described. Neither is evidence of an empty group.
-            let why = match probe {
-                Ok(_) => t!(
-                    "{name} 读不出来，这一组一条都没删",
-                    "{name} could not be read, so nothing in that group was dropped"
-                ),
-                Err(_) => t!(
-                    "{name} 连状态都查不出来，这一组一条都没删",
-                    "{name} could not be looked at either, so nothing in that group was dropped"
-                ),
-            };
-            return Err(anyhow::anyhow!(why));
+/// `Standing(None)` is the answer for a sidecar that names nothing this pass has to protect: no file at the
+/// body's path, a file this build cannot parse, or a recorded digest that is not a digest. A file that is there
+/// and cannot be *opened* is not that answer — an external handle can deny reading while the body beside it
+/// stays deletable, and the feed lock holds only its own sentinel. Neither is a path occupied by something else
+/// or a path whose attributes were refused: the listing named it, and a probe that was refused or that answers
+/// "directory" says nothing about the generation it protects. Ordering a group on the assumption that its
+/// sidecar names nothing would then delete the live generation first, so each of those is returned for the
+/// caller to report as a group left where it is.
+fn primary_in_group(side: &Path) -> anyhow::Result<Primary> {
+    let stand = stand_at(side);
+    // Named before the question is asked, because every way this group can refuse names the path it refused.
+    let name = shown_name(side);
+    let raw = match stand {
+        Stand::Vacant => return Ok(Primary::Vacant),
+        Stand::Held => read_bounded(side, MAX_META_BYTES).map_err(|_| {
+            anyhow::anyhow!(t!(
+                "{name} 读不出来，这一组一条都没删",
+                "{name} could not be read, so nothing in that group was dropped"
+            ))
+        })?,
+        Stand::Occupied => {
+            return Err(anyhow::anyhow!(t!(
+                "{name} 被别的东西占着，不像清单指针，这一组一条都没删",
+                "{name} is something else standing in the pointer's place, so nothing in that group was dropped"
+            )))
+        }
+        Stand::Unsettled => {
+            return Err(anyhow::anyhow!(t!(
+                "{name} 连状态都查不出来，这一组一条都没删",
+                "{name} could not be looked at either, so nothing in that group was dropped"
+            )))
         }
     };
-    Ok(named_body(stem, side, &raw))
+    let Some(stem) = pointer_stem(side) else {
+        return Ok(Primary::Standing(None));
+    };
+    Ok(Primary::Standing(named_body(stem, side, &raw)))
 }
 
 /// The body a group's kept copy of a pointer protects, asked of the copy itself.
 ///
-/// [`pointed_in_group`] cannot be handed the copy's path: it reads the file whose name carries the stem, and the
+/// [`primary_in_group`] cannot be handed the copy's path: it reads the file whose name carries the stem, and the
 /// copy's bytes belong to a pointer that is no longer at that name. The two are the same question apart from
 /// that, so the split is only in which path supplies the bytes and which supplies the name.
 ///
-/// A copy that stands and cannot be read refuses the group for the reason [`pointed_in_group`] gives: not
+/// A copy that stands and cannot be read refuses the group for the reason [`primary_in_group`] gives: not
 /// knowing which body is live is not the same as knowing that none is, and ordering a removal on that guess is
 /// how a sweep deletes the only generation a restart can load.
 fn kept_pointed_in_group(kept: &Path) -> anyhow::Result<Option<PathBuf>> {
@@ -2450,7 +2535,7 @@ fn pointer_stem(side: &Path) -> Option<&str> {
 
 /// The body a sidecar's own bytes name, beside that sidecar and under its stem.
 ///
-/// Split out of [`pointed_in_group`] because a caller that already has the bytes — a refresh holds them from
+/// Split out of [`primary_in_group`] because a caller that already has the bytes — a refresh holds them from
 /// the read it took under its own lock — should not have to open the file a second time to learn what it
 /// retires.
 fn named_body(stem: &str, side: &Path, raw: &[u8]) -> Option<PathBuf> {
@@ -4776,6 +4861,89 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The parked copy takes over the pointer's job where the pointer's path is empty, so it is asked under the
+    /// same rule as the pointer: bytes this build will not buffer are bytes it cannot act on. [`kept_for`]
+    /// answers `None` for a copy that cannot be read exactly as it does for a copy that describes another
+    /// subscription, and only the second is a copy this refresh may retire — continuing on the first decides the
+    /// retirement from nothing, which is how a run of bytes identical to the live generation writes over it and
+    /// then removes what it wrote.
+    #[test]
+    fn a_copy_that_stands_and_cannot_be_read_leaves_the_refresh_unstarted() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-parkblind-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let live = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let digest = crate::win::sha256_hex(&live).unwrap();
+        let body = dir.join(format!("{}.{}.feed", stem, &digest[..16]));
+        std::fs::write(&body, &live).unwrap();
+        let meta = Meta {
+            url: url.to_owned(),
+            sha256: digest.clone(),
+            ..Default::default()
+        };
+        // The state the copy is asked in: nothing at the pointer's path.
+        assert!(!side.exists());
+        std::fs::write(&kept, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        // Oversized, so the bounded read refuses while the file stands — the same refusal a foreign handle or a
+        // denied ACL would raise, without a second process to coordinate with.
+        let blind = vec![b'z'; MAX_META_BYTES as usize + 1];
+        std::fs::write(&kept, &blind).unwrap();
+        let err = en(|| {
+            publish(&side, &body, &live, &meta, &|p, _| {
+                panic!(
+                    "a refresh that could not read the parked copy wrote {}",
+                    p.file_name().unwrap().to_string_lossy()
+                )
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("still stands beside the pointer's path and could not be read"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("secret"),
+            "the refusal printed its token: {err}"
+        );
+        assert!(!err.contains("feed.meta.json"), "{err}");
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            blind,
+            "the refusal rewrote the copy"
+        );
+        assert_eq!(
+            std::fs::read(&body).unwrap(),
+            live,
+            "the refusal removed the generation it could not rule out"
+        );
+        assert!(!side.exists(), "the refusal published a pointer");
+        // A readable copy that records somebody else's subscription is the other answer, and it is retired
+        // rather than refused: those bytes cannot be this feed's pointer, whatever they are beside it.
+        let other = Meta {
+            url: "https://other.example/list.json".to_owned(),
+            sha256: digest.clone(),
+            ..Default::default()
+        };
+        std::fs::write(&kept, serde_json::to_vec_pretty(&other).unwrap()).unwrap();
+        en(|| {
+            publish(&side, &body, &live, &meta, &|p, b| {
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .expect("a copy of another subscription stopped a refresh");
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            serde_json::to_vec_pretty(&meta).unwrap()
+        );
+        assert_eq!(std::fs::read(&body).unwrap(), live);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A group whose pointer is gone is not a group without a live generation: the copy a failed publication
     /// parked is what an offline restart loads, so the body it names has to be the one a cleanup reaches last.
     /// Ordered as a retired body it goes first, and a sweep that then meets a file it cannot delete leaves the
@@ -4855,6 +5023,217 @@ mod tests {
             "the refusal printed the URL: {err}"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pointer's path can be held by something that is not a pointer: a directory a backup left, or one an
+    /// older run made where a sidecar belongs. `is_pointer` knows the name, and the sweep cannot take the thing
+    /// out — so reading an occupied path as "nothing stands here" starts a removal that ends with the live
+    /// generation deleted, the directory still there, and the copy beside it naming the file that is gone.
+    #[test]
+    fn a_directory_in_the_pointers_place_leaves_the_group_whole() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-obstruct-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let live = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let retired = br#"{"domains":["retired.example.com"]}"#.to_vec();
+        let named = |bytes: &[u8]| {
+            dir.join(format!(
+                "{}.{}.feed",
+                stem,
+                &crate::win::sha256_hex(bytes).unwrap()[..16]
+            ))
+        };
+        let sidecar = |bytes: &[u8]| {
+            serde_json::to_vec_pretty(&Meta {
+                url: url.to_owned(),
+                sha256: crate::win::sha256_hex(bytes).unwrap(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let (live_body, retired_body) = (named(&live), named(&retired));
+        std::fs::write(&live_body, &live).unwrap();
+        std::fs::write(&retired_body, &retired).unwrap();
+        std::fs::write(&kept, sidecar(&live)).unwrap();
+        std::fs::create_dir(&side).unwrap();
+        let files = vec![
+            retired_body.clone(),
+            live_body.clone(),
+            side.clone(),
+            kept.clone(),
+        ];
+        let err =
+            en(|| deletion_order(&files)).expect_err("a directory read as an empty pointer path");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("standing in the pointer's place"),
+            "an occupied pointer path did not name the obstacle: {msg}"
+        );
+        assert!(
+            !msg.contains("secret"),
+            "the refusal printed the URL: {msg}"
+        );
+        assert!(
+            !msg.contains("feed.meta.json"),
+            "the refusal printed the cache filename: {msg}"
+        );
+        for p in [&live_body, &retired_body, &kept] {
+            assert!(
+                p.exists(),
+                "a refused group lost {}",
+                p.file_name().unwrap().to_string_lossy()
+            );
+        }
+        assert!(side.is_dir(), "the obstacle moved");
+        // With the directory out of the way the same group plans the way its copy says, which is the answer the
+        // obstacle was hiding rather than the answer this refusal is willing to guess.
+        std::fs::remove_dir(&side).unwrap();
+        let (bodies, plan_live, _) = en(|| removal_plan(&pair_of(&files))).unwrap();
+        assert_eq!(
+            plan_live.as_deref(),
+            Some(live_body.as_path()),
+            "the copy stopped naming a live body once its path was free"
+        );
+        assert_eq!(bodies.as_slice(), std::slice::from_ref(&retired_body));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A path can also refuse the question. A name carrying a character the filesystem will not accept stands
+    /// in for the denied ACL and the volume that stopped answering, and it is the harder half of the pair: the
+    /// pointer is in the listing, nothing about it can be read, and answering "nothing stands here" sends the
+    /// sweep past the copy fallback and into the generation that copy names.
+    #[test]
+    fn a_pointer_path_that_will_not_describe_itself_leaves_the_group_whole() {
+        let dir =
+            std::env::temp_dir().join(format!("pcdn-guard-blankprobe-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("x\0y{POINTER_MARK}"));
+        let live = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let body = dir.join(format!(
+            "{}.{}.feed",
+            stem,
+            &crate::win::sha256_hex(&live).unwrap()[..16]
+        ));
+        std::fs::write(&body, &live).unwrap();
+        assert!(
+            matches!(side.metadata(), Err(ref e) if e.kind() != std::io::ErrorKind::NotFound),
+            "the shape this test needs is a probe the filesystem refused, and this one was answered"
+        );
+        let files = vec![body.clone(), side.clone()];
+        let err = en(|| deletion_order(&files))
+            .expect_err("a refused probe read as an empty pointer path");
+        let msg = err.to_string();
+        assert!(msg.contains("could not be looked at"), "{msg}");
+        assert!(
+            !msg.contains("feed.meta.json"),
+            "the refusal printed the cache filename: {msg}"
+        );
+        assert!(body.exists(), "an unanswerable probe let the live body go");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The one look a cleanup takes at a path, and the four answers it can bring back. Only the second Vacant
+    /// is allowed to hand the group over to a parked copy: `Occupied` is a file this code cannot remove, and
+    /// `Unsettled` may be standing over a generation nobody has named yet.
+    #[test]
+    fn one_look_at_a_path_answers_what_stands_there() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-standsat-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            matches!(stand_at(&dir.join("absent.feed.meta.json")), Stand::Vacant),
+            "an empty path was not read as empty"
+        );
+        // A path under a file is the filesystem's own not-found, not a refusal to describe anything.
+        std::fs::write(dir.join("holder.txt"), b"not a directory").unwrap();
+        assert!(matches!(
+            stand_at(&dir.join("holder.txt").join("deep.feed.meta.json")),
+            Stand::Vacant
+        ));
+        let held = dir.join("a.feed.meta.json");
+        std::fs::write(&held, b"{}").unwrap();
+        assert!(
+            matches!(stand_at(&held), Stand::Held),
+            "a pointer file was not read as one"
+        );
+        let occupied = dir.join("b.feed.meta.json");
+        std::fs::create_dir(&occupied).unwrap();
+        assert!(
+            matches!(stand_at(&occupied), Stand::Occupied),
+            "a directory in a pointer's place read as a pointer"
+        );
+        let quiet = dir.join(format!("x\0y{POINTER_MARK}"));
+        assert!(
+            matches!(quiet.metadata(), Err(ref e) if e.kind() != std::io::ErrorKind::NotFound),
+            "the shape this test needs is a probe the filesystem refused"
+        );
+        assert!(
+            matches!(stand_at(&quiet), Stand::Unsettled),
+            "a refused probe was answered as absence"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The pairing the engine's flag and a status line share, in one place so the two cannot drift: rows reach a
+    /// list through the ids one load recorded, which is the only route that survives a publisher's own ids. A
+    /// meta read back off a sidecar carries no ids, so it can claim nothing — and a status that paired rows by
+    /// `merged` would report every cached list as unused, since a sidecar records a fetch rather than a verdict.
+    #[test]
+    fn a_list_is_only_in_effect_for_the_rows_that_came_from_it() {
+        let row = |id: &str| Rule {
+            id: id.to_owned(),
+            family: "Subscribed".to_owned(),
+            kind: Kind::VendorNet,
+            exe: Vec::new(),
+            path: Vec::new(),
+            domains: vec!["one.example.com".to_owned()],
+            tier: Tier::Observe,
+            conf: Conf::Verified,
+            weight: 1,
+            note: String::new(),
+        };
+        let mine = row("feed-pub.example-1a2b3c4d5e");
+        let theirs = row("publisher-own-id");
+        let admitted: Vec<&Rule> = vec![&mine];
+        let from_load = Meta {
+            ids: vec![mine.id.clone()],
+            ..Default::default()
+        };
+        let other_list = Meta {
+            ids: vec![theirs.id.clone()],
+            ..Default::default()
+        };
+        assert!(
+            from_load.contributed(&admitted),
+            "a merged row found no list"
+        );
+        assert_eq!(from_load.rows_from(&admitted).len(), 1);
+        assert!(
+            !other_list.contributed(&admitted),
+            "a list contributed a row it did not carry"
+        );
+        // Every row refused by the table: the list is cached and unused, which is the claim a status line must
+        // not turn into content still in force.
+        let nothing: Vec<&Rule> = Vec::new();
+        assert!(
+            !from_load.contributed(&nothing),
+            "a list whose rows all lost read as merged"
+        );
+        // The sidecar's own answer, before any load paired it with rows.
+        let off_disk = Meta {
+            url: "https://pub.example/list.json".to_owned(),
+            ..Default::default()
+        };
+        assert!(
+            !off_disk.contributed(&admitted),
+            "a sidecar claimed rows a load never carried"
+        );
     }
 
     /// The inventory and the targeted lookup are the two places that answer "what is cached" without loading it,

@@ -2910,6 +2910,22 @@ struct ThrottleReport {
     running: bool,
 }
 
+/// What a stale cached feed adds to its line.
+///
+/// The cache decides the age; the run decides whether the content is still in force. Printing the strong
+/// phrase beside a list whose rows never reached the table contradicts the line above it — `not loaded` with
+/// zero rules — and sends an operator looking for a merge that did not happen.
+fn stale_note(used: bool) -> String {
+    if used {
+        t!(
+            "（过期，仍按上次内容）",
+            " (stale, last content still used)"
+        )
+    } else {
+        t!("（过期）", " (stale)")
+    }
+}
+
 fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     let reg = registry(rules);
     let hosts_file = hosts::path();
@@ -3025,12 +3041,9 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     };
     // No config, or a config that declares nothing: the cache is still worth naming, or an operator
     // who fetched a list and then deleted the config sees no trace of either.
-    let (feed_rows, feed_notes) = match &fcfg {
-        Some(c) if !c.feeds.is_empty() => {
-            let (rows, _, notes) = rules::feed::load_all(&c.feeds);
-            (rows, notes)
-        }
-        _ => (Vec::new(), Vec::new()),
+    let (feed_rows, feed_metas, feed_notes) = match &fcfg {
+        Some(c) if !c.feeds.is_empty() => rules::feed::load_all(&c.feeds),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
     };
     let feeds_enabled = fcfg
         .as_ref()
@@ -3045,12 +3058,18 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     // built-ins first and only then adds the subscribed rows, so a row answering to a local rule's id is
     // cached, counted by its sidecar, and absent from every verdict. Summing `feed_rows` here reported a
     // subscription the run had refused; asking the same registry the merge uses answers with what is in.
-    let (loaded_rules, loaded_endpoints) = if feeds_enabled {
-        let took = reg.admits(&feed_rows);
-        (took.len(), took.iter().map(|r| r.domains.len()).sum())
+    //
+    // Held as rows rather than reduced to two totals here, because the per-list line below asks the same
+    // question one list at a time.
+    let admitted = if feeds_enabled {
+        reg.admits(&feed_rows)
     } else {
-        (0, 0)
+        Vec::new()
     };
+    let (loaded_rules, loaded_endpoints) = (
+        admitted.len(),
+        admitted.iter().map(|r| r.domains.len()).sum(),
+    );
 
     if json {
         println!(
@@ -3122,11 +3141,14 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         for m in &on_disk {
             let a = m.shown();
             let age = m.shown_age();
+            // A sidecar says how old the cache is; only this run's merged rows say its content is in the table.
+            // `Meta::merged` read back off disk is always false — a sidecar records a fetch, not a verdict — so
+            // the pairing travels through the ids the load recorded instead, the same way the panel's flag does.
+            let used = feed_metas
+                .iter()
+                .any(|f| f.url.trim() == m.url.trim() && f.contributed(&admitted));
             let stale = if m.stale() {
-                t!(
-                    "（过期，仍按上次内容）",
-                    " (stale, last content still used)"
-                )
+                stale_note(used)
             } else {
                 String::new()
             };
@@ -3358,7 +3380,7 @@ mod tests {
     use super::{
         age_of_secs, blockable_config, keep_match, name_instance_stands, names_addr, pinnable,
         power_override_names, power_override_reaches, rank_target, recorded_pins, recovery_hint,
-        release_rows, same_endpoint, split_pins, throttle_floor, throttle_row_owed,
+        release_rows, same_endpoint, split_pins, stale_note, throttle_floor, throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -3875,5 +3897,31 @@ mod tests {
             "pid 7 was BELOW_NORMAL (0x4000)"
         );
         assert_eq!(recovery_hint(&tgt(9, 0x1234)), "pid 9 was other (0x1234)");
+    }
+
+    /// A cached list this run put no rows of into the table is stale and nothing more. The strong phrase
+    /// belongs to a merge: beside a run that loaded nothing it contradicts the line above it, and beside a
+    /// list whose every row lost to a local rule it reports content as in force that no verdict ever saw.
+    #[test]
+    fn a_stale_feed_names_its_age_before_it_names_a_merge() {
+        let said = |used| crate::i18n::with_lang(crate::i18n::Lang::En, || stale_note(used));
+        let (used, idle) = (said(true), said(false));
+        assert!(
+            used.contains("stale, last content still used"),
+            "a merged list did not say so: {used}"
+        );
+        assert!(
+            idle.contains("stale"),
+            "an unmerged list lost its age: {idle}"
+        );
+        assert!(
+            !idle.contains("still used"),
+            "a list this run did not merge claimed its content was in force: {idle}"
+        );
+        let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || stale_note(false));
+        assert!(
+            !zh.contains("仍按上次内容"),
+            "the Chinese line made the same claim the English one refused: {zh}"
+        );
     }
 }

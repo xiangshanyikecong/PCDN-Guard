@@ -1781,18 +1781,16 @@ impl Engine {
 /// which list may claim to be loaded. `merged` used to be set for every list that reached this branch,
 /// which was true while the feeds were merged ahead of the operator's file and stopped being true the
 /// moment they went behind it — a list whose only row answered to a local rule's id entered nothing, and
-/// the same run could report it in effect with the cached counts beside it.
+/// the same run could report it in effect with the cached counts beside it. Which rows came from which list is
+/// [`crate::rules::feed::Meta::rows_from`], so a status line asking the same question is answered by the same
+/// rule rather than by a second copy of it that drifts the first time admission changes.
 fn admit_lists(
     metas: &mut [crate::rules::feed::Meta],
     admitted: &[&crate::rules::Rule],
 ) -> Vec<Line> {
     let mut out = Vec::new();
     for m in metas.iter_mut() {
-        let took: Vec<&crate::rules::Rule> = admitted
-            .iter()
-            .copied()
-            .filter(|r| m.ids.iter().any(|i| i == &r.id))
-            .collect();
+        let took = m.rows_from(admitted);
         let left: Vec<String> = m
             .ids
             .iter()
