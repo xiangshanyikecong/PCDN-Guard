@@ -501,8 +501,11 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
 /// is the branch that prints the URLs which failed every other check.
 fn redact(u: &str) -> String {
     let (scheme, rest) = match u.split_once("://") {
-        Some((s, r)) => (Some(s), r),
-        None => (None, u),
+        // Only a scheme-shaped prefix is a scheme: an address with no scheme of its own can carry `://`
+        // inside its query, and reading the text before that as the scheme leaves the token in front of it
+        // to be printed as part of the address.
+        Some((s, r)) if is_scheme(s) => (Some(s), r),
+        _ => (None, u),
     };
     let (cred, authority, tail) = split_authority(rest);
     let tail = cut_query(tail);
@@ -516,6 +519,16 @@ fn redact(u: &str) -> String {
         Some(s) => format!("{s}://{shown}"),
         None => shown,
     }
+}
+
+/// Whether the text in front of a `://` is a scheme rather than the start of an address: `ALPHA *( ALPHA /
+/// DIGIT / "+" / "-" / "." )`, which rules out every delimiter a query is written with. `https_origin`
+/// compares against the literal `https://` for the same reason it does not use a URL crate — anything that
+/// has to be looked up is a place to disagree with the downloader.
+fn is_scheme(s: &str) -> bool {
+    let mut it = s.chars();
+    matches!(it.next(), Some(c) if c.is_ascii_alphabetic())
+        && it.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 /// A feed URL in the form this tool is willing to print: the origin, with any credential in front of it
@@ -1242,12 +1255,15 @@ fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
 ///
 /// The generation is recorded *before* a pass, never after it failed: a refresh that finished during the
 /// failed read had already moved the pointer by the time it was sampled afterwards, and comparing that
-/// later value against the next sample says "nothing moved" about the one move that broke the read.
+/// later value against the next sample says "nothing moved" about the one move that broke the read. An
+/// unchanged pointer only settles a pass that held the lock; an unlocked one pays the next attempt whether or
+/// not the pointer moved.
 pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
     let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
     let mut seen = pointer(&side);
-    let mut err = match attempt(&side, url) {
+    let mut pass = attempt(&side, url);
+    let mut err = match pass.read {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
@@ -1255,12 +1271,17 @@ pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
         // The next attempt is only paid for when the pointer is not where this failure last saw it. A
         // cache with a truncated body, or a body that is not the one the digest approved, says the same
         // thing twice, and reading it twice buys nothing but a slower start.
+        //
+        // That inference needs the hold behind it. A pass that read *without* the lock can watch the
+        // pointer go A → B → A while it works: the body it opened was B's, and it is the one that got
+        // retired, so an unchanged pointer says nothing about whether anything moved.
         let now = pointer(&side);
-        if now == seen {
+        if !worth_retry(seen.as_deref(), now.as_deref(), pass.held) {
             break;
         }
         seen = now;
-        err = match attempt(&side, url) {
+        pass = attempt(&side, url);
+        err = match pass.read {
             Ok(v) => return Ok(v),
             Err(e) => e,
         };
@@ -1276,14 +1297,39 @@ fn pointer(side: &Path) -> Option<String> {
     Some(serde_json::from_slice::<Meta>(&raw).ok()?.sha256)
 }
 
-/// One pass at one generation: pointer, body, verification, policy.
+/// Whether a failed pass earns another read of the cache.
 ///
-/// Held under the same lock a refresh takes, across both reads: a generation is retired only inside that
-/// hold, so the body this pass names cannot leave the disk while it is being opened. A cache some other
-/// process is busy with is still read unlocked rather than failed — a directory with a waiting writer is
-/// not a broken subscription, and the guard has to start either way.
-fn attempt(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
-    let _hold = lock(side).ok();
+/// A pass that held the lock watched a generation that could not be retired underneath it, so a pointer
+/// pointing back at the same digest means the failure belongs to the cache and not to the moment it was
+/// read. A pass that could not take the lock earns the next read whatever the pointer says: the digest can
+/// go A → B → A around it, and the body it opened was the one that left.
+fn worth_retry(seen: Option<&str>, now: Option<&str>, held: bool) -> bool {
+    !held || seen != now
+}
+
+/// One pass at one generation, and whether it held the publisher's lock while it read.
+///
+/// The hold is what a generation's lifetime is bounded by: a refresh retires a body only inside it, so a pass
+/// that read under the lock knows the generation it opened was there the whole time. A pass that could not
+/// take the lock — a cache some other process is busy with — is still read rather than failed, because the
+/// guard has to start either way and a waiting writer is not a dead subscription; the flag is how [`load`]
+/// tells that answer from a vouched one.
+struct Pass {
+    read: anyhow::Result<(Meta, Parsed)>,
+    held: bool,
+}
+
+fn attempt(side: &Path, url: &str) -> Pass {
+    let hold = lock(side).ok();
+    let held = hold.is_some();
+    Pass {
+        read: read_generation(side, url),
+        held,
+    }
+}
+
+/// Pointer, body, verification, policy — the reads a generation is held for.
+fn read_generation(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
     let sidecar = read_bounded(side, MAX_META_BYTES).map_err(|_| {
         anyhow::anyhow!(t!(
             "订阅缓存读不到（先跑一次 `pcdn-guard feed`）",
@@ -1443,7 +1489,9 @@ fn lock(side: &Path) -> anyhow::Result<crate::win::FileLock> {
 ///
 /// The group is listed *again* once its hold is held, for the same reason one step earlier: the directory was
 /// read before the lock was waited for, so a refresh that finished during that wait had already added a
-/// generation the first listing could not contain.
+/// generation the first listing could not contain. A second listing that comes back incomplete — the
+/// directory unreadable, or an entry inside it unnameable — stops the sweep for that group entirely, because
+/// deleting around a generation this pass never saw is the same failure with a success receipt.
 ///
 /// Returns one entry per file removed and one line per file left where it was. A `*.feed` name this layer
 /// would not have written is reported rather than deleted: guessing at what a generation looks like is how
@@ -1455,15 +1503,7 @@ pub fn forget_all() -> (Vec<String>, Vec<String>) {
         let _hold = match lock(&side) {
             Ok(h) => h,
             Err(_) => {
-                // No reason is quoted: `FileLock` phrases a refusal with the path it could not take, and
-                // that path is the cache filename this receipt must not print.
-                for p in &listed {
-                    let name = shown_name(p);
-                    left.push(t!(
-                        "{name} 未删除，订阅缓存正被占用",
-                        "{name} was not dropped, the feed cache is held by another process"
-                    ));
-                }
+                left.extend(held_group(&listed));
                 continue;
             }
         };
@@ -1473,30 +1513,65 @@ pub fn forget_all() -> (Vec<String>, Vec<String>) {
             let n = n.to_string_lossy();
             n.strip_suffix(".feed.meta.json").map(|s| s.to_owned())
         });
-        let files = match stem.as_deref().and_then(group_of) {
+        let files = match stem
+            .as_deref()
+            .zip(side.parent())
+            .and_then(|(s, dir)| group_in(dir, s))
+        {
             Some(v) => v,
             None => {
-                // The directory could not be read a second time, so this group is only vouched for as far
-                // as the listing taken *before* the lock. Deleting on that is right; staying quiet about
-                // what may have arrived since is not.
+                // The directory could not be listed in full once the hold was held, so this sweep cannot say
+                // what else is in the group. Deleting the pointer it did see would leave any generation it
+                // missed orphaned under nothing — which is the state this command exists to clear.
                 let name = shown_name(&side);
                 left.push(t!(
-                    "{name} 所在目录加锁后列不出来，只删除了先前看到的文件",
-                    "the directory holding {name} could not be listed after the lock, so only the files seen before it were dropped"
+                    "{name} 所在目录加锁后列不全，这一组一条都没删",
+                    "the directory holding {name} could not be listed in full after the lock, so nothing in that group was dropped"
                 ));
-                listed
+                continue;
             }
         };
-        for p in &files {
-            let name = shown_name(p);
-            match std::fs::remove_file(p) {
-                Ok(()) => gone.push(name),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => left.push(format!("{name}: {e}")),
-            }
+        let (removed, stayed) = drop_group(&files);
+        gone.extend(removed);
+        left.extend(stayed);
+    }
+    (gone, left)
+}
+
+/// One group's removals, as the receipt they are reported with: one entry per file that left and one line
+/// per file that stayed.
+///
+/// A file that is already gone is not a failure to report — the sweep is allowed to race its own leftovers —
+/// while one that refused to go is named, by digest, beside the error that says why.
+fn drop_group(files: &[PathBuf]) -> (Vec<String>, Vec<String>) {
+    let mut gone = Vec::new();
+    let mut left = Vec::new();
+    for p in files {
+        let name = shown_name(p);
+        match std::fs::remove_file(p) {
+            Ok(()) => gone.push(name),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => left.push(format!("{name}: {e}")),
         }
     }
     (gone, left)
+}
+
+/// The receipt for a group whose hold could not be taken: every file still there, and nothing about why.
+///
+/// `FileLock` phrases a refusal with the path it could not take, and that path is the cache filename this
+/// receipt must not print.
+fn held_group(listed: &[PathBuf]) -> Vec<String> {
+    listed
+        .iter()
+        .map(|p| {
+            let name = shown_name(p);
+            t!(
+                "{name} 未删除，订阅缓存正被占用",
+                "{name} was not dropped, the feed cache is held by another process"
+            )
+        })
+        .collect()
 }
 
 /// The identity a cleanup receipt prints for a cache file: a digest of the name and which half of a
@@ -1538,26 +1613,23 @@ fn name_stem(name: &str) -> Option<String> {
     owned_stem(&s).then_some(s)
 }
 
-/// One generation's files, listed again under that generation's hold.
+/// One generation's files, listed inside a directory this caller can name.
 ///
 /// [`generations`] can only speak for the directory as it stood *before* the lock was taken. A refresh that
 /// published while the sweep was waiting for it added a body the first listing never saw, and removing the
-/// pointer around it is the orphan this command exists to prevent. `None` when the directory cannot be read
-/// a second time — then the earlier listing is the better answer than deleting nothing, and [`forget_all`]
-/// says that it could only vouch for those.
-fn group_of(stem: &str) -> Option<Vec<PathBuf>> {
-    let dir = cache_dir()?;
-    let rd = std::fs::read_dir(&dir).ok()?;
+/// pointer around it is the orphan this command exists to prevent. `None` means the listing cannot be
+/// vouched for — the directory went unreadable, or one entry inside it could not be named — and [`forget_all`]
+/// answers that by deleting nothing from the group rather than deleting what it happens to have seen.
+fn group_in(dir: &Path, stem: &str) -> Option<Vec<PathBuf>> {
+    let rd = std::fs::read_dir(dir).ok()?;
     let side = dir.join(format!("{stem}.feed.meta.json"));
     let mut out: Vec<PathBuf> = Vec::new();
     for entry in rd {
-        // An entry that cannot be named is a file this layer cannot prove belongs to the group, so it stays
-        // out of the removal list rather than being guessed at. The sweep only ever deletes what it can
-        // attribute.
-        let p = match entry {
-            Ok(e) => e.path(),
-            Err(_) => continue,
-        };
+        // An entry that cannot be named makes the listing *incomplete*, which is not the same as a file that
+        // is not part of the group: guessing it away is how the sweep deletes a pointer around a generation
+        // it never saw. The caller gets `None` and leaves the whole group where it is.
+        let Ok(e) = entry else { return None };
+        let p = e.path();
         if p == side {
             continue;
         }
@@ -2676,6 +2748,142 @@ mod tests {
             "an unreadable cache answered the sweep with an empty one: {n2:?}"
         );
         std::fs::remove_dir_all(&tmp).ok();
+    }
+
+    /// A private list is addressed `list.json?token=…`, and a URL with no scheme of its own — the shape a
+    /// config typo leaves behind — can carry `://` inside that query. Taking the first `://` in the string as
+    /// the separator makes everything before it the scheme, which is exactly the half `redact` keeps, so the
+    /// token rides out of the rejection that was supposed to cut it.
+    #[test]
+    fn a_scheme_found_inside_a_query_is_not_a_scheme() {
+        let leak = "feeds.example.org?token=secret&next=https://example.com";
+        assert_eq!(redact(leak), "feeds.example.org");
+        assert_eq!(shown_url(leak), "feeds.example.org");
+        let why = en(|| https_origin(leak)).unwrap_err().to_string();
+        assert!(!why.contains("secret"), "the rejection printed {why}");
+        assert!(!why.contains("example.com"), "the rejection printed {why}");
+        // A real scheme is still kept, and a delimiter inside the address still ends it.
+        assert_eq!(
+            redact("http://feeds.example.org/a.json?token=abc"),
+            "http://feeds.example.org/a.json"
+        );
+        assert_eq!(redact("not a url at all"), "not a url at all");
+        assert_eq!(
+            redact("user:pw@feeds.example.org?token=abc"),
+            "***@feeds.example.org",
+            "a credential with no scheme in front of it is still a credential"
+        );
+    }
+
+    /// A pass that read the cache without the publisher's lock cannot tell a settled pointer back from a
+    /// generation that left and came back, so the only thing it can settle is that another read is owed.
+    #[test]
+    fn a_pass_that_never_held_the_lock_earns_another_read() {
+        let a = Some("a".to_string());
+        let b = Some("b".to_string());
+        // Under the hold a pointer back on the same digest answers the question: no generation was retired
+        // while this pass was reading, so the failure belongs to the cache.
+        assert!(!worth_retry(a.as_deref(), a.as_deref(), true));
+        assert!(worth_retry(a.as_deref(), b.as_deref(), true));
+        assert!(worth_retry(a.as_deref(), None, true));
+        // Unheld, the same pair says nothing: A → B → A moved twice and retired the body this pass opened.
+        assert!(worth_retry(a.as_deref(), a.as_deref(), false));
+        assert!(worth_retry(None, None, false));
+    }
+
+    /// The receipts a cleanup prints are printed for files this build did not necessarily name, and for
+    /// files it could not remove. A legacy cache name carries the URL's query, so a successful removal, a
+    /// held one, and a refusal all have to speak about the same file without repeating it.
+    #[test]
+    fn every_cleanup_outcome_prints_the_same_digest_for_a_legacy_name() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-drop-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = "priv.example_lists_p.json_token_abcd1234-1a2b3c4d5e";
+        let side = dir.join(format!("{legacy}.feed.meta.json"));
+        let body = dir.join(format!("{legacy}.ffeed00ffeed00ff.feed"));
+        std::fs::write(&side, b"{}").unwrap();
+        std::fs::write(&body, b"[]").unwrap();
+        let leaks = ["token", "abcd1234", "priv.example", "feeds"];
+        // What left is reported as having left, by digest.
+        let (gone, left) = en(|| drop_group(&[body.clone(), side.clone()]));
+        assert!(
+            left.is_empty(),
+            "a clean sweep reported a failure: {left:?}"
+        );
+        assert_eq!(gone.len(), 2, "{gone:?}");
+        assert!(
+            !side.exists() && !body.exists(),
+            "the receipt lied about the disk"
+        );
+        for g in &gone {
+            for leak in leaks {
+                assert!(!g.contains(leak), "{leak} survived into {g}");
+            }
+            assert!(g.contains("1a2b3c4d5e"), "{g} lost its feed");
+        }
+        // Something already gone is not a failure to report, so a repeat sweep says nothing at all.
+        let (again, left2) = en(|| drop_group(std::slice::from_ref(&side)));
+        assert!(
+            again.is_empty() && left2.is_empty(),
+            "{again:?} / {left2:?}"
+        );
+        // Something that refuses to leave is named, and the error beside the name carries no path.
+        let stuck = dir.join(format!("{legacy}.badf00dbadf00dbe.feed"));
+        std::fs::create_dir(&stuck).unwrap();
+        let (g3, l3) = en(|| drop_group(std::slice::from_ref(&stuck)));
+        assert!(g3.is_empty(), "a directory was receipted as removed");
+        assert_eq!(l3.len(), 1, "a file that stayed was not reported: {l3:?}");
+        for leak in leaks {
+            assert!(!l3[0].contains(leak), "{leak} survived into {}", l3[0]);
+        }
+        // A group nobody would let this sweep hold is reported as held, without the reason `FileLock` gave —
+        // that one phrases itself with the cache path.
+        let held = en(|| held_group(&[side.clone(), body.clone()]));
+        assert_eq!(held.len(), 2, "{held:?}");
+        for h in &held {
+            assert!(h.contains("held"), "{h} did not say why nothing left");
+            for leak in leaks {
+                assert!(!h.contains(leak), "{leak} survived into {h}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A second listing under the hold is what makes the hold mean anything, so it has two answers: the whole
+    /// group, or nothing. A directory this pass cannot read is the second answer, and an empty list is the
+    /// first answer wearing the second's clothes.
+    #[test]
+    fn a_group_is_listed_whole_or_not_at_all() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-group-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-a1b2c3d4e5";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let body = dir.join(format!("{stem}.deadbeef00112233.feed"));
+        let other = dir.join("zzz.example-9f8e7d6c5b.cafebabecafebabe.feed");
+        for p in [&side, &body, &other] {
+            std::fs::write(p, b"[]").unwrap();
+        }
+        let files = group_in(&dir, stem).unwrap();
+        assert_eq!(files.len(), 2, "the group took a foreign body: {files:?}");
+        assert_eq!(
+            files.last().unwrap(),
+            &side,
+            "the pointer has to go last, or an interrupted sweep orphans a body"
+        );
+        // A pointer with no body beside it is still the group it names.
+        std::fs::remove_file(&body).unwrap();
+        assert_eq!(
+            group_in(&dir, stem).unwrap().as_slice(),
+            std::slice::from_ref(&side)
+        );
+        // Not a directory, so nothing about the group is knowable — and an empty answer here is a sweep that
+        // reports a cache cleared it never opened.
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, b"not a directory").unwrap();
+        assert_eq!(group_in(&notes, stem), None);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
