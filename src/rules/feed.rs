@@ -433,22 +433,17 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
             "a feed has to be an https:// URL, and this is not one: {shown}"
         ));
     };
-    // The authority stops at the first `/`, `?` or `#`, not at the first slash: `https://host?token=…`
-    // names no path at all, and a slash-only split leaves that query inside the half checked as a host and
-    // inside the host printed by a rejection.
-    let at = authority_end(rest);
-    let authority = &rest[..at];
-    let path = match rest.get(at..) {
-        Some(tail) if tail.starts_with('/') => tail,
-        _ => "/",
-    };
+    // One split decides both where a credential ends and where the host does, so the checks below and the
+    // printed `shown` cannot disagree about which half of the address is the host.
+    let (cred, authority, tail) = split_authority(rest);
+    let path = if tail.starts_with('/') { tail } else { "/" };
     if authority.is_empty() {
         anyhow::bail!(t!(
             "订阅地址没有主机名：{shown}",
             "the feed URL names no host: {shown}"
         ));
     }
-    if authority.contains('@') {
+    if cred.is_some() {
         anyhow::bail!(t!(
             "订阅地址不能带用户名密码：那会写进命令行和缓存文件名",
             "a feed URL cannot carry credentials: they would land in a command line and a cache name"
@@ -461,8 +456,8 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
                 && p.parse::<u16>().map(|v| v != 0).unwrap_or(false);
             if !ok {
                 anyhow::bail!(t!(
-                    "订阅地址的端口无效：{authority}",
-                    "the feed URL has a bad port: {authority}"
+                    "订阅地址的端口无效：{shown}",
+                    "the feed URL has a bad port: {shown}"
                 ));
             }
             (h, Some(p))
@@ -496,32 +491,30 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
     Ok((host.to_ascii_lowercase(), path.to_owned()))
 }
 
-/// A URL as it may be repeated back to a terminal: the authority and the path, with a credential in
-/// front of the host folded to `***` and a query or fragment dropped, because a private list is often
-/// addressed as `list.json?token=…` and that half belongs in the config file.
+/// A URL as it may be repeated back to a terminal: the host and the path, with a credential in front of the
+/// host folded to `***` and a query or fragment dropped, because a private list is often addressed as
+/// `list.json?token=…` and that half belongs in the config file.
 ///
-/// The query is looked for before the authority is split off, not only inside the path: a URL with no path
-/// at all carries its token where the slash would have been, and this is the branch that prints the URLs
-/// which failed every other check.
+/// The same `split_authority` the validation uses decides what a credential is, so a rejected address prints
+/// the host the checks were about rather than the password they cut loose, and the query is looked for before
+/// any path is assumed: a URL with no path at all carries its token where the slash would have been, and this
+/// is the branch that prints the URLs which failed every other check.
 fn redact(u: &str) -> String {
     let (scheme, rest) = match u.split_once("://") {
         Some((s, r)) => (Some(s), r),
         None => (None, u),
     };
-    let at = authority_end(rest);
-    let (authority, path) = rest.split_at(at);
-    let path = cut_query(path);
-    match authority.rsplit_once('@') {
-        Some((_, host)) => match scheme {
-            Some(s) => format!("{s}://***@{host}{path}"),
-            None => format!("***@{host}{path}"),
-        },
+    let (cred, authority, tail) = split_authority(rest);
+    let tail = cut_query(tail);
+    let shown = match cred {
+        Some(_) => format!("***@{authority}{tail}"),
         // Reassembled rather than returned as typed: the query has to go whether or not a credential
         // also sits in front of the host.
-        None => match scheme {
-            Some(s) => format!("{s}://{authority}{path}"),
-            None => format!("{authority}{path}"),
-        },
+        None => format!("{authority}{tail}"),
+    };
+    match scheme {
+        Some(s) => format!("{s}://{shown}"),
+        None => shown,
     }
 }
 
@@ -543,12 +536,29 @@ fn cut_query(path: &str) -> &str {
     &path[..at]
 }
 
-/// Where an authority stops: the first `/`, `?` or `#`, whichever comes first. A list addressed
-/// `https://host?token=…` has no path in front of its query, so a split on the slash alone files the token
-/// under the host — and a host is the half this module validates, builds a cache name from, and prints back
-/// when the check fails.
-fn authority_end(rest: &str) -> usize {
-    rest.find(['/', '?', '#']).unwrap_or(rest.len())
+/// The authority as the parsers this URL can reach see it, as `(credential, host-and-port, tail)`.
+///
+/// Two boundaries, because two different mistakes live in one character class. A credential runs to the
+/// last `@` in front of the first slash: an unescaped `?` inside a password —
+/// `https://alice:secret?part@host/` — does not end it for curl, so a split at that delimiter hands
+/// `alice:secret` to the checks as a host, and the port rejection prints the password back. A host ends at
+/// the first `/`, `?` or `#` after that `@`: a list addressed `https://host?token=…` has no path in front of
+/// its query, and a split on the slash alone files the token under the host — which this module validates,
+/// builds a cache name from, and prints back when the check fails.
+///
+/// A slashless address whose `@` sits behind a `?` is read as carrying credentials. That is the conservative
+/// half: refusing a list costs one re-typed URL, while accepting one a downloader splits differently costs
+/// a token in a command line, a log, and a file name.
+fn split_authority(rest: &str) -> (Option<&str>, &str, &str) {
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let (cred, host_start) = match rest[..slash].rfind('@') {
+        Some(i) => (Some(&rest[..i]), i + 1),
+        None => (None, 0),
+    };
+    let tail_start = rest[host_start..]
+        .find(['/', '?', '#'])
+        .map_or(rest.len(), |i| i + host_start);
+    (cred, &rest[host_start..tail_start], &rest[tail_start..])
 }
 
 /// Whether a body opens with an adblock header rather than with JSON. `[Adblock Plus 2.0]` is the first
@@ -2395,6 +2405,54 @@ mod tests {
         // A fragment is not a path either, and it is not a location the cache should remember.
         let (host, path) = https_origin("https://feeds.example.org#token=abc").unwrap();
         assert_eq!((host.as_str(), path.as_str()), ("feeds.example.org", "/"));
+    }
+
+    /// A delimiter inside a password does not end the password: `https://alice:secret?part@host/` carries
+    /// its `@` on the far side of the `?`, so cutting the authority at the delimiter leaves `alice:secret` to
+    /// be validated as a `host:port` — and echoed by the port rejection it fails. The credential half has to
+    /// be searched up to the first slash, and it has to be the same search `redact` makes, or the two paths
+    /// print different hosts for one address.
+    #[test]
+    fn a_password_with_a_delimiter_in_it_is_not_a_host() {
+        for bad in [
+            "https://alice:secret?part@feeds.example.org/list.json",
+            "https://alice:secret#part@feeds.example.org/list.json",
+            "https://alice:secret?part@feeds.example.org",
+        ] {
+            let why = en(|| https_origin(bad)).unwrap_err().to_string();
+            assert!(why.contains("credentials"), "{bad} gave {why}");
+            for secret in ["secret", "part"] {
+                assert!(!why.contains(secret), "{bad} leaked {secret} into {why}");
+            }
+            let shown = redact(bad);
+            assert!(!shown.contains("secret"), "{bad} printed as {shown}");
+            assert!(!shown.contains("part"), "{bad} printed as {shown}");
+        }
+        assert_eq!(
+            redact("https://alice:secret?part@feeds.example.org/list.json"),
+            "https://***@feeds.example.org/list.json"
+        );
+        assert_eq!(
+            shown_url("https://alice:secret?part@feeds.example.org/list.json"),
+            "https://***@feeds.example.org/list.json"
+        );
+        // A list that owns no cache because it was never accepted owns no name either, so the rejected
+        // password cannot reach a file name through the stem.
+        assert_eq!(
+            stem("https://alice:secret?part@feeds.example.org/list.json"),
+            None
+        );
+        // An `@` that sits behind the first slash is a query character, not a credential: a token with one
+        // in it is still a list this tool can fetch.
+        let (host, path) = https_origin("https://feeds.example.org/l.txt?sig=a@b").unwrap();
+        assert_eq!(
+            (host.as_str(), path.as_str()),
+            ("feeds.example.org", "/l.txt?sig=a@b")
+        );
+        assert_eq!(
+            shown_url("https://feeds.example.org/l.txt?sig=a@b"),
+            "https://feeds.example.org/l.txt"
+        );
     }
 
     /// Which generation a pointer names, as far as it can be read. `load` spends another attempt only on
