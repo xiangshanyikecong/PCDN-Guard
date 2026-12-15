@@ -1231,7 +1231,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// starts, rather than after it has taken the cache apart — and so does a pointer that stands where it belongs
 /// and cannot be read, because the copy beside it is not free to overrule a pointer that is still there. A copy
 /// that stands where the pointer belongs and cannot be read stops the refresh in the same place: with nothing at
-/// the pointer's path, that copy is the only thing saying which body the cache is living on.
+/// the pointer's path, that copy is the only thing saying which body the cache is living on. Both paths are
+/// asked once, and the answer that stops a refresh includes a place held by something that is not a file and a
+/// place that will not describe itself: either can be standing over a generation this run has no way to name,
+/// and no pointer write of this build lands on a directory anyway.
 fn publish(
     side: &Path,
     body: &Path,
@@ -1254,19 +1257,43 @@ fn publish(
     // The copy goes on disk before either path is touched, and a copy that cannot be written ends the refresh
     // there: the move it insures against takes the pointer out of the namespace before it puts the replacement
     // in, so starting it without somewhere to fall back to is a run that can only fail by emptying the cache.
-    let standing = read_bounded(side, MAX_META_BYTES).ok();
+    let stand = stand_at(side);
+    // Named before the question is asked, because every way this publication can refuse names the path it refused.
+    let name = shown_name(side);
+    let standing = match stand {
+        Stand::Held => read_bounded(side, MAX_META_BYTES).ok(),
+        _ => None,
+    };
     // A pointer that is there and cannot be read is not a pointer that is missing. It is still the file that
     // says which generation the feed is living on, and this run cannot read the answer; the copy beside it is
     // no better here, because a standing pointer may already have retired whatever that copy describes. Going
     // on anyway decides the retirement from nothing: a refresh of bytes identical to the body the unreadable
     // pointer names writes over that body, and the failed pointer write below removes it — taking a working
     // cache apart in the middle of a refresh that was only meant to repeat it.
-    if standing.is_none() && !no_pointer_stands(&side.metadata()) {
-        let name = shown_name(side);
+    //
+    // A path held by something that is not a file blocks the same way for a blunter reason: no pointer this
+    // build writes can land on it, so going on means replacing a generation, failing at the pointer, and
+    // removing the generation back off — a cache taken apart by a run that was always going to refuse.
+    let blocked = match stand {
+        Stand::Vacant => None,
+        Stand::Held if standing.is_some() => None,
+        Stand::Held => Some(t!(
+            "{name} 还在原处却读不出来",
+            "{name} still stands at its path and could not be read"
+        )),
+        Stand::Occupied => Some(t!(
+            "{name} 被别的东西占着，不像清单指针",
+            "{name} is something else standing in the pointer's place"
+        )),
+        Stand::Unsettled => Some(t!(
+            "{name} 连状态都查不出来",
+            "{name} could not be looked at either"
+        )),
+    };
+    if let Some(why) = blocked {
         return Err(anyhow::anyhow!(t!(
-            "{name} 还在原处却读不出来，本次刷新没有动缓存",
-            "{name} still stands at its path and could not be read, so this refresh left the cache where it \
-             was"
+            "{why}，本次刷新没有动缓存",
+            "{why}, so this refresh left the cache where it was"
         )));
     }
     let kept_at = kept_pointer(side);
@@ -1279,12 +1306,29 @@ fn publish(
     // which is the same cache taken apart by the same refresh, one path further along.
     if standing.is_none() {
         if let Some(k) = kept_at.as_deref() {
-            if read_bounded(k, MAX_META_BYTES).is_err() && !no_pointer_stands(&k.metadata()) {
-                let name = shown_name(k);
+            // Asked the same way as the primary: one look at the path, and the answer used for the whole
+            // question. A path that will not describe itself leaves the copy's contents unknown, which is the
+            // state this guard refuses; a path held by something that is not a file is not unknown, it is
+            // simply not a copy this run can read, and with no standing pointer to insure this publication has
+            // nothing that depends on that name being free.
+            let kname = shown_name(k);
+            let blocked = match stand_at(k) {
+                Stand::Held => read_bounded(k, MAX_META_BYTES).err().map(|_| {
+                    t!(
+                        "{kname} 还在旁边却读不出来",
+                        "{kname} still stands beside the pointer's path and could not be read"
+                    )
+                }),
+                Stand::Unsettled => Some(t!(
+                    "{kname} 连状态都查不出来",
+                    "{kname} could not be looked at either"
+                )),
+                _ => None,
+            };
+            if let Some(why) = blocked {
                 return Err(anyhow::anyhow!(t!(
-                    "{name} 还在旁边却读不出来，本次刷新没有动缓存",
-                    "{name} still stands beside the pointer's path and could not be read, so this refresh left \
-                     the cache where it was"
+                    "{why}，本次刷新没有动缓存",
+                    "{why}, so this refresh left the cache where it was"
                 )));
             }
         }
@@ -2398,8 +2442,6 @@ fn debris_of(files: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Whether the answer to "what stands at this path" is that no pointer does.
 ///
-/// Whether the answer to "what stands at this path" is that no pointer does.
-///
 /// The reader-side half of [`stand_at`]'s question, for the places that only need to know whether to ask the
 /// copy: a path with nothing at it has no generation to hold back, and a path whose attributes were denied has
 /// one it cannot name. Absence therefore has to be the answer the filesystem gave — its own `NotFound`, or
@@ -2500,6 +2542,13 @@ fn primary_in_group(side: &Path) -> anyhow::Result<Primary> {
 /// A copy that stands and cannot be read refuses the group for the reason [`primary_in_group`] gives: not
 /// knowing which body is live is not the same as knowing that none is, and ordering a removal on that guess is
 /// how a sweep deletes the only generation a restart can load.
+///
+/// The copy's path is looked at once, the same rule the pointer's path is under: the read and the probe are two
+/// questions about one path, and a copy that answers the second as absence after refusing the first is a copy
+/// this plan treats as nothing. And a name held by something that is not a file is no empty place either — a
+/// copy is debris, so it leaves at the end of the removal by [`std::fs::remove_file`], which cannot take a
+/// directory away. Starting a sweep the group cannot finish is how a live generation goes out first and a
+/// residue gets receipted as a partial cleanup.
 fn kept_pointed_in_group(kept: &Path) -> anyhow::Result<Option<PathBuf>> {
     let Some(head) = kept
         .file_name()
@@ -2512,15 +2561,27 @@ fn kept_pointed_in_group(kept: &Path) -> anyhow::Result<Option<PathBuf>> {
     let Some(stem) = pointer_stem(&side) else {
         return Ok(None);
     };
-    let raw = match read_bounded(kept, MAX_META_BYTES) {
-        Ok(r) => r,
-        Err(_) if no_pointer_stands(&kept.metadata()) => return Ok(None),
-        Err(_) => {
-            let name = shown_name(kept);
-            return Err(anyhow::anyhow!(t!(
+    let name = shown_name(kept);
+    let raw = match stand_at(kept) {
+        Stand::Vacant => return Ok(None),
+        Stand::Held => read_bounded(kept, MAX_META_BYTES).map_err(|_| {
+            anyhow::anyhow!(t!(
                 "{name} 读不出来，这一组一条都没删",
                 "{name} could not be read, so nothing in that group was dropped"
-            )));
+            ))
+        })?,
+        Stand::Occupied => {
+            return Err(anyhow::anyhow!(t!(
+                "{name} 被别的东西占着，不像清单指针的副本，这一组一条都没删",
+                "{name} is something else standing in the kept copy's place, so nothing in that group was \
+                 dropped"
+            )))
+        }
+        Stand::Unsettled => {
+            return Err(anyhow::anyhow!(t!(
+                "{name} 连状态都查不出来，这一组一条都没删",
+                "{name} could not be looked at either, so nothing in that group was dropped"
+            )))
         }
     };
     Ok(named_body(stem, &side, &raw))
@@ -5099,6 +5160,159 @@ mod tests {
             "the copy stopped naming a live body once its path was free"
         );
         assert_eq!(bodies.as_slice(), std::slice::from_ref(&retired_body));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The copy is debris of its group, so it leaves a sweep by [`std::fs::remove_file`] — which a directory
+    /// survives. A directory standing in its place is therefore not the answer "no copy stands here": answering
+    /// that retires every body the group holds, including the generation an offline restart would load, and the
+    /// removal then ends on the one thing it cannot remove. The obstacle is a reason to leave the group alone,
+    /// the same way an occupied pointer path is.
+    #[test]
+    fn a_directory_in_the_kept_copys_place_leaves_the_group_whole() {
+        let dir =
+            std::env::temp_dir().join(format!("pcdn-guard-keptobstruct-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let live = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let retired = br#"{"domains":["retired.example.com"]}"#.to_vec();
+        let named = |bytes: &[u8]| {
+            dir.join(format!(
+                "{}.{}.feed",
+                stem,
+                &crate::win::sha256_hex(bytes).unwrap()[..16]
+            ))
+        };
+        let (live_body, retired_body) = (named(&live), named(&retired));
+        std::fs::write(&live_body, &live).unwrap();
+        std::fs::write(&retired_body, &retired).unwrap();
+        std::fs::create_dir(&kept).unwrap();
+        assert!(
+            !side.exists(),
+            "the copy only speaks beside an empty pointer path"
+        );
+        let files = vec![
+            retired_body.clone(),
+            live_body.clone(),
+            side.clone(),
+            kept.clone(),
+        ];
+        let err = en(|| deletion_order(&files)).expect_err("a directory read as an absent copy");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("standing in the kept copy's place"),
+            "an occupied copy path did not name the obstacle: {msg}"
+        );
+        assert!(
+            !msg.contains("secret"),
+            "the refusal printed the URL: {msg}"
+        );
+        assert!(
+            !msg.contains("feed.meta.json"),
+            "the refusal printed the cache filename: {msg}"
+        );
+        for p in [&live_body, &retired_body] {
+            assert!(
+                p.exists(),
+                "a refused group lost {}",
+                p.file_name().unwrap().to_string_lossy()
+            );
+        }
+        assert!(kept.is_dir(), "the obstacle moved");
+        // A copy this build can read answers the same question the directory was hiding, and the group plans the
+        // way it says: the retired body first, the live one last.
+        std::fs::remove_dir(&kept).unwrap();
+        std::fs::write(
+            &kept,
+            serde_json::to_vec_pretty(&Meta {
+                url: url.to_owned(),
+                sha256: crate::win::sha256_hex(&live).unwrap(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let (bodies, plan_live, _) = en(|| removal_plan(&pair_of(&files))).unwrap();
+        assert_eq!(
+            plan_live.as_deref(),
+            Some(live_body.as_path()),
+            "the copy stopped naming a live body once its path was free"
+        );
+        assert_eq!(bodies.as_slice(), std::slice::from_ref(&retired_body));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The publication meets the same obstacle on the other side of the pair, and answers the same way: no
+    /// pointer this build writes lands on a directory, so a refresh that went on would replace a generation,
+    /// fail at the sidecar, remove the generation back off, and report a refresh that never started as one that
+    /// nearly worked. The path is asked once, and only the filesystem's own absence lets the write begin.
+    #[test]
+    fn a_directory_in_the_pointers_place_leaves_the_refresh_unstarted() {
+        let dir =
+            std::env::temp_dir().join(format!("pcdn-guard-pubobstruct-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let live = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let digest = crate::win::sha256_hex(&live).unwrap();
+        let body = dir.join(format!("{}.{}.feed", stem, &digest[..16]));
+        std::fs::write(&body, &live).unwrap();
+        std::fs::create_dir(&side).unwrap();
+        let meta = Meta {
+            url: url.to_owned(),
+            sha256: digest,
+            ..Default::default()
+        };
+        let err = en(|| {
+            publish(&side, &body, &live, &meta, &|p, _| {
+                panic!(
+                    "a refresh that could not put its pointer down wrote {}",
+                    p.file_name().unwrap().to_string_lossy()
+                )
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("standing in the pointer's place"),
+            "an occupied pointer path did not name the obstacle: {err}"
+        );
+        assert!(
+            !err.contains("secret"),
+            "the refusal printed its token: {err}"
+        );
+        assert!(!err.contains("feed.meta.json"), "{err}");
+        assert_eq!(
+            std::fs::read(&body).unwrap(),
+            live,
+            "the refusal rewrote the generation under it"
+        );
+        assert!(side.is_dir(), "the obstacle moved");
+        assert!(
+            !kept.exists(),
+            "the refusal parked a copy beside an obstacle it did not clear"
+        );
+        // Take the directory away and the very same run publishes, which is the point of the refusal: it was
+        // about the path, never about the bytes.
+        std::fs::remove_dir(&side).unwrap();
+        en(|| {
+            publish(&side, &body, &live, &meta, &|p, b| {
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .expect("an empty pointer path stopped a refresh that had nothing to insure");
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            serde_json::to_vec_pretty(&meta).unwrap()
+        );
+        assert_eq!(std::fs::read(&body).unwrap(), live);
         std::fs::remove_dir_all(&dir).ok();
     }
 
