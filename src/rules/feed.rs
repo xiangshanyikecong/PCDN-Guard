@@ -1151,55 +1151,83 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
     let (meta, parsed) = accept(url, &bytes, expect)?;
     // One generation, and the pointer moves last. The body of a new list is a file named after its own
     // digest, so publishing it cannot disturb the generation a running guard is reading; only the
-    // sidecar decides which one is current. If the sidecar cannot be written the new body is dropped and
-    // the old pair is exactly where it was — the failure the previous ordering had (a body replaced with
-    // no metadata to describe it) has no room to happen here.
+    // sidecar decides which one is current.
     let body = body_path(url, &meta.sha256)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
-    // The lock covers the three filesystem steps — read which generation is current, publish, retire the
-    // one that is not — and nothing before them. Two refreshes of one URL otherwise interleave exactly as
-    // the transport lets them: the one that finishes second deletes a body the other has just pointed at,
-    // and the cache is left with a pointer to a file that is not on disk. A transfer is deliberately
-    // outside it; a slow endpoint is no reason to make another process wait.
-    let _lock = lock(&side)?;
+    publish(&side, &body, &bytes, &meta, &|p, b| {
+        crate::win::replace_atomic(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+    })?;
+    Ok((meta, parsed))
+}
+
+/// Put one generation in the cache and move the pointer onto it, retiring the generation it replaced.
+///
+/// The lock covers the three filesystem steps — read which generation is current, publish, retire the
+/// one that is not — and nothing before them. Two refreshes of one URL otherwise interleave exactly as
+/// the transport lets them: the one that finishes second deletes a body the other has just pointed at,
+/// and the cache is left with a pointer to a file that is not on disk. A transfer is deliberately
+/// outside it; a slow endpoint is no reason to make another process wait.
+///
+/// `replace` is the publish step. Production passes the staged move every write in this tool uses; a
+/// test passes a closure that refuses one of the two paths, which is the only way to look at the state a
+/// refused publication leaves rather than the state a successful one does.
+///
+/// If the sidecar cannot be written the new body is dropped and the old pair is exactly where it was —
+/// the failure the previous ordering had (a body replaced with no metadata to describe it) has no room to
+/// happen here.
+fn publish(
+    side: &Path,
+    body: &Path,
+    bytes: &[u8],
+    meta: &Meta,
+    replace: &dyn Fn(&Path, &[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let _lock = lock(side)?;
     // Read under the lock, bounded like every other sidecar read: `load` refuses an oversized pointer,
     // and a refresh that buffered one anyway would let the file this tool cannot parse decide how much
     // memory the process spends before it repairs it. The bytes stay in hand too — the publish below can
     // fail after taking the file out of the namespace, and the pointer this feed was living on is the one
     // thing that has to go back.
-    let prior = read_bounded(&side, MAX_META_BYTES).ok();
-    let previous = prior
-        .as_deref()
-        .and_then(|j| serde_json::from_slice::<Meta>(j).ok())
-        .and_then(|m| body_path(url, &m.sha256));
+    let prior = read_bounded(side, MAX_META_BYTES).ok();
+    // The generation the standing pointer names, read out of the pointer rather than rebuilt from the URL:
+    // the group on disk may carry a readable half this build no longer writes, and the file it names is
+    // beside this sidecar whatever its stem says.
+    let previous = pointer_stem(side)
+        .zip(prior.as_deref())
+        .and_then(|(s, j)| named_body(s, side, j));
     // A refresh of unchanged content has its generation on disk already, named after the digest of these
     // very bytes, and `body_is_live` reads the file before it believes the name. Skipping a write that is not
     // needed closes the case this step could not otherwise recover from: `ReplaceFileW` removes the
     // destination before it moves the replacement in, and a failure in that gap leaves the standing pointer
     // naming a file that is not there. A new digest writes over nothing, which has no such stake.
-    let live = body_is_live(&body, previous.as_deref(), &bytes);
+    let live = body_is_live(body, previous.as_deref(), bytes);
     if !live {
-        crate::win::replace_atomic(&body, &bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+        replace(body, bytes)?;
     }
-    let json = serde_json::to_vec_pretty(&meta)
-        .map_err(|e| anyhow::anyhow!("{e}"))
-        .and_then(|j| crate::win::replace_atomic(&side, &j).map_err(|e| anyhow::anyhow!("{e}")));
-    if let Err(e) = json {
+    let json = serde_json::to_vec_pretty(meta).map_err(|e| anyhow::anyhow!("{e}"));
+    if let Err(e) = json.and_then(|j| replace(side, &j)) {
         // A refresh of unchanged bytes wrote over the generation the standing pointer already names.
         // Removing it would take a working cache apart in the middle of a failed refresh, so only a body
         // that nothing points at is cleaned up here.
-        if previous.as_ref() != Some(&body) {
-            let _ = std::fs::remove_file(&body);
+        if previous.as_deref() != Some(body) {
+            let _ = std::fs::remove_file(body);
         }
         // The same gap on the other side of the pair: a pointer publish that failed with nothing at the
         // target path leaves the body it was naming and no way to find it.
-        restore_pointer(&side, prior.as_deref());
+        if !restore_pointer(side, prior.as_deref(), replace) {
+            let lost = t!(
+                "上一份指针也没能放回去，这个订阅要等下次刷新才有缓存",
+                "and the pointer this feed was living on could not be put back either, so this feed has no \
+                 cached generation until the next refresh"
+            );
+            return Err(anyhow::anyhow!("{e}: {lost}"));
+        }
         return Err(e);
     }
-    if let Some(old) = previous.filter(|p| p != &body) {
+    if let Some(old) = previous.filter(|p| p != body) {
         let _ = std::fs::remove_file(old);
     }
-    Ok((meta, parsed))
+    Ok(())
 }
 
 /// Whether the generation the standing pointer already names is this very body, with these very bytes, on
@@ -1219,10 +1247,20 @@ fn body_is_live(body: &Path, named: Option<&Path>, bytes: &[u8]) -> bool {
 /// Put a pointer back after its replacement failed at the path. The bytes were read under this same hold,
 /// so restoring them returns the cache to the generation this run started on. A target that still exists is
 /// a pointer the failed move never took away, and rewriting it could bury a change made in the meantime.
-fn restore_pointer(side: &Path, prior: Option<&[u8]>) {
-    if let Some(raw) = prior.filter(|_| side.metadata().is_err()) {
-        let _ = crate::win::replace_atomic(side, raw);
-    }
+///
+/// Returns whether the path is a pointer again. A second refusal is possible — the condition that took the
+/// file out can be the one still holding it — and a run that said only "the publish failed" would describe a
+/// cache that still has the feed it had. It does not: what is left is a body nothing names, which is a fact
+/// the operator needs before deciding to refresh again.
+fn restore_pointer(
+    side: &Path,
+    prior: Option<&[u8]>,
+    replace: &dyn Fn(&Path, &[u8]) -> anyhow::Result<()>,
+) -> bool {
+    let Some(raw) = prior.filter(|_| side.metadata().is_err()) else {
+        return true;
+    };
+    replace(side, raw).is_ok()
 }
 
 /// Decide whether a fetched body may become the cached list: size, digest, pin, schema, caps.
@@ -1952,11 +1990,7 @@ fn deletion_order(files: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
 /// nothing would then delete the live generation first, so the failure is returned for the caller to report as
 /// a group left where it is.
 fn pointed_in_group(side: &Path) -> anyhow::Result<Option<PathBuf>> {
-    let Some(stem) = side
-        .file_name()
-        .and_then(|n| n.to_str())
-        .and_then(|n| n.strip_suffix(".feed.meta.json"))
-    else {
+    let Some(stem) = pointer_stem(side) else {
         return Ok(None);
     };
     let raw = match read_bounded(side, MAX_META_BYTES) {
@@ -1975,17 +2009,31 @@ fn pointed_in_group(side: &Path) -> anyhow::Result<Option<PathBuf>> {
             };
         }
     };
-    let Ok(meta) = serde_json::from_slice::<Meta>(&raw) else {
-        return Ok(None);
-    };
+    Ok(named_body(stem, side, &raw))
+}
+
+/// The readable half of a pointer's name, or `None` for a path that is not one.
+fn pointer_stem(side: &Path) -> Option<&str> {
+    side.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".feed.meta.json"))
+}
+
+/// The body a sidecar's own bytes name, beside that sidecar and under its stem.
+///
+/// Split out of [`pointed_in_group`] because a caller that already has the bytes — a refresh holds them from
+/// the read it took under its own lock — should not have to open the file a second time to learn what it
+/// retires.
+fn named_body(stem: &str, side: &Path, raw: &[u8]) -> Option<PathBuf> {
+    let meta = serde_json::from_slice::<Meta>(raw).ok()?;
     let digest = meta.sha256.trim();
     if digest.len() < 16 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Ok(None);
+        return None;
     }
-    let Some(dir) = side.parent() else {
-        return Ok(None);
-    };
-    Ok(Some(dir.join(format!("{stem}.{}.feed", &digest[..16]))))
+    Some(
+        side.parent()?
+            .join(format!("{stem}.{}.feed", &digest[..16])),
+    )
 }
 
 /// The receipt for a group whose hold could not be taken: every file still there, and nothing about why.
@@ -3859,10 +3907,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pcdn-guard-restore-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
+        let write = |_p: &Path, _b: &[u8]| -> anyhow::Result<()> { Ok(()) };
         let side = dir.join("pub.example-1a2b3c4d5e.feed.meta.json");
         std::fs::write(&side, b"{\"read\":1}").unwrap();
         let raw = std::fs::read(&side).unwrap();
-        restore_pointer(&side, Some(&raw));
+        assert!(
+            restore_pointer(&side, Some(&raw), &|p, b| std::fs::write(p, b)
+                .map_err(|e| anyhow::anyhow!("{e}"))),
+            "a standing pointer was reported as lost"
+        );
         assert_eq!(
             std::fs::read(&side).unwrap(),
             raw,
@@ -3872,14 +3925,169 @@ mod tests {
         std::fs::write(&side, b"{\"other\":2}").unwrap();
         let newer = std::fs::read(&side).unwrap();
         std::fs::remove_file(&side).unwrap();
-        restore_pointer(&side, Some(&newer));
+        assert!(
+            restore_pointer(&side, Some(&newer), &|p, b| std::fs::write(p, b)
+                .map_err(|e| anyhow::anyhow!("{e}"))),
+            "a restore that wrote was reported as refused"
+        );
         assert_eq!(std::fs::read(&side).unwrap(), newer, "nothing came back");
         // Nothing was read under the hold, so nothing is invented.
         std::fs::remove_file(&side).unwrap();
-        restore_pointer(&side, None);
+        assert!(
+            restore_pointer(&side, None, &write),
+            "a cache with no prior pointer has nothing to lose"
+        );
         assert!(
             !side.exists(),
             "a pointer that was never read was written from nothing"
+        );
+        // And the case the caller has to tell the operator about: the path is empty and the write is refused.
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Publication is the one place a cache can end up naming a file that is not there, and the two writes it
+    /// makes fail in opposite directions: a body that will not land leaves the standing pair alone, and a
+    /// pointer that will not land has to give that pair back. The `replace` seam exists so both can be looked
+    /// at rather than argued about — the sequence under test is the one production runs, path for path.
+    #[test]
+    fn a_refused_publication_leaves_the_pair_it_found() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-pub-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let gen = |digest: &str| dir.join(format!("{}.{}.feed", stem, &digest[..16]));
+        let url = "https://pub.example/list.json";
+        let old = b"[\"https://old.example\"]".to_vec();
+        let old_digest = crate::win::sha256_hex(&old).unwrap();
+        let old_body = gen(&old_digest);
+        std::fs::write(&old_body, &old).unwrap();
+        let prior = Meta {
+            url: url.to_owned(),
+            sha256: old_digest.clone(),
+            ..Default::default()
+        };
+        let prior_raw = serde_json::to_vec_pretty(&prior).unwrap();
+        std::fs::write(&side, &prior_raw).unwrap();
+        let new = b"[\"https://new.example\"]".to_vec();
+        let new_digest = crate::win::sha256_hex(&new).unwrap();
+        let new_body = gen(&new_digest);
+        let meta = Meta {
+            url: url.to_owned(),
+            sha256: new_digest.clone(),
+            ..Default::default()
+        };
+
+        // The body write refuses. Nothing else is touched: the pointer still names the generation that is on
+        // disk, and the half-written generation is not left in the directory.
+        let err = en(|| {
+            publish(&side, &new_body, &new, &meta, &|p, b| {
+                if p == new_body {
+                    return Err(anyhow::anyhow!("the body write refused"));
+                }
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("body write refused"), "{err}");
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            prior_raw,
+            "the pointer moved"
+        );
+        assert_eq!(std::fs::read(&old_body).unwrap(), old, "the live body went");
+        assert!(!new_body.exists(), "a refused body was left in the cache");
+
+        // The pointer write takes the destination out and then fails, which is the gap the restore exists for.
+        // Here the second attempt is refused too, and the run has to say the cache has no generation now:
+        // the body beside it is real and unreachable, and a message about a failed write alone would leave the
+        // operator waiting for a cache that loads.
+        let err = en(|| {
+            publish(&side, &new_body, &new, &meta, &|p, b| {
+                if p == side {
+                    let _ = std::fs::remove_file(p);
+                    return Err(anyhow::anyhow!("the move refused"));
+                }
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("the move refused"), "{err}");
+        assert!(
+            err.contains("until the next refresh"),
+            "a lost pointer was reported as only a failed write: {err}"
+        );
+        assert!(!side.exists(), "the seam left a pointer behind");
+        assert!(
+            !new_body.exists(),
+            "a body nothing points at stayed in the cache after its pointer was lost"
+        );
+        assert!(
+            old_body.exists(),
+            "the retired generation was removed for a failure of the new one"
+        );
+
+        // The same gap once, recovered: the restore is offered the same write and takes it, so the pointer the
+        // feed was living on is back where it started and the failure needs no warning beside it.
+        std::fs::write(&side, &prior_raw).unwrap();
+        let err = en(|| {
+            publish(&side, &new_body, &new, &meta, &|p, b| {
+                if p == side && std::fs::remove_file(p).is_ok() {
+                    return Err(anyhow::anyhow!("the move refused"));
+                }
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(
+            !err.contains("until the next refresh"),
+            "a restored pointer was reported as lost: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            prior_raw,
+            "the pointer did not come back"
+        );
+
+        // A refresh to different content lands: the pointer names the new generation, the new bytes are on
+        // disk, and the generation it replaced is the one that leaves.
+        en(|| {
+            publish(&side, &new_body, &new, &meta, &|p, b| {
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .expect("a clean publication failed");
+        assert_eq!(std::fs::read(&new_body).unwrap(), new);
+        assert!(
+            !old_body.exists(),
+            "the retired generation outlived its pointer"
+        );
+        let now: Meta = serde_json::from_slice(&std::fs::read(&side).unwrap()).unwrap();
+        assert_eq!(now.sha256, new_digest, "the pointer names something else");
+
+        // A refresh of unchanged content writes no body: the generation the standing pointer names is already
+        // these bytes, and replacing it is the step that can leave the pointer over a hole.
+        let body_writes = std::cell::RefCell::new(0usize);
+        en(|| {
+            publish(&side, &new_body, &new, &meta, &|p, b| {
+                if p == new_body {
+                    *body_writes.borrow_mut() += 1;
+                }
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .expect("a refresh of unchanged content failed");
+        assert_eq!(
+            *body_writes.borrow(),
+            0,
+            "unchanged bytes were published by replacing the live body"
+        );
+        assert!(
+            new_body.exists() && side.exists(),
+            "a reuse removed the pair"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
