@@ -4270,12 +4270,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Two failed publications leave the generation on disk, its pointer in the copy beside the path, and
-    /// nothing at the path. [`publish`] reads that copy back on the next refresh, but a restart with no network
-    /// cannot wait for one: without the same answer the guard comes up reporting a subscription whose list is
-    /// still filed under it.
+    /// A publication whose move and whose restore are both refused leaves the generation on disk, its pointer in
+    /// the copy beside the path, and nothing at the path. [`publish`] reads that copy back on the next refresh,
+    /// but a restart with no network cannot wait for one: without the same answer the guard comes up reporting a
+    /// subscription whose list is still filed under it.
     #[test]
-    fn a_cache_left_by_two_failed_publications_still_answers_a_reader() {
+    fn a_cache_left_with_no_pointer_at_its_path_still_answers_a_reader() {
         let dir = std::env::temp_dir().join(format!("pcdn-guard-offload-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
