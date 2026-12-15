@@ -986,6 +986,11 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
     // and would undo the protocol restrictions below, which are the entire reason the URL is trusted.
     let mut cmd = std::process::Command::new(&curl);
     cmd.arg("--disable")
+        // Globbing off, before anything else that could be read as a pattern: `https_origin` checks the
+        // scheme, the host and the credentials, and a path like `/list[1-10000].txt` passes it. Left to
+        // curl, that is not one download but ten thousand, issued by an elevated process, each one covered
+        // by `--max-time` while the whole call runs far past it and the byte cap is never reached.
+        .arg("--globoff")
         .arg("--silent")
         .arg("--show-error")
         .arg("--fail")
@@ -1435,8 +1440,8 @@ fn lock(side: &Path) -> anyhow::Result<crate::win::FileLock> {
 /// a cleanup takes something in the directory that is not its business.
 pub fn forget_all() -> (Vec<String>, Vec<String>) {
     let mut gone = Vec::new();
-    let mut left = Vec::new();
-    for (side, listed) in generations() {
+    let (groups, mut left) = generations();
+    for (side, listed) in groups {
         let _hold = match lock(&side) {
             Ok(h) => h,
             Err(_) => {
@@ -1458,7 +1463,20 @@ pub fn forget_all() -> (Vec<String>, Vec<String>) {
             let n = n.to_string_lossy();
             n.strip_suffix(".feed.meta.json").map(|s| s.to_owned())
         });
-        let files = stem.as_deref().and_then(group_of).unwrap_or(listed);
+        let files = match stem.as_deref().and_then(group_of) {
+            Some(v) => v,
+            None => {
+                // The directory could not be read a second time, so this group is only vouched for as far
+                // as the listing taken *before* the lock. Deleting on that is right; staying quiet about
+                // what may have arrived since is not.
+                let name = shown_name(&side);
+                left.push(t!(
+                    "{name} 所在目录加锁后列不出来，只删除了先前看到的文件",
+                    "the directory holding {name} could not be listed after the lock, so only the files seen before it were dropped"
+                ));
+                listed
+            }
+        };
         for p in &files {
             let name = shown_name(p);
             match std::fs::remove_file(p) {
@@ -1515,13 +1533,21 @@ fn name_stem(name: &str) -> Option<String> {
 /// [`generations`] can only speak for the directory as it stood *before* the lock was taken. A refresh that
 /// published while the sweep was waiting for it added a body the first listing never saw, and removing the
 /// pointer around it is the orphan this command exists to prevent. `None` when the directory cannot be read
-/// a second time — then the earlier listing is the better answer than deleting nothing.
+/// a second time — then the earlier listing is the better answer than deleting nothing, and [`forget_all`]
+/// says that it could only vouch for those.
 fn group_of(stem: &str) -> Option<Vec<PathBuf>> {
     let dir = cache_dir()?;
     let rd = std::fs::read_dir(&dir).ok()?;
     let side = dir.join(format!("{stem}.feed.meta.json"));
     let mut out: Vec<PathBuf> = Vec::new();
-    for p in rd.flatten().map(|e| e.path()) {
+    for entry in rd {
+        // An entry that cannot be named is a file this layer cannot prove belongs to the group, so it stays
+        // out of the removal list rather than being guessed at. The sweep only ever deletes what it can
+        // attribute.
+        let p = match entry {
+            Ok(e) => e.path(),
+            Err(_) => continue,
+        };
         if p == side {
             continue;
         }
@@ -1538,17 +1564,50 @@ fn group_of(stem: &str) -> Option<Vec<PathBuf>> {
     Some(out)
 }
 
-/// Every file the cache owns, sorted into the generation groups a removal has to hold together: the
-/// pointer and every body it has named. Bodies are removed before their pointer so an interrupted sweep
-/// leaves a sidecar that fails to load — which is reported — rather than a body nothing points at.
-fn generations() -> Vec<(PathBuf, Vec<PathBuf>)> {
-    let Some(dir) = cache_dir() else {
-        return Vec::new();
+/// Every file the cache owns, sorted into the generation groups a removal has to hold together, plus one
+/// line per part of the directory that could not be read.
+///
+/// A directory that is not there is the empty answer a machine that never fetched a feed should get, and it
+/// is not a failure. A directory that *is* there and cannot be listed is: answering it with the same empty
+/// list is how `feed --forget --all` reports a cache it never looked inside.
+fn generations() -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<String>) {
+    match cache_dir() {
+        // Without a per-user local directory there is no cache this layer could have written.
+        None => (Vec::new(), Vec::new()),
+        Some(dir) => listing(&dir),
+    }
+}
+
+/// What one cache directory holds, grouped into generations, plus one line per part of it that could not be
+/// read. Split out of [`generations`] so the difference between "no cache" and "cache I cannot read" is a
+/// thing a test can point at.
+fn listing(dir: &Path) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<String>) {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+        Err(e) => {
+            let d = dir.display();
+            return (
+                Vec::new(),
+                vec![t!(
+                    "订阅缓存目录列不出来：{d}: {e}",
+                    "the feed cache directory could not be listed: {d}: {e}"
+                )],
+            );
+        }
     };
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    group_stems(&dir, rd.flatten().map(|e| e.path()).collect())
+    let mut files = Vec::new();
+    let mut notes = Vec::new();
+    for entry in rd {
+        match entry {
+            Ok(e) => files.push(e.path()),
+            Err(e) => notes.push(t!(
+                "订阅缓存里有一项列不出来，它既没被删除也没被报告：{e}",
+                "a feed cache entry could not be listed, so it was neither dropped nor reported: {e}"
+            )),
+        }
+    }
+    (group_stems(dir, files), notes)
 }
 
 /// The same grouping with the directory handed in, so the rule that decides which files are one
@@ -2533,6 +2592,32 @@ mod tests {
             name_stem(&body.file_name().unwrap().to_string_lossy()).as_deref(),
             Some(legacy)
         );
+    }
+
+    /// "There is no cache" and "the cache is there and cannot be read" cannot be allowed to share one answer:
+    /// the first is a machine that never fetched a feed, the second is a cleanup that deleted nothing and
+    /// reported the cache cleared.
+    #[test]
+    fn an_unreadable_cache_directory_is_not_reported_as_an_empty_one() {
+        let tmp = std::env::temp_dir().join(format!("pcdn-guard-list-{}", std::process::id()));
+        std::fs::remove_dir_all(&tmp).ok();
+        let feeds = tmp.join("feeds");
+        let (groups, notes) = en(|| listing(&feeds));
+        assert!(
+            groups.is_empty() && notes.is_empty(),
+            "an absent cache was reported as a failure: {notes:?}"
+        );
+        // The same name occupied by a file is not a directory this layer can enumerate.
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&feeds, b"not a directory").unwrap();
+        let (g2, n2) = en(|| listing(&feeds));
+        assert!(g2.is_empty());
+        assert_eq!(
+            n2.len(),
+            1,
+            "an unreadable cache answered the sweep with an empty one: {n2:?}"
+        );
+        std::fs::remove_dir_all(&tmp).ok();
     }
 
     #[test]
