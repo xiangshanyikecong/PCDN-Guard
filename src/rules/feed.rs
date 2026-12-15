@@ -435,21 +435,23 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
     };
     // One split decides both where a credential ends and where the host does, so the checks below and the
     // printed `shown` cannot disagree about which half of the address is the host.
-    let (cred, authority, tail) = split_authority(rest);
-    let path = if tail.starts_with('/') { tail } else { "/" };
-    if authority.is_empty() {
-        anyhow::bail!(t!(
-            "订阅地址没有主机名：{shown}",
-            "the feed URL names no host: {shown}"
-        ));
-    }
-    if cred.is_some() {
+    let a = split_authority(rest);
+    let path = if a.tail.starts_with('/') { a.tail } else { "/" };
+    // Asked before the host, because a contested address has a host-shaped string that may be a token: the
+    // answer is that no credentials are accepted, not that the name is or is not resolvable.
+    if a.cred.is_some() {
         anyhow::bail!(t!(
             "订阅地址不能带用户名密码：那会写进命令行和缓存文件名",
             "a feed URL cannot carry credentials: they would land in a command line and a cache name"
         ));
     }
-    let (host, port) = match authority.split_once(':') {
+    if a.host.is_empty() {
+        anyhow::bail!(t!(
+            "订阅地址没有主机名：{shown}",
+            "the feed URL names no host: {shown}"
+        ));
+    }
+    let (host, port) = match a.host.split_once(':') {
         Some((h, p)) => {
             let ok = !p.is_empty()
                 && p.chars().all(|c| c.is_ascii_digit())
@@ -462,7 +464,7 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
             }
             (h, Some(p))
         }
-        None => (authority, None),
+        None => (a.host, None),
     };
     if host.is_empty() {
         anyhow::bail!(t!(
@@ -498,7 +500,8 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
 /// The same `split_authority` the validation uses decides what a credential is, so a rejected address prints
 /// the host the checks were about rather than the password they cut loose, and the query is looked for before
 /// any path is assumed: a URL with no path at all carries its token where the slash would have been, and this
-/// is the branch that prints the URLs which failed every other check.
+/// is the branch that prints the URLs which failed every other check. A contested address prints neither side
+/// of its `@`, because the half that looks like a host is the half a strict parser calls the token.
 fn redact(u: &str) -> String {
     let (scheme, rest) = match u.split_once("://") {
         // Only a scheme-shaped prefix is a scheme: an address with no scheme of its own can carry `://`
@@ -507,13 +510,16 @@ fn redact(u: &str) -> String {
         Some((s, r)) if is_scheme(s) => (Some(s), r),
         _ => (None, u),
     };
-    let (cred, authority, tail) = split_authority(rest);
-    let tail = cut_query(tail);
-    let shown = match cred {
-        Some(_) => format!("***@{authority}{tail}"),
+    let a = split_authority(rest);
+    let tail = cut_query(a.tail);
+    let shown = if a.contested {
+        "***".to_owned()
+    } else if a.cred.is_some() {
+        format!("***@{}{}", a.host, tail)
+    } else {
         // Reassembled rather than returned as typed: the query has to go whether or not a credential
         // also sits in front of the host.
-        None => format!("{authority}{tail}"),
+        format!("{}{}", a.host, tail)
     };
     match scheme {
         Some(s) => format!("{s}://{shown}"),
@@ -549,7 +555,7 @@ fn cut_query(path: &str) -> &str {
     &path[..at]
 }
 
-/// The authority as the parsers this URL can reach see it, as `(credential, host-and-port, tail)`.
+/// The authority as the parsers this URL can reach see it.
 ///
 /// Two boundaries, because two different mistakes live in one character class. A credential runs to the
 /// last `@` in front of the first slash: an unescaped `?` inside a password —
@@ -559,19 +565,39 @@ fn cut_query(path: &str) -> &str {
 /// its query, and a split on the slash alone files the token under the host — which this module validates,
 /// builds a cache name from, and prints back when the check fails.
 ///
-/// A slashless address whose `@` sits behind a `?` is read as carrying credentials. That is the conservative
-/// half: refusing a list costs one re-typed URL, while accepting one a downloader splits differently costs
-/// a token in a command line, a log, and a file name.
-fn split_authority(rest: &str) -> (Option<&str>, &str, &str) {
+/// Those two rules answer opposite questions about `https://host?token=a@b`, which is why the answer carries
+/// the doubt instead of hiding it: an `@` behind a delimiter is a credential separator under one reading and
+/// a query character under the other, and the bytes it splits are the host in one and the token in the other.
+/// `contested` says the address has that shape, so the caller that rejects and the caller that prints
+/// disagree no more than the parsers do.
+struct Authority<'a> {
+    /// Whatever precedes the last `@` in front of the first slash, if there is one.
+    cred: Option<&'a str>,
+    /// What follows that `@` up to the first delimiter — the host whenever the reading is uncontested.
+    host: &'a str,
+    /// Everything from that delimiter on.
+    tail: &'a str,
+    /// Whether the credential's `@` sits behind a `?` or `#`, leaving the host on the unknown side of it.
+    contested: bool,
+}
+
+fn split_authority(rest: &str) -> Authority<'_> {
     let slash = rest.find('/').unwrap_or(rest.len());
-    let (cred, host_start) = match rest[..slash].rfind('@') {
+    let at = rest[..slash].rfind('@');
+    let contested = at.is_some_and(|i| rest[..i].contains(['?', '#']));
+    let (cred, host_start) = match at {
         Some(i) => (Some(&rest[..i]), i + 1),
         None => (None, 0),
     };
     let tail_start = rest[host_start..]
         .find(['/', '?', '#'])
         .map_or(rest.len(), |i| i + host_start);
-    (cred, &rest[host_start..tail_start], &rest[tail_start..])
+    Authority {
+        cred,
+        host: &rest[host_start..tail_start],
+        tail: &rest[tail_start..],
+        contested,
+    }
 }
 
 /// Whether a body opens with an adblock header rather than with JSON. `[Adblock Plus 2.0]` is the first
@@ -2502,11 +2528,12 @@ mod tests {
         }
         assert_eq!(
             redact("https://alice:secret?part@feeds.example.org/list.json"),
-            "https://***@feeds.example.org/list.json"
+            "https://***",
+            "a contested address printed the host a strict parser calls a token"
         );
         assert_eq!(
             shown_url("https://alice:secret?part@feeds.example.org/list.json"),
-            "https://***@feeds.example.org/list.json"
+            "https://***"
         );
         // A list that owns no cache because it was never accepted owns no name either, so the rejected
         // password cannot reach a file name through the stem.
@@ -2524,6 +2551,51 @@ mod tests {
         assert_eq!(
             shown_url("https://feeds.example.org/l.txt?sig=a@b"),
             "https://feeds.example.org/l.txt"
+        );
+    }
+
+    /// The mirror image of the case above. `https://host?token=alice@secret` puts its `@` where a query
+    /// keeps one, so the lenient read makes `secret` the host and the strict read makes `alice@secret` the
+    /// value of a token — and a rejection message is the one place this tool repeats an address it did not
+    /// accept. Neither side of the delimiter can be shown as a location, so an address whose credential
+    /// reading is contested shows only that a credential was there.
+    #[test]
+    fn a_contested_credential_prints_neither_side_of_the_address() {
+        for bad in [
+            "http://feeds.example.org?token=alice@secret",
+            "https://feeds.example.org?token=alice@secret",
+            "https://feeds.example.org#sig=alice@secret",
+            "feeds.example.org?token=alice@secret",
+        ] {
+            let shown = redact(bad);
+            for leak in ["alice", "secret", "token"] {
+                assert!(
+                    !shown.contains(leak),
+                    "{bad} printed as {shown}, with {leak}"
+                );
+            }
+            let why = en(|| https_origin(bad)).unwrap_err().to_string();
+            for leak in ["alice", "secret", "token"] {
+                assert!(!why.contains(leak), "{bad} rejected as {why}, with {leak}");
+            }
+            assert_eq!(
+                shown_url(bad),
+                shown,
+                "the report path redacted it differently"
+            );
+            assert_eq!(stem(bad), None, "a contested address owns a cache name");
+        }
+        // The cut is at the delimiter, not at the whole address: a query with no `@` in it still names the
+        // host it was fetched from, which is what a `status` row is for.
+        assert_eq!(
+            redact("https://feeds.example.org?token=abcdef"),
+            "https://feeds.example.org"
+        );
+        // And an `@` in front of every delimiter is still read as a credential with a host behind it, so the
+        // address a password lives in keeps the part an operator needs to recognise the subscription.
+        assert_eq!(
+            redact("https://tok:pw@feeds.example.org?x=y"),
+            "https://***@feeds.example.org"
         );
     }
 
