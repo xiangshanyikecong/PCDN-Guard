@@ -3833,6 +3833,18 @@ mod tests {
         for f in [&side, &live] {
             assert!(!is_debris(f), "{f:?} was read as a leftover");
         }
+        // The names above were written to the shape the producer documents; a slot that came *from* the
+        // producer is the one that proves the tracing keeps up with it. A change to the slot's spelling, on
+        // either side, has to fail here rather than leave token-bearing files out of a cleared cache.
+        for target in [&live, &side] {
+            let real = crate::win::stage_bytes(target, b"{}\n").unwrap();
+            let name = real.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(
+                is_debris(&real) && name_stem(&name).as_deref() == Some(stem),
+                "a slot staged for {target:?} was not traced: {name}"
+            );
+            std::fs::remove_file(&real).unwrap();
+        }
         // Names this layer must not take: no slot numbers under the mark, a target under them it never writes,
         // a digest where the readable half belongs, and the one side file that holds nothing.
         let foreign = [
