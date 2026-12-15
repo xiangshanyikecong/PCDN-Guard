@@ -1234,7 +1234,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// the pointer's path, that copy is the only thing saying which body the cache is living on. Both paths are
 /// asked once, and the answer that stops a refresh includes a place held by something that is not a file and a
 /// place that will not describe itself: either can be standing over a generation this run has no way to name,
-/// and no pointer write of this build lands on a directory anyway.
+/// and no pointer write of this build lands on a directory anyway. The copy it *can* read is kept from that read
+/// rather than fetched a second time when the retirement is decided — a second read is a second chance for the
+/// answer to come back `None`, and `None` for a copy that cannot be read is not the same fact as `None` for a
+/// copy that describes somebody else.
 fn publish(
     side: &Path,
     body: &Path,
@@ -1297,43 +1300,17 @@ fn publish(
         )));
     }
     let kept_at = kept_pointer(side);
-    // The copy is asked under the same rule as the primary. Where this run found no pointer at its path, the
-    // parked copy *is* the answer to which generation the feed was living on, and a copy that occupies that
-    // name without yielding its bytes leaves the question unanswered: `kept_for` hands back `None` for a copy
-    // that cannot be read exactly as it does for a copy that describes somebody else, and the second of those
-    // is a copy this refresh is free to retire. Deciding the retirement from `None` then lets a run of bytes
-    // identical to the live body write over it, and the failed pointer write below removes what it wrote —
-    // which is the same cache taken apart by the same refresh, one path further along.
-    if standing.is_none() {
-        if let Some(k) = kept_at.as_deref() {
-            // Asked the same way as the primary: one look at the path, and the answer used for the whole
-            // question. A path that will not describe itself leaves the copy's contents unknown, which is the
-            // state this guard refuses; a path held by something that is not a file is not unknown, it is
-            // simply not a copy this run can read, and with no standing pointer to insure this publication has
-            // nothing that depends on that name being free.
-            let kname = shown_name(k);
-            let blocked = match stand_at(k) {
-                Stand::Held => read_bounded(k, MAX_META_BYTES).err().map(|_| {
-                    t!(
-                        "{kname} 还在旁边却读不出来",
-                        "{kname} still stands beside the pointer's path and could not be read"
-                    )
-                }),
-                Stand::Unsettled => Some(t!(
-                    "{kname} 连状态都查不出来",
-                    "{kname} could not be looked at either"
-                )),
-                _ => None,
-            };
-            if let Some(why) = blocked {
-                return Err(anyhow::anyhow!(t!(
-                    "{why}，本次刷新没有动缓存",
-                    "{why}, so this refresh left the cache where it was"
-                )));
-            }
-        }
-    }
-    let copy = kept_for_reader(side, &meta.url);
+    // The copy is asked under the same rule as the primary, and it is asked *once*: where this run found no
+    // pointer at its path, the parked copy *is* the answer to which generation the feed was living on, so the
+    // bytes that answer are the ones this run has to act on. A guard that read them and threw them away left a
+    // second read behind it, and `kept_for` answers `None` for a copy it cannot read exactly as it does for a
+    // copy that describes somebody else — only the second is a copy this refresh is free to retire. Access
+    // denied between two reads therefore decided the retirement from `None`, which lets a run of bytes identical
+    // to the live body write over it, and the failed pointer write below removes what it wrote.
+    let copy = match (standing.as_ref(), kept_at.as_deref()) {
+        (None, Some(k)) => kept_for_publication(k, &meta.url)?,
+        _ => None,
+    };
     let prior = standing.clone().or_else(|| copy.clone());
     let kept = park_pointer(kept_at.as_deref(), standing.as_deref(), copy.as_deref())?;
     // The generation the standing pointer names, read out of the pointer rather than rebuilt from the URL:
@@ -1477,9 +1454,48 @@ fn park_pointer(
 /// host is full of pointers that were somebody's.
 fn kept_for(kept: &Path, url: &str) -> Option<Vec<u8>> {
     let raw = read_bounded(kept, MAX_META_BYTES).ok()?;
-    let meta: Meta = serde_json::from_slice(&raw).ok()?;
+    records_url(&raw, url).then_some(raw)
+}
+
+/// Whether these sidecar bytes record `url` as the subscription they were written for.
+fn records_url(raw: &[u8], url: &str) -> bool {
     let want = url.trim();
-    (!want.is_empty() && meta.url.trim() == want).then_some(raw)
+    !want.is_empty()
+        && serde_json::from_slice::<Meta>(raw)
+            .ok()
+            .is_some_and(|m| m.url.trim() == want)
+}
+
+/// The parked copy as a publication sees it: one look at the path, one read, and the bytes that answer are the
+/// bytes the run acts on.
+///
+/// [`kept_for_reader`] answers `Option`, because a reader that cannot reach the copy has nothing to do but say
+/// the feed is not cached. A publication has a stronger stake — those bytes are the only statement this run has
+/// about which generation the cache is living on — so a copy that occupies its name and will not yield them is
+/// returned as a refusal, and the copy this run *did* read is handed back rather than dropped on the floor to be
+/// fetched again later. A path that will not describe itself is refused for the same reason as an unreadable
+/// copy: it may be standing over the pointer-shaped answer this run would otherwise invent. A path held by
+/// something that is not a file is not a copy at all, and with no standing pointer to insure this publication has
+/// nothing that depends on that name being free.
+fn kept_for_publication(kept: &Path, url: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    let name = shown_name(kept);
+    let raw = match stand_at(kept) {
+        Stand::Vacant | Stand::Occupied => return Ok(None),
+        Stand::Unsettled => {
+            return Err(anyhow::anyhow!(t!(
+                "{name} 连状态都查不出来，本次刷新没有动缓存",
+                "{name} could not be looked at either, so this refresh left the cache where it was"
+            )))
+        }
+        Stand::Held => read_bounded(kept, MAX_META_BYTES).map_err(|_| {
+            anyhow::anyhow!(t!(
+                "{name} 还在旁边却读不出来，本次刷新没有动缓存",
+                "{name} still stands beside the pointer's path and could not be read, so this refresh left the \
+                 cache where it was"
+            ))
+        })?,
+    };
+    Ok(records_url(&raw, url).then_some(raw))
 }
 
 /// The generation the standing pointer already names is this very body, with these very bytes, on disk. It is
@@ -1770,12 +1786,13 @@ fn read_generation(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
 
 /// The copy a reader may treat as this feed's pointer, where nothing readable stands at the pointer's path.
 ///
-/// [`no_pointer_stands`] is the split a cleanup already uses, for the same reason: a file this pass could not
-/// open is a pointer that is still the authority over which generation is current, and answering it from a side
-/// copy would load a generation the standing pointer may already have retired. Only a path proven to hold no
-/// pointer asks the copy — and the copy still has to record this URL ([`kept_for`]), with the body it names
-/// read and verified from its own bytes by the caller, so nothing a stranger parked beside the cache decides
-/// what this machine enforces.
+/// [`no_pointer_stands`] is the two-way question a reader needs, for the reason [`stand_at`] gives for the
+/// four-way one a cleanup needs: a file this pass could not open is a pointer that is still the authority over
+/// which generation is current, and answering it from a side copy would load a generation the standing pointer
+/// may already have retired. Only a path proven to hold no pointer asks the copy — and the copy still has to
+/// record this URL ([`records_url`]), with the body it names read and verified from its own bytes by the caller,
+/// so nothing a stranger parked beside the cache decides what this machine enforces. A publication asks the same
+/// path through [`kept_for_publication`] instead, because it has to know which copy it read *from*.
 fn kept_for_reader(side: &Path, url: &str) -> Option<Vec<u8>> {
     if !no_pointer_stands(&side.metadata()) {
         return None;
@@ -5002,6 +5019,151 @@ mod tests {
             serde_json::to_vec_pretty(&meta).unwrap()
         );
         assert_eq!(std::fs::read(&body).unwrap(), live);
+        assert!(
+            !kept.exists(),
+            "a copy of another subscription outlived the publish that discarded it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The guard on the parked copy is not a probe to throw away: the bytes it reads are the only statement this
+    /// run has about which generation the cache is living on. Reading them twice meant the answer could come
+    /// back `None` between the two, and `None` for a copy that cannot be read is not the fact "no copy stands
+    /// here" — retiring on it writes over the live generation and removes it when the pointer then refuses.
+    #[test]
+    fn a_copy_read_for_the_guard_is_the_one_the_refresh_retires_on() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-copyreuse-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let live = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let digest = crate::win::sha256_hex(&live).unwrap();
+        let body = dir.join(format!("{}.{}.feed", stem, &digest[..16]));
+        std::fs::write(&body, &live).unwrap();
+        std::fs::write(
+            &kept,
+            serde_json::to_vec_pretty(&Meta {
+                url: url.to_owned(),
+                sha256: digest.clone(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!side.exists());
+        let meta = Meta {
+            url: url.to_owned(),
+            sha256: digest,
+            ..Default::default()
+        };
+        // A refresh of unchanged content whose pointer write is refused: the copy is the only thing naming the
+        // body this run must not touch, and the write log shows whether it was consulted.
+        let side_name = side.file_name().unwrap().to_string_lossy().into_owned();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let err = en(|| {
+            publish(&side, &body, &live, &meta, &|p, _| {
+                asked
+                    .borrow_mut()
+                    .push(p.file_name().unwrap().to_string_lossy().into_owned());
+                if p == side {
+                    Err(anyhow::anyhow!("the pointer path is held elsewhere"))
+                } else {
+                    Ok(())
+                }
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("held elsewhere"), "{err}");
+        let bodies: Vec<String> = asked
+            .borrow()
+            .iter()
+            .filter(|n| n.as_str() != side_name)
+            .cloned()
+            .collect();
+        assert!(
+            bodies.is_empty(),
+            "a refresh that read its copy still rewrote a body: {asked:?}"
+        );
+        assert_eq!(
+            std::fs::read(&body).unwrap(),
+            live,
+            "the refused pointer write took the generation the copy names with it"
+        );
+        assert!(
+            kept.exists(),
+            "the copy that answered for this run was cleared without a pointer to replace"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every state of the one read a publication takes of its parked copy, on the paths themselves: an absent
+    /// copy answers `None`, a copy that describes another subscription answers `None` and is discarded by the
+    /// run that publishes, an unreadable copy and a path that will not describe itself are refusals, and a place
+    /// held by something that is not a file is simply not a copy. No case reads the path twice, so none of them
+    /// can disagree with itself.
+    #[test]
+    fn the_parked_copy_answers_a_publication_in_one_read() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-copyonce-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let url = "https://pub.example/list.json?token=secret";
+        let bytes = serde_json::to_vec_pretty(&Meta {
+            url: url.to_owned(),
+            sha256: "a".repeat(64),
+            ..Default::default()
+        })
+        .unwrap();
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        // Nothing stands at the copy's path.
+        assert_eq!(en(|| kept_for_publication(&kept, url)).unwrap(), None);
+        // A copy of this subscription answers with the very bytes on disk.
+        std::fs::write(&kept, &bytes).unwrap();
+        assert_eq!(
+            en(|| kept_for_publication(&kept, url)).unwrap().as_deref(),
+            Some(bytes.as_slice())
+        );
+        // A copy of somebody else is not this feed's pointer.
+        assert_eq!(
+            en(|| kept_for_publication(&kept, "https://other.example/list.json")).unwrap(),
+            None
+        );
+        // Too big to buffer is too big to act on.
+        std::fs::write(&kept, vec![b'w'; MAX_META_BYTES as usize + 1]).unwrap();
+        let msg = en(|| kept_for_publication(&kept, url))
+            .expect_err("an unreadable copy answered a publication")
+            .to_string();
+        assert!(
+            msg.contains("still stands beside the pointer's path"),
+            "{msg}"
+        );
+        assert!(
+            !msg.contains("secret"),
+            "the refusal printed the token: {msg}"
+        );
+        assert!(
+            !msg.contains("feed.meta.json"),
+            "the refusal printed the cache filename: {msg}"
+        );
+        // A place held by something that is not a file is not a copy, and not a refusal either.
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::create_dir(&kept).unwrap();
+        assert_eq!(en(|| kept_for_publication(&kept, url)).unwrap(), None);
+        // A path that will not describe itself is the state a run may not answer for.
+        let blind = dir.join(format!("x\0y{POINTER_MARK}{KEPT_MARK}"));
+        assert!(
+            matches!(blind.metadata(), Err(ref e) if e.kind() != std::io::ErrorKind::NotFound),
+            "the shape this test needs is a probe the filesystem refused, and this one was answered"
+        );
+        let msg = en(|| kept_for_publication(&blind, url))
+            .expect_err("a refused probe answered a publication")
+            .to_string();
+        assert!(msg.contains("could not be looked at"), "{msg}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
