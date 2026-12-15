@@ -4549,6 +4549,55 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// The failure receipt `pcdn-guard feed` prints asks [`load`], not [`read_meta`], whether the cache still
+    /// reads — and the two differ on exactly the state that makes the difference worth a test: a pointer that
+    /// parses with no loadable generation behind it. Reporting that as a cache that reads tells an operator a
+    /// restart has rules when it has a sidecar.
+    #[test]
+    fn a_pointer_that_parses_with_no_loadable_body_behind_it_is_not_a_cache_that_reads() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-bodygone-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://body.example/list.json";
+        let stem = stem(url).unwrap();
+        let side = dir.join(format!("{stem}{POINTER_MARK}"));
+        let body = br#"{"domains":["body.example"]}"#.to_vec();
+        let meta = Meta {
+            url: url.to_owned(),
+            sha256: crate::win::sha256_hex(&body).unwrap(),
+            ..Default::default()
+        };
+        let gen = dir.join(format!("{}.{}.feed", stem, &meta.sha256[..16]));
+        let write = |p: &Path, b: &[u8]| std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"));
+        en(|| publish(&side, &gen, &body, &meta, &write)).unwrap();
+        assert!(
+            meta_at(&side, url).is_some(),
+            "the sidecar this run published does not answer"
+        );
+        en(|| load_at(&side, url))
+            .expect("a published generation with its body on disk refused to load");
+        // The body leaves and the pointer does not notice: only the loader asks the bytes it is going to
+        // enforce anything about.
+        std::fs::remove_file(&gen).unwrap();
+        assert!(
+            meta_at(&side, url).is_some(),
+            "the sidecar stopped answering when the file it names did"
+        );
+        let e = en(|| load_at(&side, url)).unwrap_err();
+        assert!(e.to_string().contains("body is unreadable"), "{e}");
+        // An edited body is the same refusal with the file present: the recorded digest is the only thing
+        // telling a fetched generation from a hand-picked one, and a receipt that stops at the sidecar cannot
+        // see the difference.
+        std::fs::write(&gen, br#"{"domains":["someone-elses.example"]}"#).unwrap();
+        let e = en(|| load_at(&side, url)).unwrap_err();
+        assert!(e.to_string().contains("digest"), "{e}");
+        assert!(
+            meta_at(&side, url).is_some(),
+            "the sidecar answered differently once its body was edited"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The one listing failure no error announces: an entry that reads perfectly well and has a name this build
     /// cannot spell. A lossy conversion smooths it into a name that traces to no group, which is the listing a
     /// cleanup goes ahead with — so both listings ask for a name before they ask anything else of an entry, and

@@ -2627,8 +2627,10 @@ fn feed_cmd(
                     // The only claim this line can make is the one the disk supports. A refresh that lost its
                     // pointer may still have a generation readable beside it, and a cache with neither leaves
                     // nothing to load; asserting either answer without asking is how a failure receipt ends up
-                    // contradicting `feed --show` on the same machine.
-                    let holds = rules::feed::read_meta(u).is_some();
+                    // contradicting `feed --show` on the same machine. Asked through `load`, not through the
+                    // sidecar: a pointer that parses while its body is gone or no longer matches its digest is
+                    // a cache that does not read, and this line is a claim about what a restart can enforce.
+                    let holds = rules::feed::load(u).is_ok();
                     println!(
                         "{}",
                         if holds {
