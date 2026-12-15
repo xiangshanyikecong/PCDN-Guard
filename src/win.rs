@@ -932,6 +932,19 @@ impl ReadHold {
         let h = open_with(path, GENERIC_READ, FILE_SHARE_READ)?;
         Ok(ReadHold(h))
     }
+
+    /// `GENERIC_READ` with an empty share mask: the file is there, the directory lists it and
+    /// `metadata` describes it, and nobody else can open it at all.
+    ///
+    /// The shape a cache read has to survive. A sidecar held this way is a file whose content the
+    /// cleanup cannot ask about, which is a different problem from a sidecar that is missing — and
+    /// answering the missing-file question for it orders the group against its live generation.
+    pub(crate) fn exclusive(path: &std::path::Path) -> std::io::Result<ReadHold> {
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_MODE;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let h = open_with(path, GENERIC_READ, FILE_SHARE_MODE(0))?;
+        Ok(ReadHold(h))
+    }
 }
 
 #[cfg(test)]
