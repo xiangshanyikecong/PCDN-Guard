@@ -1977,6 +1977,20 @@ fn deletion_order(files: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
     Ok(bodies.into_iter().chain(live).chain(side).collect())
 }
 
+/// Whether the answer to "what stands at this path" is that no pointer does.
+///
+/// Split out of [`pointed_in_group`] because the two refusals a cleanup meets look identical from the read
+/// that failed and mean opposite things: a path with nothing at it has no generation to hold back, and a
+/// path whose attributes were denied has one it cannot name. Absence therefore has to be the answer the
+/// filesystem gave — its own `NotFound`, or something at the path that is not a file — rather than the
+/// default when a question went unanswered.
+fn no_pointer_stands(probe: &Result<std::fs::Metadata, std::io::Error>) -> bool {
+    match probe {
+        Ok(m) => !m.is_file(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The body a sidecar names, rebuilt from the sidecar's own path instead of from a URL.
 ///
 /// [`pointed_body`] works out the readable half of the name from the subscription, which is the right source
@@ -1986,9 +2000,10 @@ fn deletion_order(files: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
 /// `Ok(None)` is the answer for a sidecar that names nothing this pass has to protect: no file at that path, a
 /// file this build cannot parse, or a recorded digest that is not a digest. A file that is there and cannot be
 /// *opened* is not that answer — an external handle can deny reading while the body beside it stays deletable,
-/// and the feed lock holds only its own sentinel. Ordering a group on the assumption that its sidecar names
-/// nothing would then delete the live generation first, so the failure is returned for the caller to report as
-/// a group left where it is.
+/// and the feed lock holds only its own sentinel. Neither is a path whose attributes were denied: the listing
+/// named it, and a probe that was refused says nothing about the generation it protects. Ordering a group on
+/// the assumption that its sidecar names nothing would then delete the live generation first, so either
+/// failure is returned for the caller to report as a group left where it is.
 fn pointed_in_group(side: &Path) -> anyhow::Result<Option<PathBuf>> {
     let Some(stem) = pointer_stem(side) else {
         return Ok(None);
@@ -1996,17 +2011,24 @@ fn pointed_in_group(side: &Path) -> anyhow::Result<Option<PathBuf>> {
     let raw = match read_bounded(side, MAX_META_BYTES) {
         Ok(r) => r,
         Err(_) => {
-            return match side.metadata() {
-                Ok(m) if m.is_file() => {
-                    let name = shown_name(side);
-                    Err(anyhow::anyhow!(t!(
-                        "{name} 读不出来，这一组一条都没删",
-                        "{name} could not be read, so nothing in that group was dropped"
-                    )))
-                }
-                // Gone, or never a file: there is no sidecar here whose generation this pass could protect.
-                _ => Ok(None),
+            let probe = side.metadata();
+            if no_pointer_stands(&probe) {
+                return Ok(None);
+            }
+            let name = shown_name(side);
+            // Two refusals, one for each half of what is unknown: the file is there and its bytes are not
+            // reachable, or the path cannot even be described. Neither is evidence of an empty group.
+            let why = match probe {
+                Ok(_) => t!(
+                    "{name} 读不出来，这一组一条都没删",
+                    "{name} could not be read, so nothing in that group was dropped"
+                ),
+                Err(_) => t!(
+                    "{name} 连状态都查不出来，这一组一条都没删",
+                    "{name} could not be looked at either, so nothing in that group was dropped"
+                ),
             };
+            return Err(anyhow::anyhow!(why));
         }
     };
     Ok(named_body(stem, side, &raw))
@@ -3573,6 +3595,74 @@ mod tests {
         let (gone, left) = en(|| drop_group(&files));
         assert!(left.is_empty(), "{left:?}");
         assert_eq!(gone.len(), 2, "{gone:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The probe that follows a refused sidecar read answers for the path, not for the group. Absence and a
+    /// denied attribute query arrive as one failed call and mean opposite things — one leaves no generation to
+    /// hold back, the other leaves a live body a plan built on "names nothing" deletes first — so the split is
+    /// asserted on every answer the filesystem can give. ERROR_ACCESS_DENIED is the OS's own code for the one
+    /// shape no handle in this process arranges for a file inside a listable directory: an exclusive hold on
+    /// the sidecar still lets `metadata` describe it, which is the case the test above covers.
+    #[test]
+    fn only_the_filesystems_own_absence_clears_a_group() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-probe-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        std::fs::write(
+            &side,
+            br#"{"sha256":"00112233aabbccddeeff00112233aabbccddeeff00112233aabbccddeeff0011"}"#,
+        )
+        .unwrap();
+        assert!(
+            !no_pointer_stands(&std::fs::metadata(&side)),
+            "a pointer the listing named and the read refused was planned as a group with no pointer"
+        );
+        let missing = std::fs::metadata(dir.join(format!("{stem}-9999999999.feed.meta.json")))
+            .expect_err("nothing was written there");
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound, "{missing}");
+        assert!(no_pointer_stands(&Err(missing)));
+        let folder = std::fs::metadata(&dir);
+        assert!(folder.as_ref().is_ok_and(|m| !m.is_file()));
+        assert!(
+            no_pointer_stands(&folder),
+            "something that is not a pointer was treated as one"
+        );
+        let denied = std::io::Error::from_raw_os_error(5);
+        assert_eq!(
+            denied.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{denied}"
+        );
+        assert!(
+            !no_pointer_stands(&Err(denied)),
+            "a refused probe was taken for an absent sidecar"
+        );
+        // The two shapes a directory does yield, through the plan that consumes them.
+        let live = dir.join(format!("{stem}.00112233aabbccdd.feed"));
+        std::fs::write(&live, b"[]").unwrap();
+        let (bodies, planned_live, planned_side) =
+            en(|| removal_plan(&[live.clone(), side.clone()])).unwrap();
+        assert!(
+            bodies.is_empty(),
+            "the pointed body was planned as retired: {bodies:?}"
+        );
+        assert_eq!(planned_live.as_deref(), Some(live.as_path()));
+        assert_eq!(planned_side.as_deref(), Some(side.as_path()));
+        std::fs::remove_file(&side).unwrap();
+        let (bodies, planned_live, planned_side) =
+            en(|| removal_plan(std::slice::from_ref(&live))).unwrap();
+        assert_eq!(
+            bodies,
+            vec![live.clone()],
+            "a group with no pointer planned nothing"
+        );
+        assert!(
+            planned_live.is_none() && planned_side.is_none(),
+            "{planned_live:?} {planned_side:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
