@@ -1198,8 +1198,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 /// the failure the previous ordering had (a body replaced with no metadata to describe it) has no room to
 /// happen here. Where the move did take the sidecar out and the write back was refused too, the pointer this
 /// run read stays on disk beside the group under [`KEPT_MARK`], which is the only copy of it that outlives the
-/// process: [`keep_pointer`] puts it there before any path is risked, the next publication reads it back as the
-/// standing generation, and a cleanup of the group takes it with everything else.
+/// process: [`park_pointer`] puts it there before any path is risked, the next publication reads it back as the
+/// standing generation, [`load`] reads it when nothing stands at the pointer's path, and a cleanup of the group
+/// takes it with everything else. A pointer that has to be parked and cannot be stops the refresh before it
+/// starts, rather than after it has taken the cache apart.
 fn publish(
     side: &Path,
     body: &Path,
@@ -1218,10 +1220,15 @@ fn publish(
     // next. A run whose move was refused at the path reported exactly that and then ended, so without the copy
     // this run has no idea which generation the feed was living on — and the retirement below is decided from
     // these bytes.
-    let prior = read_bounded(side, MAX_META_BYTES)
-        .ok()
-        .or_else(|| kept_pointer(side).and_then(|k| kept_for(&k, &meta.url)));
-    let kept = keep_pointer(side, prior.as_deref());
+    //
+    // The copy goes on disk before either path is touched, and a copy that cannot be written ends the refresh
+    // there: the move it insures against takes the pointer out of the namespace before it puts the replacement
+    // in, so starting it without somewhere to fall back to is a run that can only fail by emptying the cache.
+    let standing = read_bounded(side, MAX_META_BYTES).ok();
+    let kept_at = kept_pointer(side);
+    let copy = kept_at.as_deref().and_then(|k| kept_for(k, &meta.url));
+    let prior = standing.clone().or_else(|| copy.clone());
+    let kept = park_pointer(kept_at.as_deref(), standing.as_deref(), copy.as_deref())?;
     // The generation the standing pointer names, read out of the pointer rather than rebuilt from the URL:
     // the group on disk may carry a readable half this build no longer writes, and the file it names is
     // beside this sidecar whatever its stem says.
@@ -1294,24 +1301,53 @@ fn kept_pointer(side: &Path) -> Option<PathBuf> {
     Some(side.with_file_name(format!("{name}{KEPT_MARK}")))
 }
 
-/// Park the standing pointer beside itself, before anything at its path is put at risk.
+/// Park the standing pointer beside itself, before anything at its path is put at risk, and hand back where the
+/// copy stands.
 ///
 /// The bytes are already in hand, so the copy costs one small write; what it buys is the run that cannot use
 /// the in-memory version. [`crate::win::replace_atomic`] can fail with the target out of the namespace and the
 /// rename back refused too, and the restore offered afterwards is the same writer the failure just refused —
 /// the condition is usually still holding. A copy under its own name, written before any of that, is a pointer
-/// the next publication can read back. A refresh is not failed by the copy failing: the cache is the thing the
-/// operator asked about, and a refusal there is already reported by the write it stands in for. Where this run
-/// found no pointer to lose, an earlier run's copy goes with it — a kept pointer outliving the generation it
-/// describes is the second answer this layer keeps trying not to write.
-fn keep_pointer(side: &Path, prior: Option<&[u8]>) -> Option<PathBuf> {
-    let kept = kept_pointer(side)?;
-    let Some(raw) = prior else {
-        let _ = std::fs::remove_file(&kept);
-        return None;
+/// the next publication can read back, and the next [`load`] can read too. Where the copy an earlier run left
+/// is what this run is standing on, those bytes are on disk already; re-writing them buys nothing but a new way
+/// to fail.
+///
+/// A pointer that has to be saved and cannot be ends the publication here rather than at the path. The write
+/// this copy insures against removes its target before it moves the replacement in, and starting it without the
+/// copy is a refresh that can only fail one way; the refusal costs little, because the copy is a small
+/// create-and-write in the directory the staged replacement has to create a file in anyway. Where this run found
+/// no pointer to lose, an earlier run's copy goes with it — a kept pointer outliving the generation it describes
+/// is the second answer this layer keeps trying not to write.
+fn park_pointer(
+    kept: Option<&Path>,
+    standing: Option<&[u8]>,
+    copy: Option<&[u8]>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(_raw) = standing.or(copy) else {
+        if let Some(k) = kept {
+            let _ = std::fs::remove_file(k);
+        }
+        return Ok(None);
     };
-    std::fs::write(&kept, raw).ok()?;
-    Some(kept)
+    let Some(k) = kept.map(|k| k.to_path_buf()) else {
+        return Err(anyhow::anyhow!(t!(
+            "上一份指针的名字留不出副本，本次刷新没有动缓存",
+            "the pointer this feed is living on has a name this build cannot park a copy beside, so this \
+             refresh left the cache where it was"
+        )));
+    };
+    if let Some(raw) = standing {
+        std::fs::write(&k, raw).map_err(|e| {
+            // A copy that was opened and not filled parses as nothing, which is worse than no copy at all.
+            let _ = std::fs::remove_file(&k);
+            anyhow::anyhow!(t!(
+                "上一份指针没能留档，本次刷新没有动缓存：{e}",
+                "the pointer this feed is living on could not be parked beside its path, so this refresh left \
+                 the cache where it was: {e}"
+            ))
+        })?;
+    }
+    Ok(Some(k))
 }
 
 /// A kept copy this feed may still treat as its pointer: small enough to read, readable, parseable, and
@@ -1571,13 +1607,22 @@ fn attempt(side: &Path, url: &str) -> Pass {
 }
 
 /// Pointer, body, verification, policy — the reads a generation is held for.
+///
+/// The pointer is the first answer and the copy beside it is the second, for the state a refused publication
+/// leaves: a run whose move took the sidecar out and could not put it back ends with the copy and the generation
+/// it names on disk and nothing at the pointer's path. A restart with no network has to reach that generation or
+/// report a subscription whose list is still filed under it.
 fn read_generation(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
-    let sidecar = read_bounded(side, MAX_META_BYTES).map_err(|_| {
+    let unreadable = || {
         anyhow::anyhow!(t!(
             "订阅缓存读不到（先跑一次 `pcdn-guard feed`）",
             "the feed cache is unreadable (run `pcdn-guard feed` once first)"
         ))
-    })?;
+    };
+    let sidecar = match read_bounded(side, MAX_META_BYTES) {
+        Ok(raw) => raw,
+        Err(_) => kept_for_reader(side, url).ok_or_else(unreadable)?,
+    };
     let meta: Meta = serde_json::from_slice(&sidecar)?;
     let body = pointed_body(url, &meta)?;
     let raw = read_bounded(&body, MAX_BYTES).map_err(|_| {
@@ -1592,6 +1637,21 @@ fn read_generation(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
     // a cache written before a cap tightened cannot keep rows this build would refuse.
     adopt(&mut parsed, url)?;
     Ok((meta, parsed))
+}
+
+/// The copy a reader may treat as this feed's pointer, where nothing readable stands at the pointer's path.
+///
+/// [`no_pointer_stands`] is the split a cleanup already uses, for the same reason: a file this pass could not
+/// open is a pointer that is still the authority over which generation is current, and answering it from a side
+/// copy would load a generation the standing pointer may already have retired. Only a path proven to hold no
+/// pointer asks the copy — and the copy still has to record this URL ([`kept_for`]), with the body it names
+/// read and verified from its own bytes by the caller, so nothing a stranger parked beside the cache decides
+/// what this machine enforces.
+fn kept_for_reader(side: &Path, url: &str) -> Option<Vec<u8>> {
+    if !no_pointer_stands(&side.metadata()) {
+        return None;
+    }
+    kept_pointer(side).and_then(|k| kept_for(&k, url))
 }
 
 /// Load every subscribed feed for a run.
@@ -1762,13 +1822,17 @@ fn group_paths(url: &str, side: &Path) -> (Vec<PathBuf>, Vec<String>) {
                 continue;
             }
         };
-        if !is_pointer(&p) || p == side {
-            continue;
-        }
+        // Named before anything else is asked of it. `is_pointer` answers through a lossy conversion, so an
+        // entry this pass cannot spell looks like a file that is not a pointer — and an unspellable legacy
+        // pointer, which is the one entry this loop exists to find, is exactly that. A candidate this pass
+        // cannot read is counted, not skipped.
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             blind += 1;
             continue;
         };
+        if !name.ends_with(POINTER_MARK) || p == side {
+            continue;
+        }
         let listed =
             name_stem(name).and_then(|s| s.rsplit('-').next().map(|t| t.to_ascii_lowercase()));
         if listed.as_deref() != Some(tail.as_str()) {
@@ -2129,6 +2193,10 @@ fn is_stage(p: &Path) -> bool {
 }
 
 /// Whether a file is the copy a publish kept of the pointer it was about to replace.
+///
+/// Tracing a copy to its group is [`name_stem`]'s job and it is stricter: only a copy parked beside a pointer
+/// name counts, because that is the one name [`park_pointer`] writes. This predicate only has to keep the
+/// residue out of the *pair*, which is the job [`is_pointer`] does.
 fn is_kept(p: &Path) -> bool {
     spelled_end(p, KEPT_MARK)
 }
@@ -2377,20 +2445,24 @@ fn generation_stem(name: &str) -> Option<String> {
 /// sweep deletes what it can name the owner of. Tracing them matters: a slot staged for a sidecar holds the
 /// serialized metadata, which is the subscription URL with its query token in it.
 fn debris_stem(name: &str) -> Option<String> {
-    let head = match name.strip_suffix(STAGE_MARK) {
-        Some(n) => {
-            let (a, seq) = n.rsplit_once('.')?;
-            if !is_number(seq) {
-                return None;
-            }
-            let (target, pid) = a.rsplit_once('.')?;
-            if !is_number(pid) {
-                return None;
-            }
-            target
+    if let Some(n) = name.strip_suffix(STAGE_MARK) {
+        let (a, seq) = n.rsplit_once('.')?;
+        if !is_number(seq) {
+            return None;
         }
-        None => name.strip_suffix(KEPT_MARK)?,
-    };
+        let (target, pid) = a.rsplit_once('.')?;
+        if !is_number(pid) {
+            return None;
+        }
+        return generation_stem(target);
+    }
+    let head = name.strip_suffix(KEPT_MARK)?;
+    // A slot is staged for whichever file a write was replacing, so either half of a generation can be its
+    // target. A kept copy cannot: [`keep_pointer`] parks one name only, the pointer's, and a `.prev` over a
+    // body is a file this layer never wrote and has no claim on.
+    if !head.ends_with(POINTER_MARK) {
+        return None;
+    }
     generation_stem(head)
 }
 
@@ -2419,11 +2491,10 @@ fn group_in(dir: &Path, stem: &str) -> Option<Vec<PathBuf>> {
         if p == side {
             continue;
         }
-        let owned = p
-            .file_name()
-            .map(|n| name_stem(&n.to_string_lossy()).as_deref() == Some(stem))
-            .unwrap_or(false);
-        if owned {
+        // Lossy conversion would answer "not part of this group" for a name this build cannot spell, and the
+        // listing would come back complete while a member of the group went unlisted and un-deleted.
+        let name = p.file_name().and_then(|n| n.to_str())?;
+        if name_stem(name).as_deref() == Some(stem) {
             out.push(p);
         }
     }
@@ -2473,7 +2544,19 @@ fn listing(dir: &Path) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<String>) {
     let mut notes = Vec::new();
     for entry in rd {
         match entry {
-            Ok(e) => files.push(e.path()),
+            Ok(e) => {
+                let p = e.path();
+                // A name this build cannot spell traces to no group, so the sweep leaves it. Saying so is the
+                // difference between a directory cleared and a directory this pass read part of.
+                if p.file_name().and_then(|n| n.to_str()).is_none() {
+                    notes.push(t!(
+                        "订阅缓存里有一项的名字读不出来，它既没被删除也没被归属",
+                        "a feed cache entry has a name this build cannot read, so it was neither dropped nor \
+                         grouped"
+                    ));
+                }
+                files.push(p);
+            }
             Err(e) => notes.push(t!(
                 "订阅缓存里有一项列不出来，它既没被删除也没被报告：{e}",
                 "a feed cache entry could not be listed, so it was neither dropped nor reported: {e}"
@@ -3846,12 +3929,18 @@ mod tests {
             std::fs::remove_file(&real).unwrap();
         }
         // Names this layer must not take: no slot numbers under the mark, a target under them it never writes,
-        // a digest where the readable half belongs, and the one side file that holds nothing.
+        // a copy parked beside the half it never copies, the one side file that holds nothing, and a slot whose
+        // target is somebody else's file.
         let foreign = [
             format!("{stem}.pcdn-guard.new"),
             "notes.txt.1.2.pcdn-guard.new".to_owned(),
             format!("{stem}.00112233aabbccdd.pcdn-guard.prev"),
+            // The body's own name with the copy's mark on the end of it: [`park_pointer`] writes this mark
+            // beside one name only, the pointer's, so a file spelled like this one was not written here — and
+            // a sweep that traced it would delete a stranger's backup along with the cache.
+            format!("{stem}.00112233aabbccdd.feed.pcdn-guard.prev"),
             format!("{stem}.feed.meta.json.pcdn-guard.lock"),
+            "notes.1.2.feed.pcdn-guard.new".to_owned(),
         ];
         for n in &foreign {
             let p = dir.join(n);
@@ -4096,6 +4185,273 @@ mod tests {
             );
             assert!(!kept.exists(), "{err} left a stale copy standing");
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The copy is what makes a refused publication survivable, so a publication that cannot make one has no
+    /// business starting: the move it stands in for removes the pointer before it moves the replacement in, and
+    /// the restore offered afterwards is the same writer the failure just refused. A run that begins with
+    /// nowhere to fall back to is a run that can only fail by emptying the cache it already had.
+    #[test]
+    fn a_pointer_that_cannot_be_copied_stops_the_refresh_before_it_starts() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-park-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let gen = |bytes: &[u8]| {
+            dir.join(format!(
+                "{}.{}.feed",
+                stem,
+                &crate::win::sha256_hex(bytes).unwrap()[..16]
+            ))
+        };
+        let meta_of = |bytes: &[u8]| Meta {
+            url: url.to_owned(),
+            sha256: crate::win::sha256_hex(bytes).unwrap(),
+            ..Default::default()
+        };
+        let json_of = |bytes: &[u8]| serde_json::to_vec_pretty(&meta_of(bytes)).unwrap();
+        let old = b"[\"https://old.example\"]".to_vec();
+        let new = b"[\"https://new.example\"]".to_vec();
+        std::fs::write(gen(&old), &old).unwrap();
+        std::fs::write(&side, json_of(&old)).unwrap();
+        let standing = std::fs::read(&side).unwrap();
+        // The shape of a copy that will not be written: something else owns the name.
+        std::fs::create_dir(&kept).unwrap();
+        let err = en(|| {
+            publish(&side, &gen(&new), &new, &meta_of(&new), &|p, b| {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                panic!(
+                    "a refresh with no parked pointer wrote {n} ({} bytes)",
+                    b.len()
+                );
+            })
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("could not be parked"), "{err}");
+        assert!(
+            !err.contains("secret"),
+            "the refusal for a lost pointer printed its token: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            standing,
+            "a refresh that never started moved the pointer"
+        );
+        assert!(
+            gen(&old).exists(),
+            "a refresh that never started retired the live generation"
+        );
+        assert!(
+            !gen(&new).exists(),
+            "a refresh that never started published a body"
+        );
+        assert!(
+            kept.is_dir(),
+            "a refused copy cleared the name it could not write"
+        );
+        // The same run with the name free writes the copy and goes on to publish.
+        std::fs::remove_dir(&kept).unwrap();
+        en(|| {
+            publish(&side, &gen(&new), &new, &meta_of(&new), &|p, b| {
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&side).unwrap(), json_of(&new));
+        assert!(
+            !kept.exists(),
+            "a pointer that moved in kept a second answer beside it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two failed publications leave the generation on disk, its pointer in the copy beside the path, and
+    /// nothing at the path. [`publish`] reads that copy back on the next refresh, but a restart with no network
+    /// cannot wait for one: without the same answer the guard comes up reporting a subscription whose list is
+    /// still filed under it.
+    #[test]
+    fn a_cache_left_by_two_failed_publications_still_answers_a_reader() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-offload-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let gen = |bytes: &[u8]| {
+            dir.join(format!(
+                "{}.{}.feed",
+                stem,
+                &crate::win::sha256_hex(bytes).unwrap()[..16]
+            ))
+        };
+        let meta_of = |bytes: &[u8]| Meta {
+            url: url.to_owned(),
+            sha256: crate::win::sha256_hex(bytes).unwrap(),
+            ..Default::default()
+        };
+        let json_of = |bytes: &[u8]| serde_json::to_vec_pretty(&meta_of(bytes)).unwrap();
+        let old = br#"{"domains":["old.example.com"]}"#.to_vec();
+        let new = br#"{"domains":["new.example.com"]}"#.to_vec();
+        std::fs::write(gen(&old), &old).unwrap();
+        std::fs::write(&side, json_of(&old)).unwrap();
+        let standing = std::fs::read(&side).unwrap();
+        // The state is produced rather than described: a move that took the pointer out and a restore refused
+        // by the same condition, which is what leaves the copy as the only pointer-shaped answer.
+        en(|| {
+            publish(&side, &gen(&new), &new, &meta_of(&new), &|p, b| {
+                if p == side {
+                    let _ = std::fs::remove_file(p);
+                    return Err(anyhow::anyhow!("the move refused"));
+                }
+                std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .unwrap_err();
+        assert!(!side.exists(), "the seam left a pointer behind");
+        let raw = kept_for_reader(&side, url)
+            .expect("a cache with its generation on disk answered a reader with nothing");
+        assert_eq!(
+            raw, standing,
+            "the copy is not the pointer it was copied from"
+        );
+        // Which is a generation the rest of the load accepts on its own terms: the digest is recomputed from
+        // the bytes on disk, so a copy naming a retired or an edited body loads as a failure, not as rules.
+        let m: Meta = serde_json::from_slice(&raw).unwrap();
+        let on = std::fs::read(gen(&old)).unwrap();
+        en(|| verify(&on, &m)).unwrap();
+        let parsed = en(|| parse(&on)).unwrap();
+        assert!(
+            parsed
+                .rows
+                .iter()
+                .any(|r| r.domains.iter().any(|d| d == "old.example.com")),
+            "the copy named a generation that parses to nothing: {:?}",
+            parsed.rows
+        );
+        // A copy this feed cannot vouch for is no answer, and neither is the absence of one.
+        for gone in [
+            Vec::new(),
+            serde_json::to_vec(&Meta {
+                url: "https://other.example/list.json".to_owned(),
+                sha256: "ff".repeat(64),
+                ..Default::default()
+            })
+            .unwrap(),
+            b"not json at all".to_vec(),
+        ] {
+            if gone.is_empty() {
+                std::fs::remove_file(&kept).unwrap();
+            } else {
+                std::fs::write(&kept, &gone).unwrap();
+            }
+            assert_eq!(
+                kept_for_reader(&side, url),
+                None,
+                "a reader fell back to a copy this feed cannot claim"
+            );
+        }
+        // A pointer that stands and cannot be read is still the authority: the copy beside it describes a
+        // generation the standing pointer may already have retired, so the reader is told the cache is
+        // unreadable rather than handed a stale list.
+        std::fs::write(&kept, &standing).unwrap();
+        std::fs::write(&side, vec![b'x'; MAX_META_BYTES as usize + 1]).unwrap();
+        assert_eq!(
+            kept_for_reader(&side, url),
+            None,
+            "a pointer this pass could not read was answered from its copy"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The one listing failure no error announces: an entry that reads perfectly well and has a name this build
+    /// cannot spell. A lossy conversion smooths it into a name that traces to no group, which is the listing a
+    /// cleanup goes ahead with — so both listings ask for a name before they ask anything else of an entry, and
+    /// a group whose listing had to skip one is left where it is.
+    #[test]
+    fn an_entry_this_build_cannot_name_is_an_incomplete_listing() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-unname-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let url = "https://pub.example/list.json?token=secret";
+        let tail = crate::win::sha256_hex(url.as_bytes())
+            .unwrap()
+            .chars()
+            .take(10)
+            .collect::<String>();
+        let stem = format!("pub.example-list.json-{tail}");
+        let side = dir.join(format!("{stem}{POINTER_MARK}"));
+        std::fs::write(&side, br#"{"url":"https://pub.example/list.json"}"#).unwrap();
+        // A legacy pointer with a lone surrogate inside its readable half: `to_str` refuses it, and NTFS keeps
+        // it as its own file beside the one this build can name.
+        let mut wide: Vec<u16> = "host-9f8e7d6c5b".encode_utf16().collect();
+        wide.push(0xDC00);
+        wide.extend(POINTER_MARK.encode_utf16());
+        let odd = std::ffi::OsString::from_wide(&wide);
+        let odd_path = dir.join(&odd);
+        std::fs::write(
+            &odd_path,
+            br#"{"url":"https://pub.example/list.json","sha256":"abcd"}"#,
+        )
+        .unwrap();
+        assert!(
+            odd_path.file_name().and_then(|n| n.to_str()).is_none(),
+            "the entry this test needs is spellable after all"
+        );
+        // The under-lock listing cannot rule the entry out of the group it is walking, so it vouches for
+        // nothing: `None` leaves the whole group, including the pointer this pass could name, on disk.
+        assert_eq!(
+            group_in(&dir, &stem),
+            None,
+            "a listing over an unnamable entry was handed over as complete"
+        );
+        // The same answer from the discovery pass: the group in front of it is found, and the entry it could
+        // not read is reported rather than assumed to be nothing.
+        let (found, refused) = en(|| group_paths(url, &side));
+        assert_eq!(found.as_slice(), std::slice::from_ref(&side));
+        assert_eq!(
+            refused.len(),
+            1,
+            "an entry that could not be named left the search looking complete: {refused:?}"
+        );
+        for line in &refused {
+            assert!(
+                !line.contains("secret"),
+                "the refusal printed a token: {line}"
+            );
+            assert!(
+                line.contains("could not be listed"),
+                "{line} did not say what was missed"
+            );
+        }
+        // The sweep groups by name as well, and an entry it cannot group is one it has to say it left.
+        let (groups, notes) = en(|| listing(&dir));
+        assert_eq!(
+            notes.len(),
+            1,
+            "an unnamable entry was grouped away in silence: {notes:?}"
+        );
+        assert!(!notes[0].contains("secret"), "{notes:?}");
+        assert_eq!(
+            groups.len(),
+            1,
+            "an entry with no readable name joined a group: {groups:?}"
+        );
+        // Take the unnamable entry out and the same directory answers as a complete search.
+        std::fs::remove_file(&odd_path).unwrap();
+        let (found, refused) = en(|| group_paths(url, &side));
+        assert!(
+            refused.is_empty(),
+            "a readable directory was still reported blind: {refused:?}"
+        );
+        assert!(group_in(&dir, &stem).is_some());
+        assert_eq!(found.as_slice(), std::slice::from_ref(&side));
         std::fs::remove_dir_all(&dir).ok();
     }
 
