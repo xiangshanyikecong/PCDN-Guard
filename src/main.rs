@@ -2624,12 +2624,25 @@ fn feed_cmd(
                         "{}",
                         t!("订阅 {why} 失败：{e}", "the feed {why} failed: {e}")
                     );
+                    // The only claim this line can make is the one the disk supports. A refresh that lost its
+                    // pointer may still have a generation readable beside it, and a cache with neither leaves
+                    // nothing to load; asserting either answer without asking is how a failure receipt ends up
+                    // contradicting `feed --show` on the same machine.
+                    let holds = rules::feed::read_meta(u).is_some();
                     println!(
                         "{}",
-                        t!(
-                            "上一次的缓存仍然有效，规则表未改动",
-                            "the previous cache stands; no rule table was changed"
-                        )
+                        if holds {
+                            t!(
+                                "上一次的缓存仍读得到，规则表未改动",
+                                "the previous cache still reads; no rule table was changed"
+                            )
+                        } else {
+                            t!(
+                                "这个订阅当前没有读得出的缓存代，规则表未改动",
+                                "this feed has no cached generation that reads right now; no rule table was \
+                                 changed"
+                            )
+                        }
                     );
                 }
             }
