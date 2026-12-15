@@ -458,6 +458,41 @@ fn registry(path: Option<PathBuf>) -> std::sync::Arc<Registry> {
     std::sync::Arc::new(reg)
 }
 
+/// The table `status` counts against, and the sentence it owes when that table could not be built.
+///
+/// [`registry`] answers for the commands that act, where the operator names the file on the command line.
+/// `status` reports a run it is not part of, and the run has its own source:
+/// [`crate::guard::Engine::start`] lays `cfg.rules` over the built-ins and only then adds the subscribed rows.
+/// Built the flag's way, `status` asked [`Registry::admits`] about the wrong table — a feed row whose id one of
+/// the local file's rules already holds was counted as loaded, and the per-list line called that list in effect
+/// while the engine dropped the row and cut nothing for it. So the precedence here is the engine's: an explicit
+/// `--rules` overrides, otherwise the configured file, otherwise the built-in table.
+///
+/// A file that cannot be read ends the engine rather than quietly narrowing it, so the built-in table this
+/// returns for that case is not the table a run uses, and counts taken from it are said as such.
+fn status_registry(
+    flag: Option<PathBuf>,
+    cfg: Option<&Config>,
+) -> (std::sync::Arc<Registry>, Option<String>) {
+    let named = flag
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.rules.as_ref().map(PathBuf::from)));
+    let Some(p) = named else {
+        return (std::sync::Arc::new(Registry::builtin()), None);
+    };
+    match Registry::builtin().with_file(&p) {
+        Ok(r) => (std::sync::Arc::new(r), None),
+        Err(e) => (
+            std::sync::Arc::new(Registry::builtin()),
+            Some(t!(
+                "规则文件 {p:?} 不可用（{e}）：下面的计数来自内置规则表，那不是本次运行用的表",
+                "the rules file {p:?} is not usable ({e}); the counts below come from the built-in table, \
+                 which is not the table this run would use"
+            )),
+        ),
+    }
+}
+
 /// A residual rate for an operator's line, or the phrase that says there was no rate to read.
 ///
 /// Zero is a measurement: a window whose adapters all answered and moved nothing unexplained really
@@ -2871,6 +2906,9 @@ struct StatusReport {
     vendor_rules: usize,
     vendor_domains: usize,
     meeting_floor: usize,
+    /// Set when the rules file a run would use could not be read: the counts above are then the built-in
+    /// table, which is not the table enforcement matches against. `null` when they are the same table.
+    rules_note: Option<String>,
     wfp: &'static str,
     wfp_error: Option<String>,
     filters: Vec<FilterReport>,
@@ -2927,7 +2965,28 @@ fn stale_note(used: bool) -> String {
 }
 
 fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
-    let reg = registry(rules);
+    // Read before the registry and before the JSON branch: the table these counts answer for is the one
+    // `Engine::start` builds — `cfg.rules` over the built-ins, subscribed rows after — and both reports answer
+    // the same question, one of them machine-parsed: which names on this machine came from somebody else's
+    // server, and which of them a run would actually take.
+    let fcfg = match Config::default_path().filter(|p| p.exists()) {
+        Some(p) => match Config::load(&p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // A diagnostic, not part of the report: `status --json` is what a dashboard reads, and a
+                // sentence ahead of the document makes the pipe fail on a machine whose config has a
+                // comma in the wrong place.
+                eprintln!(
+                    "config: {} is not usable ({e}); feeds reported from the cache only, and the rule \
+                     counts from the built-ins",
+                    p.display()
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let (reg, rules_note) = status_registry(rules, fcfg.as_ref());
     let hosts_file = hosts::path();
     let hosts_text = hosts_file.as_ref().and_then(|f| std::fs::read(f).ok());
     let sinkholed: Vec<String> = hosts_text
@@ -3021,24 +3080,6 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         })
         .collect();
 
-    // Read before the JSON branch, because both reports answer the same question and one of them is
-    // machine-parsed: which names on this machine came from somebody else's server.
-    let fcfg = match Config::default_path().filter(|p| p.exists()) {
-        Some(p) => match Config::load(&p) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                // A diagnostic, not part of the report: `status --json` is what a dashboard reads, and a
-                // sentence ahead of the document makes the pipe fail on a machine whose config has a
-                // comma in the wrong place.
-                eprintln!(
-                    "config: {} is not usable ({e}); feeds reported from the cache only",
-                    p.display()
-                );
-                None
-            }
-        },
-        None => None,
-    };
     // No config, or a config that declares nothing: the cache is still worth naming, or an operator
     // who fetched a list and then deleted the config sees no trace of either.
     let (feed_rows, feed_metas, feed_notes) = match &fcfg {
@@ -3091,6 +3132,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                     .count(),
                 vendor_domains: vendor_domains.len(),
                 meeting_floor: config::MEETING.len() + config::MEETING_PATHS.len(),
+                rules_note,
                 wfp,
                 wfp_error,
                 filters,
@@ -3126,6 +3168,9 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
             .count(),
         vendor_domains.len()
     );
+    if let Some(n) = &rules_note {
+        println!("  {n}");
+    }
     let declared = fcfg.as_ref().map(|c| c.feeds.len()).unwrap_or(0);
     if declared > 0 || !on_disk.is_empty() {
         let state = if feeds_enabled {
@@ -3380,7 +3425,8 @@ mod tests {
     use super::{
         age_of_secs, blockable_config, keep_match, name_instance_stands, names_addr, pinnable,
         power_override_names, power_override_reaches, rank_target, recorded_pins, recovery_hint,
-        release_rows, same_endpoint, split_pins, stale_note, throttle_floor, throttle_row_owed,
+        release_rows, same_endpoint, split_pins, stale_note, status_registry, throttle_floor,
+        throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -3923,5 +3969,99 @@ mod tests {
             !zh.contains("仍按上次内容"),
             "the Chinese line made the same claim the English one refused: {zh}"
         );
+    }
+
+    /// `status` has to count the table a run uses, and a run uses `cfg.rules`. Building the report's registry
+    /// from the command-line flag alone left the configured file out, so a feed row answering to an id the
+    /// operator's own file holds was counted as loaded — and the per-list line called that list in effect while
+    /// the engine dropped the row and cut nothing for its endpoints.
+    #[test]
+    fn status_counts_the_table_a_run_would_use() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-statusreg-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |id: &str| -> crate::rules::Rule {
+            serde_json::from_str(&format!(
+                r#"{{"id":"{id}","family":"Feed","kind":"node-client","exe":["theirs.exe"],
+                    "domains":["feed.example"],"tier":"observe","conf":"verified","weight":1,"note":"f"}}"#
+            ))
+            .unwrap()
+        };
+        let base = crate::rules::Registry::builtin().rules.len();
+        let mut cfg = config::Config::default();
+        let (plain, note) = status_registry(None, Some(&cfg));
+        assert_eq!(
+            plain.rules.len(),
+            base,
+            "a config naming no file grew the table"
+        );
+        assert!(
+            note.is_none(),
+            "nothing failed and a note appeared: {note:?}"
+        );
+        let file = dir.join("local.json");
+        std::fs::write(
+            &file,
+            r#"[{"id":"zz-status-local","family":"Local","kind":"node-client","exe":["mine.exe"],
+                 "tier":"observe","conf":"verified","weight":1,"note":"mine"}]"#,
+        )
+        .unwrap();
+        cfg.rules = Some(file.to_string_lossy().into_owned());
+        let (reg, note) = status_registry(None, Some(&cfg));
+        assert!(
+            note.is_none(),
+            "a readable rules file was reported as broken"
+        );
+        assert_eq!(
+            reg.rules.len(),
+            base + 1,
+            "status counted the built-ins while its config named a local table"
+        );
+        assert!(
+            reg.admits(&[row("zz-status-local")]).is_empty(),
+            "a feed row a local rule already holds was counted as loaded"
+        );
+        assert_eq!(
+            reg.admits(&[row("zz-status-new")]).len(),
+            1,
+            "the configured table dropped a row it had no reason to drop"
+        );
+        // An explicit flag still wins over the config, which is what every acting command does.
+        let flag = dir.join("flag.json");
+        std::fs::write(&flag, "[]").unwrap();
+        let (over, note) = status_registry(Some(flag), Some(&cfg));
+        assert!(
+            note.is_none(),
+            "an explicit empty table was called unusable"
+        );
+        assert_eq!(
+            over.rules.len(),
+            base,
+            "the configured file overrode the --rules the operator named"
+        );
+        // A configured file that cannot be read is the engine's failure, so built-in counts have to say so.
+        cfg.rules = Some(dir.to_string_lossy().into_owned());
+        let (gone, _) = status_registry(None, Some(&cfg));
+        assert_eq!(gone.rules.len(), base);
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            status_registry(None, Some(&cfg))
+                .1
+                .expect("an unreadable rules file left the report silent")
+        });
+        assert!(
+            en.contains("not the table this run would use"),
+            "the fallback was reported as the table: {en}"
+        );
+        assert!(
+            !en.contains("local.json"),
+            "the note printed a path it did not need: {en}"
+        );
+        let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || {
+            status_registry(None, Some(&cfg))
+                .1
+                .expect("the Chinese note was missing")
+        });
+        assert!(zh.contains("内置规则表"), "{zh}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
