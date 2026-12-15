@@ -1475,12 +1475,21 @@ fn records_url(raw: &[u8], url: &str) -> bool {
 /// returned as a refusal, and the copy this run *did* read is handed back rather than dropped on the floor to be
 /// fetched again later. A path that will not describe itself is refused for the same reason as an unreadable
 /// copy: it may be standing over the pointer-shaped answer this run would otherwise invent. A path held by
-/// something that is not a file is not a copy at all, and with no standing pointer to insure this publication has
-/// nothing that depends on that name being free.
+/// something that is not a file is refused too, even where this run has no standing pointer to insure: the copy
+/// name is not free real estate, it is where the *next* publication has to park the pointer this one writes, and
+/// a write into a directory fails there every time. Refusing now costs one fetch and says the thing while the
+/// obstruction is the only thing wrong; publishing anyway leaves a cache that refreshes successfully exactly once.
 fn kept_for_publication(kept: &Path, url: &str) -> anyhow::Result<Option<Vec<u8>>> {
     let name = shown_name(kept);
     let raw = match stand_at(kept) {
-        Stand::Vacant | Stand::Occupied => return Ok(None),
+        Stand::Vacant => return Ok(None),
+        Stand::Occupied => {
+            return Err(anyhow::anyhow!(t!(
+                "{name} 被别的东西占着，不像清单指针的副本，本次刷新没有动缓存",
+                "{name} is something else standing in the kept copy's place, so this refresh left the cache \
+                 where it was"
+            )))
+        }
         Stand::Unsettled => {
             return Err(anyhow::anyhow!(t!(
                 "{name} 连状态都查不出来，本次刷新没有动缓存",
@@ -5102,9 +5111,9 @@ mod tests {
 
     /// Every state of the one read a publication takes of its parked copy, on the paths themselves: an absent
     /// copy answers `None`, a copy that describes another subscription answers `None` and is discarded by the
-    /// run that publishes, an unreadable copy and a path that will not describe itself are refusals, and a place
-    /// held by something that is not a file is simply not a copy. No case reads the path twice, so none of them
-    /// can disagree with itself.
+    /// run that publishes, an unreadable copy, a path that will not describe itself, and a place held by
+    /// something that is not a file are refusals, and a vacant place is the only answer that is not. No case
+    /// reads the path twice, so none of them can disagree with itself.
     #[test]
     fn the_parked_copy_answers_a_publication_in_one_read() {
         let dir = std::env::temp_dir().join(format!("pcdn-guard-copyonce-{}", std::process::id()));
@@ -5150,10 +5159,24 @@ mod tests {
             !msg.contains("feed.meta.json"),
             "the refusal printed the cache filename: {msg}"
         );
-        // A place held by something that is not a file is not a copy, and not a refusal either.
+        // A place held by something that is not a file cannot hold the next run's parked pointer either.
         std::fs::remove_file(&kept).unwrap();
         std::fs::create_dir(&kept).unwrap();
-        assert_eq!(en(|| kept_for_publication(&kept, url)).unwrap(), None);
+        let msg = en(|| kept_for_publication(&kept, url))
+            .expect_err("an occupied copy path answered a publication with nothing to park")
+            .to_string();
+        assert!(
+            msg.contains("standing in the kept copy's place"),
+            "the refusal for an occupied copy path did not name the obstruction: {msg}"
+        );
+        assert!(
+            !msg.contains("secret"),
+            "the refusal for an occupied copy path printed the token: {msg}"
+        );
+        assert!(
+            !msg.contains("feed.meta.json"),
+            "the refusal for an occupied copy path printed the cache filename: {msg}"
+        );
         // A path that will not describe itself is the state a run may not answer for.
         let blind = dir.join(format!("x\0y{POINTER_MARK}{KEPT_MARK}"));
         assert!(
@@ -5164,6 +5187,87 @@ mod tests {
             .expect_err("a refused probe answered a publication")
             .to_string();
         assert!(msg.contains("could not be looked at"), "{msg}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An occupied copy name is refused by the publication that has nothing to park, not published into.
+    ///
+    /// With no pointer at its path this run insures nothing, so a directory at the copy name reads as free
+    /// space — and the pointer this fetch writes makes the *next* refresh need that same name for its copy.
+    /// `park_pointer` writes there, fails, and ends that run before the body is reached: one successful refresh
+    /// followed by permanent failure, reported as a parking problem the operator cannot act on. Refusing the
+    /// first fetch names the obstruction while it is the only thing wrong, and costs one fetch.
+    #[test]
+    fn a_directory_at_the_copy_path_refuses_the_first_publication() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-copyblock-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        let url = "https://pub.example/list.json?token=secret";
+        let bytes = br#"{"domains":["live.example.com"]}"#.to_vec();
+        let body = dir.join(format!(
+            "{}.{}.feed",
+            stem,
+            &crate::win::sha256_hex(&bytes).unwrap()[..16]
+        ));
+        let meta = Meta {
+            url: url.to_owned(),
+            sha256: crate::win::sha256_hex(&bytes).unwrap(),
+            ..Default::default()
+        };
+        std::fs::create_dir(&kept).unwrap();
+        assert!(
+            !side.exists(),
+            "an occupied copy name only blocks a run with no pointer standing"
+        );
+        let write = |p: &Path, b: &[u8]| -> anyhow::Result<()> {
+            let n = p.file_name().unwrap().to_string_lossy().into_owned();
+            panic!(
+                "a publication onto an occupied copy name wrote {n} ({} bytes)",
+                b.len()
+            );
+        };
+        let err = en(|| publish(&side, &body, &bytes, &meta, &write))
+            .expect_err("a publication with nowhere to park its pointer's successor went on anyway")
+            .to_string();
+        assert!(
+            err.contains("standing in the kept copy's place"),
+            "the first publication did not name the obstruction: {err}"
+        );
+        assert!(
+            !err.contains("secret"),
+            "the refusal printed the token: {err}"
+        );
+        assert!(
+            !err.contains("feed.meta.json"),
+            "the refusal printed a cache filename: {err}"
+        );
+        assert!(
+            !body.exists(),
+            "a refused first publication published a body"
+        );
+        assert!(
+            !side.exists(),
+            "a refused first publication wrote a pointer"
+        );
+        assert!(
+            kept.is_dir(),
+            "a refused publication cleared the name it could not use"
+        );
+        // Free the name and the same two fetches go through: the refusal was about the obstruction, not the feed.
+        std::fs::remove_dir(&kept).unwrap();
+        let ok = |p: &Path, b: &[u8]| std::fs::write(p, b).map_err(|e| anyhow::anyhow!("{e}"));
+        en(|| publish(&side, &body, &bytes, &meta, &ok))
+            .expect("a cleared copy name still stopped the first publication");
+        en(|| publish(&side, &body, &bytes, &meta, &ok))
+            .expect("the refresh after a published pointer could not park its copy");
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+            "the recovery refresh did not leave the pointer it published"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
