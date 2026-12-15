@@ -296,22 +296,29 @@ pub fn sidecar_path(url: &str) -> Option<PathBuf> {
 /// `None` for anything that is not shaped like a digest: the value comes out of a file in a
 /// user-writable directory, and slicing it without asking is how a truncated string becomes a panic.
 pub fn body_path(url: &str, digest: &str) -> Option<PathBuf> {
+    let dir = cache_dir()?;
+    body_at(&dir, url, digest)
+}
+
+/// The same name inside a directory handed in, which is what lets a reader resolve the generation beside the
+/// pointer it actually read instead of beside whatever `LOCALAPPDATA` its process happens to see.
+fn body_at(dir: &Path, url: &str, digest: &str) -> Option<PathBuf> {
     let d = digest.trim();
     if d.len() < 16 || !d.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
-    Some(cache_dir()?.join(format!("{}.{}.feed", stem(url)?, &d[..16])))
+    Some(dir.join(format!("{}.{}.feed", stem(url)?, &d[..16])))
 }
 
 /// Which body the sidecar says is current, and the reason it cannot be trusted when it does not say.
-fn pointed_body(url: &str, meta: &Meta) -> anyhow::Result<PathBuf> {
+fn pointed_body(dir: &Path, url: &str, meta: &Meta) -> anyhow::Result<PathBuf> {
     if meta.sha256.trim().is_empty() {
         anyhow::bail!(t!(
             "订阅缓存没有记录指纹，请重新取回一次",
             "the cached feed records no digest; fetch it again"
         ));
     }
-    let body = body_path(url, &meta.sha256).ok_or_else(|| {
+    let body = body_at(dir, url, &meta.sha256).ok_or_else(|| {
         anyhow::anyhow!(t!(
             "订阅缓存记录的指纹不是一个 SHA-256，请重新取回一次",
             "the cached feed records something that is not a digest; fetch it again"
@@ -1551,7 +1558,14 @@ fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
 pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
     let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
-    let mut pass = attempt(&side, url);
+    load_at(&side, url)
+}
+
+/// [`load`] with the pointer's path handed in, so the retry loop, the lock, the copy fallback and the body
+/// digest are one thing a test can drive against a directory it made instead of against the cache the guard
+/// on this machine is enforcing.
+fn load_at(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
+    let mut pass = attempt(side, url);
     let mut err = match pass.read {
         Ok(v) => return Ok(v),
         Err(e) => e,
@@ -1567,7 +1581,7 @@ pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
         if !worth_retry(pass.before.as_deref(), pass.names.as_deref(), pass.held) {
             break;
         }
-        pass = attempt(&side, url);
+        pass = attempt(side, url);
         err = match pass.read {
             Ok(v) => return Ok(v),
             Err(e) => e,
@@ -1651,7 +1665,10 @@ fn read_generation(side: &Path, url: &str) -> anyhow::Result<(Meta, Parsed)> {
         Err(_) => kept_for_reader(side, url).ok_or_else(unreadable)?,
     };
     let meta: Meta = serde_json::from_slice(&sidecar)?;
-    let body = pointed_body(url, &meta)?;
+    // Beside the pointer that names it: the copy fallback can hand this pass a sidecar whose body sits in the
+    // same directory, and a reader that resolved the generation through the machine's cache directory instead
+    // would verify bytes that have nothing to do with the pointer it read.
+    let body = pointed_body(side.parent().unwrap_or_else(|| Path::new("")), url, &meta)?;
     let raw = read_bounded(&body, MAX_BYTES).map_err(|_| {
         anyhow::anyhow!(t!(
             "订阅内容读不到（先跑一次 `pcdn-guard feed`）",
@@ -3317,18 +3334,18 @@ mod tests {
     /// missing one is not a cache this build wrote.
     #[test]
     fn a_cache_without_a_recorded_digest_is_not_a_cache() {
-        let e = en(|| pointed_body(URL, &Meta::default())).unwrap_err();
+        let e = en(|| pointed_body(Path::new("."), URL, &Meta::default())).unwrap_err();
         assert!(e.to_string().contains("no digest"), "{e}");
         // Something in the digest field that is not a digest cannot name a file either — and refusing it
         // on the shape is what keeps a hand-edited sidecar from panicking on a slice past the end. These
-        // answers come before the cache directory is asked about, so they hold on a machine without one.
+        // answers come before anything is opened, so they hold on a machine with no cache directory.
         for bad in ["z".repeat(64), "short".into(), "deadbeef".repeat(7) + "-x"] {
             assert!(body_path(URL, &bad).is_none(), "{bad:?} named a body");
             let m = Meta {
                 sha256: bad,
                 ..Default::default()
             };
-            assert!(en(|| pointed_body(URL, &m)).is_err());
+            assert!(en(|| pointed_body(Path::new("."), URL, &m)).is_err());
         }
         let good = crate::win::sha256_hex(b"x").unwrap();
         assert_eq!(body_path(URL, &good).is_some(), cache_dir().is_some());
@@ -4402,10 +4419,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pcdn-guard-offload-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).unwrap();
-        let stem = "pub.example-1a2b3c4d5e";
-        let side = dir.join(format!("{stem}.feed.meta.json"));
-        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
+        // Named the way the reader names it: the load below resolves the body through the URL rather than
+        // through a file someone handed it, so a stem invented for the test is a cache no restart looks for.
         let url = "https://pub.example/list.json?token=secret";
+        let stem = stem(url).unwrap();
+        let side = dir.join(format!("{stem}{POINTER_MARK}"));
+        let kept = PathBuf::from(format!("{}{KEPT_MARK}", side.display()));
         let gen = |bytes: &[u8]| {
             dir.join(format!(
                 "{}.{}.feed",
@@ -4437,6 +4456,30 @@ mod tests {
         })
         .unwrap_err();
         assert!(!side.exists(), "the seam left a pointer behind");
+        // The production read path rather than a paraphrase of it: `load` samples the pointer, takes the
+        // publisher's lock, falls back to the copy beside the empty path, resolves the body inside that same
+        // directory, recomputes the digest, parses and re-names the rows. A restart with no network runs exactly
+        // this, and it has to answer with the generation the copy still files the rules under.
+        let (meta, parsed) = en(|| load_at(&side, url))
+            .expect("nothing at the pointer's path with a usable copy beside it read as a dead subscription");
+        assert_eq!(
+            meta.sha256,
+            crate::win::sha256_hex(&old).unwrap(),
+            "the copy loaded a generation it does not name: {meta:?}"
+        );
+        let loaded: Vec<String> = parsed
+            .rows
+            .iter()
+            .flat_map(|r| r.domains.iter().cloned())
+            .collect();
+        assert!(
+            loaded.iter().any(|d| d == "old.example.com"),
+            "the generation on disk parsed to nothing: {loaded:?}"
+        );
+        assert!(
+            !loaded.iter().any(|d| d == "new.example.com"),
+            "a generation this run refused to publish loaded anyway: {loaded:?}"
+        );
         let raw = kept_for_reader(&side, url)
             .expect("a cache with its generation on disk answered a reader with nothing");
         assert_eq!(
@@ -4478,6 +4521,8 @@ mod tests {
                 None,
                 "a reader fell back to a copy this feed cannot claim"
             );
+            let e = en(|| load_at(&side, url)).unwrap_err();
+            assert!(e.to_string().contains("unreadable"), "{e}");
         }
         // A pointer that stands and cannot be read is still the authority: the copy beside it describes a
         // generation the standing pointer may already have retired, so the reader is told the cache is
@@ -4488,6 +4533,18 @@ mod tests {
             kept_for_reader(&side, url),
             None,
             "a pointer this pass could not read was answered from its copy"
+        );
+        let e = en(|| load_at(&side, url)).unwrap_err();
+        assert!(e.to_string().contains("unreadable"), "{e}");
+        // Put a readable pointer back and the same call answers again: the refusal above belongs to the
+        // pointer this pass could not read, not to the directory it sits in.
+        std::fs::write(&side, &standing).unwrap();
+        let (back, _) = en(|| load_at(&side, url))
+            .expect("a readable pointer with its body on disk read as a dead subscription");
+        assert_eq!(
+            back.sha256,
+            crate::win::sha256_hex(&old).unwrap(),
+            "{back:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
