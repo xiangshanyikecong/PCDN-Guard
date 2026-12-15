@@ -313,28 +313,6 @@ fn pointed_body(url: &str, meta: &Meta) -> anyhow::Result<PathBuf> {
     Ok(body)
 }
 
-/// Every body file a URL owns, so a drop or a refresh can clean up the generations that nothing
-/// points at any more.
-fn bodies(url: &str) -> Vec<PathBuf> {
-    let (Some(dir), Some(prefix)) = (cache_dir(), stem(url)) else {
-        return Vec::new();
-    };
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    rd.flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .map(|n| {
-                    let n = n.to_string_lossy();
-                    n.starts_with(&prefix) && n.ends_with(".feed")
-                })
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
 /// Read a file without letting it decide how much memory this process spends. The limit is checked a
 /// byte at a time past the cap, so an oversized file is named by its size rather than buffered first —
 /// the cache directory is user-writable, and a body replaced by a symlink to something enormous has
@@ -503,7 +481,13 @@ pub fn https_origin(url: &str) -> anyhow::Result<(String, String)> {
 /// is the branch that prints the URLs which failed every other check. A contested address prints neither side
 /// of its `@`, because the half that looks like a host is the half a strict parser calls the token.
 fn redact(u: &str) -> String {
-    let (scheme, rest) = match u.split_once("://") {
+    // Trimmed first, because `https_origin` trims before it validates: an argument quoted with a leading
+    // space has a scheme in front of its `://` once the space is gone, and the branch that prints a
+    // rejected URL has to be looking at the same string the checks were.
+    let u = u.trim();
+    let sep = u.split_once("://");
+    let malformed = matches!(sep, Some((s, _)) if !is_scheme(s));
+    let (scheme, rest) = match sep {
         // Only a scheme-shaped prefix is a scheme: an address with no scheme of its own can carry `://`
         // inside its query, and reading the text before that as the scheme leaves the token in front of it
         // to be printed as part of the address.
@@ -512,7 +496,7 @@ fn redact(u: &str) -> String {
     };
     let a = split_authority(rest);
     let tail = cut_query(a.tail);
-    let shown = if a.contested {
+    let mut shown = if a.contested {
         "***".to_owned()
     } else if a.cred.is_some() {
         format!("***@{}{}", a.host, tail)
@@ -521,6 +505,13 @@ fn redact(u: &str) -> String {
         // also sits in front of the host.
         format!("{}{}", a.host, tail)
     };
+    // A separator this function did not accept as a scheme boundary puts the `@` past the first slash, where
+    // the credential scan above never reaches it: `ht!tps://tok:pw@host/` is a typo, not an address, and the
+    // half of it that prints as a path is the password. Nothing about such a string can be shown as a
+    // location, so none of it is shown.
+    if malformed && a.cred.is_none() && shown.contains('@') {
+        shown = "***".to_owned();
+    }
     match scheme {
         Some(s) => format!("{s}://{shown}"),
         None => shown,
@@ -1161,12 +1152,23 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
     let _lock = lock(&side)?;
     // Read under the lock, bounded like every other sidecar read: `load` refuses an oversized pointer,
     // and a refresh that buffered one anyway would let the file this tool cannot parse decide how much
-    // memory the process spends before it repairs it.
-    let previous = read_bounded(&side, MAX_META_BYTES)
-        .ok()
-        .and_then(|j| serde_json::from_slice::<Meta>(&j).ok())
+    // memory the process spends before it repairs it. The bytes stay in hand too — the publish below can
+    // fail after taking the file out of the namespace, and the pointer this feed was living on is the one
+    // thing that has to go back.
+    let prior = read_bounded(&side, MAX_META_BYTES).ok();
+    let previous = prior
+        .as_deref()
+        .and_then(|j| serde_json::from_slice::<Meta>(j).ok())
         .and_then(|m| body_path(url, &m.sha256));
-    crate::win::replace_atomic(&body, &bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // A refresh of unchanged content has its generation on disk already, named after the digest of these
+    // very bytes, so it is identified by the name it carries and needs no write. Skipping the one it does
+    // not need closes the case this step could not otherwise recover from: `ReplaceFileW` removes the
+    // destination before it moves the replacement in, and a failure in that gap leaves the standing pointer
+    // naming a file that is not there. A new digest writes over nothing, which has no such stake.
+    let live = body_is_live(&body, previous.as_deref(), &bytes);
+    if !live {
+        crate::win::replace_atomic(&body, &bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
+    }
     let json = serde_json::to_vec_pretty(&meta)
         .map_err(|e| anyhow::anyhow!("{e}"))
         .and_then(|j| crate::win::replace_atomic(&side, &j).map_err(|e| anyhow::anyhow!("{e}")));
@@ -1177,12 +1179,34 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
         if previous.as_ref() != Some(&body) {
             let _ = std::fs::remove_file(&body);
         }
+        // The same gap on the other side of the pair: a pointer publish that failed with nothing at the
+        // target path leaves the body it was naming and no way to find it.
+        restore_pointer(&side, prior.as_deref());
         return Err(e);
     }
     if let Some(old) = previous.filter(|p| p != &body) {
         let _ = std::fs::remove_file(old);
     }
     Ok((meta, parsed))
+}
+
+/// Whether the generation the standing pointer already names is this very body, on disk, with these bytes.
+/// It is the one case where publishing has nothing to write, and the one case where a later failure must
+/// not delete the file under it.
+fn body_is_live(body: &Path, named: Option<&Path>, bytes: &[u8]) -> bool {
+    named == Some(body)
+        && std::fs::metadata(body)
+            .map(|m| m.len() == bytes.len() as u64)
+            .unwrap_or(false)
+}
+
+/// Put a pointer back after its replacement failed at the path. The bytes were read under this same hold,
+/// so restoring them returns the cache to the generation this run started on. A target that still exists is
+/// a pointer the failed move never took away, and rewriting it could bury a change made in the meantime.
+fn restore_pointer(side: &Path, prior: Option<&[u8]>) {
+    if let Some(raw) = prior.filter(|_| side.metadata().is_err()) {
+        let _ = crate::win::replace_atomic(side, raw);
+    }
 }
 
 /// Decide whether a fetched body may become the cached list: size, digest, pin, schema, caps.
@@ -1279,33 +1303,30 @@ fn verify(raw: &[u8], meta: &Meta) -> anyhow::Result<()> {
 /// has just left. That is a working subscription being reported as a dead one — and [`load_all`] reports
 /// a failed feed without asking again, so the asking happens here.
 ///
-/// The generation is recorded *before* a pass, never after it failed: a refresh that finished during the
-/// failed read had already moved the pointer by the time it was sampled afterwards, and comparing that
-/// later value against the next sample says "nothing moved" about the one move that broke the read. An
-/// unchanged pointer only settles a pass that held the lock; an unlocked one pays the next attempt whether or
-/// not the pointer moved.
+/// The generation is recorded on both sides of the hold: a pass samples the pointer as it approaches the
+/// cache and again under the lock it read under, and only those two values are compared. A sample taken after
+/// the pass let go describes a state the failed read never saw — a `forget` can remove the pointer and a
+/// refresh can restore the same digest in the gap — while an unchanged pair means the cache itself is what
+/// failed. An unchanged pair only settles a pass that held the lock; an unlocked one pays the next attempt.
 pub fn load(url: &str) -> anyhow::Result<(Meta, Parsed)> {
     let side = sidecar_path(url)
         .ok_or_else(|| anyhow::anyhow!(t!("订阅缓存位置未知", "the feed has no cache location")))?;
-    let mut seen = pointer(&side);
     let mut pass = attempt(&side, url);
     let mut err = match pass.read {
         Ok(v) => return Ok(v),
         Err(e) => e,
     };
     for _ in 1..LOAD_TRIES {
-        // The next attempt is only paid for when the pointer is not where this failure last saw it. A
-        // cache with a truncated body, or a body that is not the one the digest approved, says the same
-        // thing twice, and reading it twice buys nothing but a slower start.
+        // The next attempt is only paid for when the cache was somewhere else when this one read it than
+        // when it set out to. A cache with a truncated body, or a body that is not the one the digest
+        // approved, says the same thing twice, and reading it twice buys nothing but a slower start.
         //
-        // That inference needs the hold behind it. A pass that read *without* the lock can watch the
-        // pointer go A → B → A while it works: the body it opened was B's, and it is the one that got
-        // retired, so an unchanged pointer says nothing about whether anything moved.
-        let now = pointer(&side);
-        if !worth_retry(seen.as_deref(), now.as_deref(), pass.held) {
+        // That inference needs the hold behind it. A pass that read *without* the lock can watch the pointer
+        // go A → B → A while it works: the body it opened was B's, and it is the one that got retired, so a
+        // pair of matching samples says nothing about whether anything moved.
+        if !worth_retry(pass.before.as_deref(), pass.names.as_deref(), pass.held) {
             break;
         }
-        seen = now;
         pass = attempt(&side, url);
         err = match pass.read {
             Ok(v) => return Ok(v),
@@ -1323,14 +1344,15 @@ fn pointer(side: &Path) -> Option<String> {
     Some(serde_json::from_slice::<Meta>(&raw).ok()?.sha256)
 }
 
-/// Whether a failed pass earns another read of the cache.
+/// Whether a failed pass earns another read of the cache, from the two samples [`attempt`] took around its
+/// hold.
 ///
 /// A pass that held the lock watched a generation that could not be retired underneath it, so a pointer
-/// pointing back at the same digest means the failure belongs to the cache and not to the moment it was
-/// read. A pass that could not take the lock earns the next read whatever the pointer says: the digest can
-/// go A → B → A around it, and the body it opened was the one that left.
-fn worth_retry(seen: Option<&str>, now: Option<&str>, held: bool) -> bool {
-    !held || seen != now
+/// naming the same digest on both sides of that hold means the failure belongs to the cache and not to the
+/// moment it was read. A pass that could not take the lock earns the next read whatever the pointer says: the
+/// digest can go A → B → A around it, and the body it opened was the one that left.
+fn worth_retry(approached: Option<&str>, held: Option<&str>, vouched: bool) -> bool {
+    !vouched || approached != held
 }
 
 /// One pass at one generation, and whether it held the publisher's lock while it read.
@@ -1343,14 +1365,31 @@ fn worth_retry(seen: Option<&str>, now: Option<&str>, held: bool) -> bool {
 struct Pass {
     read: anyhow::Result<(Meta, Parsed)>,
     held: bool,
+    /// What the pointer named when this pass approached the cache, and what it named under the hold.
+    ///
+    /// The pair is the window the failed read actually stood in. A sample taken after the pass let go
+    /// describes a state the read never saw: a `forget` can remove the pointer and a refresh can restore the
+    /// same digest in the gap between the read and that later sample, which answers "nothing moved" about
+    /// the one move that broke the read.
+    before: Option<String>,
+    names: Option<String>,
 }
 
 fn attempt(side: &Path, url: &str) -> Pass {
+    let before = pointer(side);
     let hold = lock(side).ok();
     let held = hold.is_some();
+    // Sampled inside the hold, above the read it belongs to: no publisher moves the pointer while it is
+    // held, so this is the generation the read below acted on rather than the one that happened to be there
+    // on the way in or on the way out.
+    let names = pointer(side);
+    let read = read_generation(side, url);
+    drop(hold);
     Pass {
-        read: read_generation(side, url),
+        read,
         held,
+        before,
+        names,
     }
 }
 
@@ -1474,10 +1513,28 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
             "the feed cache is held by another process, so nothing was dropped"
         ))
     })?;
+    // Listed under the hold by the sweep's rule, not by a directory read that went quiet about what it could
+    // not open: a drop that deleted this feed's pointer around a generation the listing had skipped left a
+    // body nothing describes, which is the state this command is meant to clear rather than create.
+    let files = match side.parent().zip(stem(url)) {
+        // A cache directory that is not there holds nothing this feed owns, so the pointer is the whole
+        // group: the removal below answers with "there is no cached feed", which is the truth.
+        Some((dir, _)) if !dir.exists() => vec![side.clone()],
+        Some((dir, s)) => match group_in(dir, &s) {
+            Some(v) => v,
+            None => {
+                let shown = shown_url(url);
+                anyhow::bail!(t!(
+                    "{shown} 所在目录加锁后列不全，这个订阅一条都没删",
+                    "the directory holding the cache for {shown} could not be listed in full after the lock, \
+                     so nothing was dropped"
+                ));
+            }
+        },
+        None => vec![side.clone()],
+    };
     let mut gone = false;
-    let mut targets = bodies(url);
-    targets.push(side);
-    for p in &targets {
+    for p in &files {
         match std::fs::remove_file(p) {
             Ok(()) => gone = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1495,6 +1552,46 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Whether a feed still owns any cache file.
+///
+/// Asked after a drop reported a failure, because a cleanup that sweeps the whole cache runs afterwards and a
+/// body that refused once may be gone by the time the command answers. A directory this cannot read, or an
+/// entry inside it it cannot name, answers `true`: a failure the operator has to act on is one the disk still
+/// agrees with, and guessing the other way deletes a claim that something is left behind.
+pub fn still_cached(url: &str) -> bool {
+    let (Some(dir), Some(stem)) = (cache_dir(), stem(url)) else {
+        // Not a URL this layer caches under, or no per-user directory to ask: the failure the caller is
+        // reconciling stands wherever it came from.
+        return true;
+    };
+    holds_group(&dir, &stem)
+}
+
+/// Whether a directory holds any file belonging to one feed's group.
+fn holds_group(dir: &Path, stem: &str) -> bool {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        // The same split as in [`listing`]: an absent cache directory provably holds no file of the group,
+        // while a path this cannot open — including one a regular file occupies, which answers `NotFound`
+        // here too — is not a directory this may declare empty.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() => return false,
+        Err(_) => return true,
+    };
+    for entry in rd {
+        // An entry this cannot read is an entry this cannot exclude from the group.
+        let Ok(e) = entry else { return true };
+        let holds = match e.file_name().to_str() {
+            Some(n) => name_stem(n).as_deref() == Some(stem),
+            // An entry this cannot name is an entry this cannot exclude.
+            None => true,
+        };
+        if holds {
+            return true;
+        }
+    }
+    false
 }
 
 /// The cross-process lock over one feed's cache. Publishing a generation, retiring the one it replaced,
@@ -1569,18 +1666,54 @@ pub fn forget_all() -> (Vec<String>, Vec<String>) {
 ///
 /// A file that is already gone is not a failure to report — the sweep is allowed to race its own leftovers —
 /// while one that refused to go is named, by digest, beside the error that says why.
+///
+/// The pointer is the last file removed and the only one that can be held back: a body left on disk with the
+/// sidecar that describes it gone is the orphan state this command exists to clear, and it is exactly what a
+/// sweep that deleted the pointer anyway would create.
 fn drop_group(files: &[PathBuf]) -> (Vec<String>, Vec<String>) {
     let mut gone = Vec::new();
     let mut left = Vec::new();
-    for p in files {
+    let side = files.iter().find(|p| is_pointer(p));
+    let mut stayed = false;
+    for p in files.iter().filter(|p| Some(*p) != side) {
         let name = shown_name(p);
         match std::fs::remove_file(p) {
             Ok(()) => gone.push(name),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => left.push(format!("{name}: {e}")),
+            Err(e) => {
+                stayed = true;
+                left.push(format!("{name}: {e}"));
+            }
+        }
+    }
+    if let Some(p) = side {
+        let name = shown_name(p);
+        if stayed {
+            // A pointer that is already gone has nothing left to hold back, and a line saying it stayed
+            // would be a receipt for a file that is not on the disk. The body that refused to leave was
+            // reported on its own line above.
+            if p.exists() {
+                left.push(t!(
+                    "{name} 未删除，同组还有内容留在磁盘上",
+                    "{name} was not dropped, because a body of its group is still on disk"
+                ));
+            }
+        } else if let Err(e) = std::fs::remove_file(p) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                left.push(format!("{name}: {e}"));
+            }
+        } else {
+            gone.push(name);
         }
     }
     (gone, left)
+}
+
+/// Whether a cache file is the pointer of its group rather than a generation it names.
+fn is_pointer(p: &Path) -> bool {
+    p.file_name()
+        .map(|n| n.to_string_lossy().ends_with(".feed.meta.json"))
+        .unwrap_or(false)
 }
 
 /// The receipt for a group whose hold could not be taken: every file still there, and nothing about why.
@@ -1613,7 +1746,7 @@ fn shown_name(p: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let kind = if name.ends_with(".feed.meta.json") {
+    let kind = if is_pointer(p) {
         t!("指针", "pointer")
     } else {
         t!("内容", "body")
@@ -1692,7 +1825,12 @@ fn generations() -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<String>) {
 fn listing(dir: &Path) -> (Vec<(PathBuf, Vec<PathBuf>)>, Vec<String>) {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Vec::new()),
+        // `NotFound` is the answer for two different directories, and on Windows a path occupied by a file
+        // can give it too: an absent cache holds nothing, which is the empty success a machine that never
+        // fetched a feed should get, while a name in its place is a cache this command could not open.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.exists() => {
+            return (Vec::new(), Vec::new())
+        }
         Err(e) => {
             let d = dir.display();
             return (
@@ -2900,15 +3038,43 @@ mod tests {
             again.is_empty() && left2.is_empty(),
             "{again:?} / {left2:?}"
         );
-        // Something that refuses to leave is named, and the error beside the name carries no path.
+        // Something that refuses to leave is named, and the error beside the name carries no path. The
+        // pointer of that group is held back with it: a body on disk with nothing describing it is the
+        // orphan state this command exists to clear, and deleting the sidecar around a stuck body creates it.
         let stuck = dir.join(format!("{legacy}.badf00dbadf00dbe.feed"));
+        let again_side = dir.join(format!("{legacy}.feed.meta.json"));
         std::fs::create_dir(&stuck).unwrap();
-        let (g3, l3) = en(|| drop_group(std::slice::from_ref(&stuck)));
+        std::fs::write(&again_side, b"{}").unwrap();
+        let (g3, l3) = en(|| drop_group(&[stuck.clone(), again_side.clone()]));
         assert!(g3.is_empty(), "a directory was receipted as removed");
-        assert_eq!(l3.len(), 1, "a file that stayed was not reported: {l3:?}");
-        for leak in leaks {
-            assert!(!l3[0].contains(leak), "{leak} survived into {}", l3[0]);
+        assert_eq!(
+            l3.len(),
+            2,
+            "the stuck body and the pointer held back for it: {l3:?}"
+        );
+        assert!(
+            again_side.exists(),
+            "the sweep deleted the description of a body it could not delete"
+        );
+        assert!(
+            l3[1].contains("was not dropped"),
+            "the held pointer went unreported: {l3:?}"
+        );
+        for line in &l3 {
+            for leak in leaks {
+                assert!(!line.contains(leak), "{leak} survived into {line}");
+            }
+            assert!(line.contains("1a2b3c4d5e"), "{line} lost its feed");
         }
+        // A pointer that is already gone is not reported as having stayed: the body that refused is the
+        // whole of that receipt, and a line about a file that is not on disk sends the operator looking.
+        std::fs::remove_file(&again_side).unwrap();
+        let (g4, l4) = en(|| drop_group(&[stuck.clone(), again_side.clone()]));
+        assert!(g4.is_empty() && l4.len() == 1, "{g4:?} / {l4:?}");
+        assert!(
+            !l4[0].contains("was not dropped"),
+            "an absent pointer was receipted as held: {l4:?}"
+        );
         // A group nobody would let this sweep hold is reported as held, without the reason `FileLock` gave —
         // that one phrases itself with the cache path.
         let held = en(|| held_group(&[side.clone(), body.clone()]));
@@ -2956,6 +3122,183 @@ mod tests {
         std::fs::write(&notes, b"not a directory").unwrap();
         assert_eq!(group_in(&notes, stem), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// One feed's stem can be the beginning of another's: a slug ends where the digest tail starts, and a
+    /// legacy name carries dashes inside the readable half. A sweep that grouped by prefix would delete the
+    /// neighbour's bodies under this feed's lock and receipt them as part of this feed's cleanup, so the group
+    /// is decided by the whole stem.
+    #[test]
+    fn a_group_holds_one_feeds_files_and_no_other() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-exact-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = "pub.example-1a2b3c4d5e";
+        let b = "pub.example-1a2b3c4d5e-0f1e2d3c4b";
+        let names = [
+            format!("{a}.feed.meta.json"),
+            format!("{a}.deadbeef00112233.feed"),
+            format!("{b}.feed.meta.json"),
+            format!("{b}.cafebabe01020304.feed"),
+            format!("{b}.feed.meta.json.pcdn-guard.lock"),
+        ];
+        for n in &names {
+            std::fs::write(dir.join(n), b"[]").unwrap();
+        }
+        for stem in [a, b] {
+            let g = group_in(&dir, stem).unwrap();
+            assert_eq!(
+                g.len(),
+                2,
+                "{stem} grouped a file of the neighbouring feed: {g:?}"
+            );
+            for p in &g {
+                let n = p.file_name().unwrap().to_string_lossy().into_owned();
+                assert!(n.starts_with(stem), "{n} is not {stem}'s file");
+                assert_eq!(name_stem(&n).as_deref(), Some(stem), "{n} is not {stem}'s");
+            }
+            assert_eq!(
+                g.last().unwrap(),
+                &dir.join(format!("{stem}.feed.meta.json")),
+                "the pointer goes last"
+            );
+        }
+        // The same question the reconciliation after a failed drop asks, both ways round.
+        assert!(holds_group(&dir, a));
+        assert!(holds_group(&dir, b));
+        assert!(
+            !holds_group(&dir, "pub.example-5555aaaa33"),
+            "a feed with nothing cached read as one with something left"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        // A directory that is gone provably holds nothing.
+        assert!(
+            !holds_group(&dir, a),
+            "an absent cache directory read as one with files in it"
+        );
+        // A path a file occupies is not a directory this layer read: on Windows it fails to list the same way,
+        // and answering "empty" here turns a drop that deleted nothing into a reported success.
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(
+            holds_group(&dir, a),
+            "an unreadable path answered the reconciliation as an empty one"
+        );
+        std::fs::remove_file(&dir).ok();
+    }
+
+    /// Reusing the generation already on disk is the only way the unchanged-content refresh avoids the one
+    /// gap this layer cannot recover from on its own: `ReplaceFileW` removes the destination before the
+    /// replacement lands, so a failure in that gap takes away the file the standing pointer names. The reuse
+    /// is only sound while the named file really is these bytes.
+    #[test]
+    fn a_generation_is_reused_only_for_the_bytes_it_already_holds() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-live-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = dir.join("pub.example-1a2b3c4d5e.deadbeef00112233.feed");
+        let other = dir.join("pub.example-1a2b3c4d5e.00112233aabbccdd.feed");
+        std::fs::write(&body, b"[\"a\"]").unwrap();
+        std::fs::write(&other, b"[\"a\"]").unwrap();
+        let bytes = std::fs::read(&body).unwrap();
+        assert!(
+            body_is_live(&body, Some(&body), &bytes),
+            "an unchanged refresh was sent to the writer anyway"
+        );
+        assert!(
+            !body_is_live(&body, None, &bytes),
+            "a body nothing points at read as the live one"
+        );
+        assert!(
+            !body_is_live(&body, Some(&other), &bytes),
+            "another generation was read as this one"
+        );
+        assert!(
+            !body_is_live(&body, Some(&body), b"longer than the file on disk"),
+            "bytes this fetch did not write were read as standing"
+        );
+        std::fs::remove_file(&body).unwrap();
+        assert!(
+            !body_is_live(&body, Some(&body), &bytes),
+            "a pointer naming a missing file read as a live generation"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The restore is for the gap left by a failed move, not for a pointer that is still where it was. A
+    /// sidecar this pass read can be replaced by another process before this one fails, and writing the older
+    /// bytes back over it would retire a generation this run never saw.
+    #[test]
+    fn a_pointer_is_restored_only_where_the_failed_move_left_nothing() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-restore-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let side = dir.join("pub.example-1a2b3c4d5e.feed.meta.json");
+        std::fs::write(&side, b"{\"read\":1}").unwrap();
+        let raw = std::fs::read(&side).unwrap();
+        restore_pointer(&side, Some(&raw));
+        assert_eq!(
+            std::fs::read(&side).unwrap(),
+            raw,
+            "a standing pointer was rewritten"
+        );
+        // The move took the file out and the replacement never landed: the bytes read under this hold go back.
+        std::fs::write(&side, b"{\"other\":2}").unwrap();
+        let newer = std::fs::read(&side).unwrap();
+        std::fs::remove_file(&side).unwrap();
+        restore_pointer(&side, Some(&newer));
+        assert_eq!(std::fs::read(&side).unwrap(), newer, "nothing came back");
+        // Nothing was read under the hold, so nothing is invented.
+        std::fs::remove_file(&side).unwrap();
+        restore_pointer(&side, None);
+        assert!(
+            !side.exists(),
+            "a pointer that was never read was written from nothing"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A rejected address is printed by the code that rejected it, and the shapes that reach that print are
+    /// not the shapes the parser was written for: a mistyped scheme leaves `://` sitting inside what the
+    /// splitter reads as a path, so the credential never lands where the masking step looks, and a quoted
+    /// argument reaches `redact` untrimmed after validation trimmed its own copy.
+    #[test]
+    fn a_scheme_this_layer_did_not_accept_prints_no_credential() {
+        for leak in [
+            "ht!tps://tok:pw@feeds.example.org/list.json",
+            "ht ps://tok:pw@feeds.example.org/list.json",
+            "\"https://tok:pw@feeds.example.org/list.json\"",
+        ] {
+            let shown = redact(leak);
+            assert_eq!(shown, "***", "{leak} printed {shown}");
+            let printed = shown_url(leak);
+            assert_eq!(printed, "***", "{leak} printed {printed}");
+            let why = en(|| https_origin(leak)).unwrap_err().to_string();
+            assert!(!why.contains("tok"), "{leak} leaked into {why}");
+            assert!(!why.contains("pw"), "{leak} leaked into {why}");
+        }
+        // A space around a sound address used to reach this print untrimmed, which is the shape a quoted
+        // shell argument leaves behind. The credential is masked and the name survives, exactly as it does
+        // without the padding — `https_origin` trimmed its own copy all along, so the two now agree.
+        let padded = " https://tok:pw@feeds.example.org/list.json ";
+        assert_eq!(
+            redact(padded),
+            "https://***@feeds.example.org/list.json",
+            "a padded address lost the masking"
+        );
+        assert_eq!(shown_url(padded), "https://***@feeds.example.org/list.json");
+        let why = en(|| https_origin(padded)).unwrap_err().to_string();
+        assert!(!why.contains("pw"), "the rejection printed {why}");
+        assert_eq!(
+            redact("  https://feeds.example.org/list.json?token=abc  "),
+            "https://feeds.example.org/list.json",
+            "padding turned a printable address into an unprintable one"
+        );
+        // A scheme this layer does not accept is still printed as far as it can be trusted: what is refused
+        // here is the typo in front of the address, not everything behind it.
+        assert_eq!(
+            redact("ht!tps://feeds.example.org/list.json?token=abc"),
+            "ht!tps://feeds.example.org/list.json"
+        );
     }
 
     #[test]

@@ -2509,16 +2509,15 @@ fn feed_cmd(
         };
         let mut left: Vec<String> = Vec::new();
         let mut gone: Vec<String> = Vec::new();
+        // Held apart from `left` until the sweep below has run: a body that refused the pointer-driven drop
+        // can be taken seconds later by the grouped one, and a failure this command exits on has to be one
+        // the disk still agrees with.
+        let mut refused: Vec<(String, String)> = Vec::new();
         for u in &targets {
             let why = rules::feed::shown_url(u);
             match rules::feed::forget(u) {
                 Ok(()) => gone.push(why),
-                Err(e) => {
-                    if !json {
-                        println!("{}", t!("未删除 {why}：{e}", "not dropped {why}: {e}"));
-                    }
-                    left.push(format!("{why}: {e}"));
-                }
+                Err(e) => refused.push((u.clone(), format!("{why}: {e}"))),
             }
         }
         // Whatever the pointers could not account for: a generation whose sidecar is truncated or missing
@@ -2530,6 +2529,19 @@ fn feed_cmd(
             let (swept, kept) = rules::feed::forget_all();
             gone.extend(swept);
             left.extend(kept);
+            // Reconciled against the sweep rather than trusted from the earlier attempt: the grouped pass
+            // takes one hold per feed and retries what the pointer-driven drop could not, so a name whose
+            // files are gone now was a failure a moment ago and is not one the operator has to act on.
+            for (u, line) in refused.drain(..) {
+                if rules::feed::still_cached(&u) {
+                    left.push(line);
+                } else {
+                    gone.push(rules::feed::shown_url(&u));
+                }
+            }
+        }
+        for (_, line) in refused {
+            left.push(line);
         }
         // The same rule as everywhere else in this command: `--json` answers with one document on stdout
         // and nothing else, so the prose below — including which names are still on disk — goes to stderr.
@@ -2544,6 +2556,9 @@ fn feed_cmd(
                 }))?
             );
         } else {
+            for l in &left {
+                println!("{}", t!("未删除 {l}", "not dropped {l}"));
+            }
             for d in &gone {
                 println!("{}", t!("已删除缓存：{d}", "cache dropped: {d}"));
             }
