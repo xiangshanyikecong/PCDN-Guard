@@ -486,7 +486,17 @@ fn redact(u: &str) -> String {
     // rejected URL has to be looking at the same string the checks were.
     let u = u.trim();
     let sep = u.split_once("://");
-    let malformed = matches!(sep, Some((s, _)) if !is_scheme(s));
+    let malformed = match sep {
+        Some((s, _)) => !is_scheme(s),
+        // One slash where two belong: `https:/tok:pw@host/` has no `://` for this function to split on, so
+        // the credential scan below looks for the `@` in front of the *first* slash and finds only the
+        // mistyped scheme there. The text that prints as a path is the password, and a scheme-shaped prefix
+        // in front of it says the string was meant to be an address rather than a path somebody typed.
+        None => match u.split_once(':') {
+            Some((s, after)) => is_scheme(s) && after.starts_with('/'),
+            None => false,
+        },
+    };
     let (scheme, rest) = match sep {
         // Only a scheme-shaped prefix is a scheme: an address with no scheme of its own can carry `://`
         // inside its query, and reading the text before that as the scheme leaves the token in front of it
@@ -1538,12 +1548,15 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
         None => vec![side.clone()],
     };
     let mut gone = false;
-    for p in &files {
-        match std::fs::remove_file(p) {
+    // In the order that keeps the pair consistent at every step of its own deletion, not in listing order:
+    // removing the body the pointer names while another body was still to be tried leaves a sidecar pointing
+    // at a file that is not on disk, which is a cached feed every load refuses until a refresh rewrites it.
+    for p in deletion_order(&files) {
+        match std::fs::remove_file(&p) {
             Ok(()) => gone = true,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
-                let name = shown_name(p);
+                let name = shown_name(&p);
                 anyhow::bail!("{name}: {e}");
             }
         }
@@ -1564,17 +1577,39 @@ pub fn forget(url: &str) -> anyhow::Result<()> {
 /// body that refused once may be gone by the time the command answers. A directory this cannot read, or an
 /// entry inside it it cannot name, answers `true`: a failure the operator has to act on is one the disk still
 /// agrees with, and guessing the other way deletes a claim that something is left behind.
+///
+/// Asked by two names, because a feed's cache is not necessarily filed under the one this build would write.
+/// The readable half of a legacy name carried the URL's query, so a group written before it was cut sits
+/// beside the current one under a stem this build cannot reproduce; answering from the current stem alone
+/// reports such a feed as dropped in the same run whose receipts say its files stayed. The digest tail is the
+/// half of the name that has never changed, so it is asked as well.
 pub fn still_cached(url: &str) -> bool {
     let (Some(dir), Some(stem)) = (cache_dir(), stem(url)) else {
         // Not a URL this layer caches under, or no per-user directory to ask: the failure the caller is
         // reconciling stands wherever it came from.
         return true;
     };
-    holds_group(&dir, &stem)
+    let Some(tail) = crate::win::sha256_hex(url.as_bytes())
+        .ok()
+        .map(|d| d.chars().take(10).collect::<String>())
+    else {
+        return true;
+    };
+    holds_group(&dir, &stem) || holds_tail(&dir, &tail)
 }
 
 /// Whether a directory holds any file belonging to one feed's group.
 fn holds_group(dir: &Path, stem: &str) -> bool {
+    holds_mark(dir, &|s| s == stem)
+}
+
+/// Whether a directory holds any cache file whose name carries one feed's digest tail.
+fn holds_tail(dir: &Path, tail: &str) -> bool {
+    holds_mark(dir, &|s| s.rsplit('-').next() == Some(tail))
+}
+
+/// Whether a directory holds an owned cache file whose stem satisfies a predicate.
+fn holds_mark(dir: &Path, mark: &dyn Fn(&str) -> bool) -> bool {
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
         // The same split as in [`listing`]: an absent cache directory provably holds no file of the group,
@@ -1587,7 +1622,7 @@ fn holds_group(dir: &Path, stem: &str) -> bool {
         // An entry this cannot read is an entry this cannot exclude from the group.
         let Ok(e) = entry else { return true };
         let holds = match e.file_name().to_str() {
-            Some(n) => name_stem(n).as_deref() == Some(stem),
+            Some(n) => name_stem(n).is_some_and(|s| mark(&s)),
             // An entry this cannot name is an entry this cannot exclude.
             None => true,
         };
@@ -1671,16 +1706,36 @@ pub fn forget_all() -> (Vec<String>, Vec<String>) {
 /// A file that is already gone is not a failure to report — the sweep is allowed to race its own leftovers —
 /// while one that refused to go is named, by digest, beside the error that says why.
 ///
-/// The pointer is the last file removed and the only one that can be held back: a body left on disk with the
-/// sidecar that describes it gone is the orphan state this command exists to clear, and it is exactly what a
-/// sweep that deleted the pointer anyway would create.
+/// Two files are removed only by a pass that can finish the group: the sidecar, and the body it names. A body
+/// left on disk with the sidecar that describes it gone is the orphan state this command exists to clear, and
+/// a pointer left over a body it deleted is the same broken pair seen from the other end — a cached feed that
+/// every load refuses until a refresh writes a generation nobody asked for. Whatever refuses first therefore
+/// holds both back.
 fn drop_group(files: &[PathBuf]) -> (Vec<String>, Vec<String>) {
     let mut gone = Vec::new();
     let mut left = Vec::new();
-    let side = files.iter().find(|p| is_pointer(p));
+    let (bodies, live, side) = removal_plan(files);
     let mut stayed = false;
-    for p in files.iter().filter(|p| Some(*p) != side) {
+    for p in bodies.iter().chain(live.iter()).chain(side.iter()) {
         let name = shown_name(p);
+        if stayed {
+            // A file that is already gone has nothing to hold back, and a line saying it stayed would be a
+            // receipt for something that is not on the disk. The body that refused was reported on its own.
+            if p.exists() {
+                left.push(if Some(p) == side.as_ref() {
+                    t!(
+                        "{name} 未删除，同组还有内容留在磁盘上",
+                        "{name} was not dropped, because a body of its group is still on disk"
+                    )
+                } else {
+                    t!(
+                        "{name} 未删除，这一组是指针指向的内容",
+                        "{name} was not dropped, because this group's pointer names it"
+                    )
+                });
+            }
+            continue;
+        }
         match std::fs::remove_file(p) {
             Ok(()) => gone.push(name),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1688,26 +1743,6 @@ fn drop_group(files: &[PathBuf]) -> (Vec<String>, Vec<String>) {
                 stayed = true;
                 left.push(format!("{name}: {e}"));
             }
-        }
-    }
-    if let Some(p) = side {
-        let name = shown_name(p);
-        if stayed {
-            // A pointer that is already gone has nothing left to hold back, and a line saying it stayed
-            // would be a receipt for a file that is not on the disk. The body that refused to leave was
-            // reported on its own line above.
-            if p.exists() {
-                left.push(t!(
-                    "{name} 未删除，同组还有内容留在磁盘上",
-                    "{name} was not dropped, because a body of its group is still on disk"
-                ));
-            }
-        } else if let Err(e) = std::fs::remove_file(p) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                left.push(format!("{name}: {e}"));
-            }
-        } else {
-            gone.push(name);
         }
     }
     (gone, left)
@@ -1718,6 +1753,61 @@ fn is_pointer(p: &Path) -> bool {
     p.file_name()
         .map(|n| n.to_string_lossy().ends_with(".feed.meta.json"))
         .unwrap_or(false)
+}
+
+/// One group split the way a cleanup has to work with it: the bodies nothing points at, in listing order; the
+/// body the pointer names, which a removal may only reach once those left; and the pointer itself, last.
+///
+/// [`drop_group`] holds the pointer back while any body remains, which keeps a group from ending as an orphaned
+/// body — the state `feed --forget` exists to clear. The other half of that pair is which body goes last: a
+/// sweep that removed the pointed body first and then met a body it could not delete kept a pointer naming a
+/// file that is gone, which is a cached feed that loads as broken until a refresh publishes a generation nobody
+/// asked for. The split order is the one place both halves are satisfiable: whatever refuses, everything the
+/// pointer still describes is on disk beside it.
+fn removal_plan(files: &[PathBuf]) -> (Vec<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let side = files.iter().find(|p| is_pointer(p)).cloned();
+    let live = side
+        .as_deref()
+        .and_then(pointed_in_group)
+        // A body the sidecar names that is not in this listing is a body that is already gone, and there is
+        // no removal to hold back for it.
+        .filter(|p| files.iter().any(|f| f == p));
+    let bodies = files
+        .iter()
+        .filter(|p| Some(p.as_path()) != side.as_deref() && Some(p.as_path()) != live.as_deref())
+        .cloned()
+        .collect();
+    (bodies, live, side)
+}
+
+/// One group in the order a cleanup should remove it: the three parts of [`removal_plan`] end to end.
+fn deletion_order(files: &[PathBuf]) -> Vec<PathBuf> {
+    let (bodies, live, side) = removal_plan(files);
+    bodies.into_iter().chain(live).chain(side).collect()
+}
+
+/// The body a sidecar names, rebuilt from the sidecar's own path instead of from a URL.
+///
+/// [`pointed_body`] works out the readable half of the name from the subscription, which is the right source
+/// while fetching and the wrong one during a cleanup: the group on disk may have been written by an older
+/// build under a different readable half, and the pointer's stem is the only name that generation has. The
+/// digest is read rather than guessed, and a sidecar this cannot parse names nothing: the caller then treats
+/// every body of the group alike, which is the order this file had before the pair was asked to stay whole.
+fn pointed_in_group(side: &Path) -> Option<PathBuf> {
+    let stem = side
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".feed.meta.json")?;
+    let raw = read_bounded(side, MAX_META_BYTES).ok()?;
+    let meta: Meta = serde_json::from_slice(&raw).ok()?;
+    let digest = meta.sha256.trim();
+    if digest.len() < 16 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(
+        side.parent()?
+            .join(format!("{stem}.{}.feed", &digest[..16])),
+    )
 }
 
 /// The receipt for a group whose hold could not be taken: every file still there, and nothing about why.
@@ -3092,6 +3182,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Holding the pointer back while a body remains keeps one half of the pair; the order the bodies go in
+    /// keeps the other. A sweep that deleted the body the sidecar names and then met a body it could not
+    /// remove left a pointer describing a file that is not on disk, which is a cached feed every load refuses
+    /// until a refresh publishes a generation nobody asked for. Removing the named body last means a refusal
+    /// anywhere in the group leaves the standing pointer pointing at something.
+    #[test]
+    fn a_cleanup_removes_the_body_the_pointer_names_last() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-order-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = "pub.example-1a2b3c4d5e";
+        let side = dir.join(format!("{stem}.feed.meta.json"));
+        // Sorted first, which is the shape the failure needed: the listing hands the bodies over in name order,
+        // so the pointed body was the one removed before the refusal was ever reached.
+        let live = dir.join(format!("{stem}.00112233aabbccdd.feed"));
+        let stuck = dir.join(format!("{stem}.deadbeefdeadbeef.feed"));
+        std::fs::write(
+            &side,
+            br#"{"sha256":"00112233aabbccddeeff00112233aabbccddeeff00112233aabbccddeeff0011"}"#,
+        )
+        .unwrap();
+        std::fs::write(&live, b"[]").unwrap();
+        std::fs::create_dir(&stuck).unwrap();
+        let files = vec![live.clone(), stuck.clone(), side.clone()];
+        let order = deletion_order(&files);
+        assert_eq!(
+            order.as_slice(),
+            &[stuck.clone(), live.clone(), side.clone()],
+            "a cleanup that names a body deleted the generation still standing for it"
+        );
+        let (gone, left) = en(|| drop_group(&files));
+        assert!(
+            gone.is_empty(),
+            "a refusal was receipted as removed: {gone:?}"
+        );
+        assert_eq!(
+            left.len(),
+            3,
+            "one refusal, and the pair it holds back: {left:?}"
+        );
+        assert!(
+            left.iter().all(|l| l.contains("1a2b3c4d5e")),
+            "a held-back file lost the feed it belongs to: {left:?}"
+        );
+        assert!(
+            live.exists() && side.exists(),
+            "the pointer stayed over a body this cleanup deleted"
+        );
+        // The order is not a refusal to delete: once nothing stands in the way the whole group goes, the named
+        // body with its pointer after it.
+        std::fs::remove_dir(&stuck).unwrap();
+        let (g2, l2) = en(|| drop_group(&files));
+        assert_eq!(g2.len(), 2, "{g2:?} / {l2:?}");
+        assert!(l2.is_empty(), "{l2:?}");
+        assert!(
+            !live.exists() && !side.exists(),
+            "a cleared group kept a file the receipts said was gone"
+        );
+        // A sidecar that does not name a decodable digest says nothing about order, and the group keeps the
+        // one it was listed in: every body before the pointer.
+        let plain = dir.join(format!("{stem}.feed.meta.json"));
+        std::fs::write(&plain, b"{}").unwrap();
+        let again = vec![live.clone(), plain.clone()];
+        assert_eq!(
+            deletion_order(&again).as_slice(),
+            &[live.clone(), plain.clone()],
+            "an unreadable pointer reordered a group it cannot describe"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A second listing under the hold is what makes the hold mean anything, so it has two answers: the whole
     /// group, or nothing. A directory this pass cannot read is the second answer, and an empty list is the
     /// first answer wearing the second's clothes.
@@ -3190,6 +3351,66 @@ mod tests {
         std::fs::remove_file(&dir).ok();
     }
 
+    /// A feed's cache can outlive the rule that named it: an older build wrote the readable half of the name
+    /// from the host plus the path *with its query*, so such a group sits under a stem this build cannot
+    /// reproduce. Asked by the current stem alone, the reconciliation after a failed drop answers "nothing
+    /// left" for files that are on the disk, and the command prints the URL as dropped in the same run whose
+    /// receipts say its content stayed. The digest tail is the half of the name that has not changed, so it
+    /// is asked too — and a tail belongs to one feed, so a neighbour's legacy group cannot pin this one.
+    #[test]
+    fn a_legacy_group_counts_as_the_content_of_the_feed_it_belongs_to() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-tail-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = "priv.example_lists_p.json_token_abcd1234-1a2b3c4d5e";
+        let side = dir.join(format!("{legacy}.feed.meta.json"));
+        let body = dir.join(format!("{legacy}.ffeed00ffeed00ff.feed"));
+        std::fs::write(&side, b"{}").unwrap();
+        std::fs::write(&body, b"[]").unwrap();
+        let current = "priv.example-1a2b3c4d5e";
+        assert!(
+            !holds_group(&dir, current),
+            "the name this build writes found a group it did not write"
+        );
+        assert!(
+            holds_tail(&dir, "1a2b3c4d5e"),
+            "a feed's own legacy group read as nothing left on disk"
+        );
+        assert!(
+            !holds_tail(&dir, "0f1e2d3c4b"),
+            "another feed's tail was answered from these files"
+        );
+        // An orphaned body of the same list counts too: the reconciliation asks whether the feed still has
+        // anything cached, not whether it still has a pointer.
+        std::fs::remove_file(&side).unwrap();
+        assert!(
+            holds_tail(&dir, "1a2b3c4d5e"),
+            "the body alone was excluded"
+        );
+        std::fs::remove_file(&body).unwrap();
+        assert!(
+            !holds_tail(&dir, "1a2b3c4d5e"),
+            "a cleared feed was still reported as cached"
+        );
+        // A lock sidecar is not content: it ends in neither `.feed` nor `.feed.meta.json`.
+        let lock = dir.join(format!("{legacy}.feed.meta.json.pcdn-guard.lock"));
+        std::fs::write(&lock, b"").unwrap();
+        assert!(
+            !holds_tail(&dir, "1a2b3c4d5e"),
+            "a hold file was receipted as cached content"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        // The unreadable split is the same one [`holds_group`] makes: an absent directory provably holds
+        // nothing, a path in its place does not answer the question.
+        assert!(!holds_tail(&dir, "1a2b3c4d5e"));
+        std::fs::write(&dir, b"not a directory").unwrap();
+        assert!(
+            holds_tail(&dir, "1a2b3c4d5e"),
+            "an unreadable path answered the reconciliation as an empty one"
+        );
+        std::fs::remove_file(&dir).ok();
+    }
+
     /// Reusing the generation already on disk is the only way the unchanged-content refresh avoids the one
     /// gap this layer cannot recover from on its own: `ReplaceFileW` removes the destination before the
     /// replacement lands, so a failure in that gap takes away the file the standing pointer names. The reuse
@@ -3283,6 +3504,7 @@ mod tests {
             "ht!tps://tok:pw@feeds.example.org/list.json",
             "ht ps://tok:pw@feeds.example.org/list.json",
             "\"https://tok:pw@feeds.example.org/list.json\"",
+            "https:/tok:pw@feeds.example.org/list.json",
         ] {
             let shown = redact(leak);
             assert_eq!(shown, "***", "{leak} printed {shown}");
@@ -3314,6 +3536,24 @@ mod tests {
         assert_eq!(
             redact("ht!tps://feeds.example.org/list.json?token=abc"),
             "ht!tps://feeds.example.org/list.json"
+        );
+        // The one-slash shape is refused for the same reason and printed just as far: the arm above turns on a
+        // mistyped separator, not on the address behind it, and nothing credential-shaped in a path becomes
+        // secret because a separator was written short.
+        assert_eq!(
+            redact("https:/feeds.example.org/list.json"),
+            "https:/feeds.example.org/list.json"
+        );
+        assert_eq!(
+            redact("https:/feeds.example.org/a?token=abc"),
+            "https:/feeds.example.org/a",
+            "a short separator stopped cutting the query"
+        );
+        // A path, which is what a bare argument usually is, has no scheme in front of anything: the new arm
+        // must not fold it away.
+        assert_eq!(
+            redact("/srv/lists/feeds.example.org/list.json"),
+            "/srv/lists/feeds.example.org/list.json"
         );
     }
 
