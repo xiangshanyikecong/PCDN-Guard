@@ -1161,8 +1161,8 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
         .and_then(|j| serde_json::from_slice::<Meta>(j).ok())
         .and_then(|m| body_path(url, &m.sha256));
     // A refresh of unchanged content has its generation on disk already, named after the digest of these
-    // very bytes, so it is identified by the name it carries and needs no write. Skipping the one it does
-    // not need closes the case this step could not otherwise recover from: `ReplaceFileW` removes the
+    // very bytes, and `body_is_live` reads the file before it believes the name. Skipping a write that is not
+    // needed closes the case this step could not otherwise recover from: `ReplaceFileW` removes the
     // destination before it moves the replacement in, and a failure in that gap leaves the standing pointer
     // naming a file that is not there. A new digest writes over nothing, which has no such stake.
     let live = body_is_live(&body, previous.as_deref(), &bytes);
@@ -1190,13 +1190,17 @@ pub fn fetch(url: &str, expect: Option<&str>) -> anyhow::Result<(Meta, Parsed)> 
     Ok((meta, parsed))
 }
 
-/// Whether the generation the standing pointer already names is this very body, on disk, with these bytes.
-/// It is the one case where publishing has nothing to write, and the one case where a later failure must
-/// not delete the file under it.
+/// Whether the generation the standing pointer already names is this very body, with these very bytes, on
+/// disk. It is the one case where publishing has nothing to write, and the one case where a later failure
+/// must not delete the file under it.
+///
+/// The name is a digest of the content, so a file at that path is *meant* to be these bytes — and a length
+/// match is not enough to adopt it. A same-length edit beside this tool would otherwise be published as the
+/// live generation and then refused by every read, which is a working subscription reported as a dead one.
 fn body_is_live(body: &Path, named: Option<&Path>, bytes: &[u8]) -> bool {
     named == Some(body)
-        && std::fs::metadata(body)
-            .map(|m| m.len() == bytes.len() as u64)
+        && read_bounded(body, MAX_BYTES)
+            .map(|on| on == bytes)
             .unwrap_or(false)
 }
 
@@ -3215,6 +3219,18 @@ mod tests {
         assert!(
             !body_is_live(&body, Some(&body), b"longer than the file on disk"),
             "bytes this fetch did not write were read as standing"
+        );
+        // The case the name alone cannot answer: a file at the digest's path with the digest's length and
+        // somebody else's content. Adopting it publishes a generation every later read refuses.
+        std::fs::write(&body, b"[\"z\"]").unwrap();
+        assert!(
+            !body_is_live(&body, Some(&body), &bytes),
+            "a same-length edit beside this tool was read as the live generation"
+        );
+        std::fs::write(&body, &bytes).unwrap();
+        assert!(
+            body_is_live(&body, Some(&body), &bytes),
+            "the file was put back and the name still did not match"
         );
         std::fs::remove_file(&body).unwrap();
         assert!(
