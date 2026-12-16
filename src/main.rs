@@ -468,29 +468,45 @@ fn registry(path: Option<PathBuf>) -> std::sync::Arc<Registry> {
 /// while the engine dropped the row and cut nothing for it. So the precedence here is the engine's: an explicit
 /// `--rules` overrides, otherwise the configured file, otherwise the built-in table.
 ///
+/// `cfg_said` is why a config could not be read, and it only speaks where no table was named: an unreadable
+/// config means the configured rules file is unknown, which is a table this run could not have built either.
+/// A machine with no config file has not lost anything, and a `--rules` the operator typed is a table whether
+/// or not the config parses.
+///
 /// A file that cannot be read ends the engine rather than quietly narrowing it, so the built-in table this
-/// returns for that case is not the table a run uses, and counts taken from it are said as such.
+/// returns for those cases is not the table a run uses, and counts taken from it are said as such.
 fn status_registry(
     flag: Option<PathBuf>,
     cfg: Option<&Config>,
+    cfg_said: Option<&str>,
 ) -> (std::sync::Arc<Registry>, Option<String>) {
     let named = flag
         .clone()
         .or_else(|| cfg.and_then(|c| c.rules.as_ref().map(PathBuf::from)));
     let Some(p) = named else {
-        return (std::sync::Arc::new(Registry::builtin()), None);
+        return (
+            std::sync::Arc::new(Registry::builtin()),
+            cfg_said.map(built_in_counts_note),
+        );
     };
     match Registry::builtin().with_file(&p) {
         Ok(r) => (std::sync::Arc::new(r), None),
         Err(e) => (
             std::sync::Arc::new(Registry::builtin()),
-            Some(t!(
-                "规则文件 {p:?} 不可用（{e}）：下面的计数来自内置规则表，那不是本次运行用的表",
-                "the rules file {p:?} is not usable ({e}); the counts below come from the built-in table, \
-                 which is not the table this run would use"
-            )),
+            Some(built_in_counts_note(&t!(
+                "规则文件 {p:?} 不可用（{e}）",
+                "the rules file {p:?} is not usable ({e})"
+            ))),
         ),
     }
+}
+
+/// The half every unusable-table reason shares: what the counts below therefore are.
+fn built_in_counts_note(why: &str) -> String {
+    t!(
+        "{why}：下面的计数来自内置规则表，那不是本次运行用的表",
+        "{why}; the counts below come from the built-in table, which is not the table this run would use"
+    )
 }
 
 /// A residual rate for an operator's line, or the phrase that says there was no rate to read.
@@ -2969,24 +2985,26 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
     // `Engine::start` builds — `cfg.rules` over the built-ins, subscribed rows after — and both reports answer
     // the same question, one of them machine-parsed: which names on this machine came from somebody else's
     // server, and which of them a run would actually take.
+    let mut cfg_said: Option<String> = None;
     let fcfg = match Config::default_path().filter(|p| p.exists()) {
         Some(p) => match Config::load(&p) {
             Ok(c) => Some(c),
             Err(e) => {
                 // A diagnostic, not part of the report: `status --json` is what a dashboard reads, and a
                 // sentence ahead of the document makes the pipe fail on a machine whose config has a
-                // comma in the wrong place.
-                eprintln!(
-                    "config: {} is not usable ({e}); feeds reported from the cache only, and the rule \
-                     counts from the built-ins",
-                    p.display()
-                );
+                // comma in the wrong place. The document carries the same failure in `rules_note`.
+                let path = p.display();
+                eprintln!("config: {path} is not usable ({e}); feeds reported from the cache only",);
+                cfg_said = Some(t!(
+                    "配置文件 {path} 不可用（{e}）",
+                    "the config file {path} is not usable ({e})"
+                ));
                 None
             }
         },
         None => None,
     };
-    let (reg, rules_note) = status_registry(rules, fcfg.as_ref());
+    let (reg, rules_note) = status_registry(rules, fcfg.as_ref(), cfg_said.as_deref());
     let hosts_file = hosts::path();
     let hosts_text = hosts_file.as_ref().and_then(|f| std::fs::read(f).ok());
     let sinkholed: Vec<String> = hosts_text
@@ -3989,7 +4007,7 @@ mod tests {
         };
         let base = crate::rules::Registry::builtin().rules.len();
         let mut cfg = config::Config::default();
-        let (plain, note) = status_registry(None, Some(&cfg));
+        let (plain, note) = status_registry(None, Some(&cfg), None);
         assert_eq!(
             plain.rules.len(),
             base,
@@ -4007,7 +4025,7 @@ mod tests {
         )
         .unwrap();
         cfg.rules = Some(file.to_string_lossy().into_owned());
-        let (reg, note) = status_registry(None, Some(&cfg));
+        let (reg, note) = status_registry(None, Some(&cfg), None);
         assert!(
             note.is_none(),
             "a readable rules file was reported as broken"
@@ -4029,7 +4047,7 @@ mod tests {
         // An explicit flag still wins over the config, which is what every acting command does.
         let flag = dir.join("flag.json");
         std::fs::write(&flag, "[]").unwrap();
-        let (over, note) = status_registry(Some(flag), Some(&cfg));
+        let (over, note) = status_registry(Some(flag), Some(&cfg), None);
         assert!(
             note.is_none(),
             "an explicit empty table was called unusable"
@@ -4041,10 +4059,10 @@ mod tests {
         );
         // A configured file that cannot be read is the engine's failure, so built-in counts have to say so.
         cfg.rules = Some(dir.to_string_lossy().into_owned());
-        let (gone, _) = status_registry(None, Some(&cfg));
+        let (gone, _) = status_registry(None, Some(&cfg), None);
         assert_eq!(gone.rules.len(), base);
         let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
-            status_registry(None, Some(&cfg))
+            status_registry(None, Some(&cfg), None)
                 .1
                 .expect("an unreadable rules file left the report silent")
         });
@@ -4057,11 +4075,46 @@ mod tests {
             "the note printed a path it did not need: {en}"
         );
         let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || {
-            status_registry(None, Some(&cfg))
+            status_registry(None, Some(&cfg), None)
                 .1
                 .expect("the Chinese note was missing")
         });
         assert!(zh.contains("内置规则表"), "{zh}");
+        // A config that will not load is a table the run could not have built either, and the report says so.
+        let broken = "the config file C:\\x\\config.json is not usable (a comma went missing)";
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            status_registry(None, None, Some(broken))
+                .1
+                .expect("a broken config left the report silent")
+        });
+        assert!(
+            en.contains("a comma went missing"),
+            "the note lost the reason: {en}"
+        );
+        assert!(
+            en.contains("not the table this run would use"),
+            "built-in counts after a broken config were reported as the run's: {en}"
+        );
+        let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || {
+            status_registry(None, None, Some("配置文件不可用"))
+                .1
+                .expect("the Chinese note was missing")
+        });
+        assert!(zh.contains("内置规则表"), "{zh}");
+        // A table the operator named with their own command line is a table, config or no config.
+        let (kept, note) = status_registry(Some(file), None, Some(broken));
+        assert!(
+            note.is_none(),
+            "an explicit --rules table was called into question: {note:?}"
+        );
+        assert_eq!(kept.rules.len(), base + 1);
+        // No config file is not a failure, and must not read as one.
+        let (absent, note) = status_registry(None, None, None);
+        assert_eq!(absent.rules.len(), base);
+        assert!(
+            note.is_none(),
+            "an absent config produced a warning: {note:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }
