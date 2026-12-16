@@ -932,6 +932,19 @@ impl ReadHold {
         let h = open_with(path, GENERIC_READ, FILE_SHARE_READ)?;
         Ok(ReadHold(h))
     }
+
+    /// `GENERIC_READ` with an empty share mask: the file is there, the directory lists it and
+    /// `metadata` describes it, and nobody else can open it at all.
+    ///
+    /// The shape a cache read has to survive. A sidecar held this way is a file whose content the
+    /// cleanup cannot ask about, which is a different problem from a sidecar that is missing — and
+    /// answering the missing-file question for it orders the group against its live generation.
+    pub(crate) fn exclusive(path: &std::path::Path) -> std::io::Result<ReadHold> {
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_MODE;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        let h = open_with(path, GENERIC_READ, FILE_SHARE_MODE(0))?;
+        Ok(ReadHold(h))
+    }
 }
 
 #[cfg(test)]
@@ -983,6 +996,50 @@ fn os_err(code: i32) -> std::io::Error {
 /// ERROR_FILE_NOT_FOUND, 3 ERROR_PATH_NOT_FOUND.
 fn not_there(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(2) | Some(3))
+}
+
+/// SHA-256 of a buffer as lowercase hex, through the OS's own CNG provider.
+///
+/// A fetched rule list decides what an elevated process cuts, so the exact bytes an operator
+/// approved have to be nameable later — and the one implementation worth trusting in a tool that
+/// writes the hosts file is the one Microsoft ships and patches, not a new crate in the tree.
+///
+/// One-shot on purpose: a fetch is size-capped by the caller, so a whole document in memory is the
+/// bounded case this API is good at.
+pub fn sha256_hex(bytes: &[u8]) -> anyhow::Result<String> {
+    use windows::Win32::Security::Cryptography::{
+        BCryptCloseAlgorithmProvider, BCryptHash, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE,
+        BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS, BCRYPT_SHA256_ALGORITHM,
+    };
+    let mut out = [0u8; 32];
+    unsafe {
+        let mut h = BCRYPT_ALG_HANDLE::default();
+        let st = BCryptOpenAlgorithmProvider(
+            &mut h,
+            BCRYPT_SHA256_ALGORITHM,
+            windows::core::PCWSTR::null(),
+            BCRYPT_OPEN_ALGORITHM_PROVIDER_FLAGS(0),
+        );
+        if st.0 != 0 {
+            let s = st.0;
+            anyhow::bail!(t!(
+                "系统 SHA-256 提供者打不开：NTSTATUS 0x{s:08x}",
+                "the system SHA-256 provider would not open: NTSTATUS 0x{s:08x}"
+            ));
+        }
+        let st = BCryptHash(h, None, bytes, &mut out);
+        // The provider is a raw handle nothing closes for us. A fetch is rare, but a panel that
+        // refreshes on a timer would leak one handle per press if this line were dropped.
+        let _ = BCryptCloseAlgorithmProvider(h, 0);
+        if st.0 != 0 {
+            let s = st.0;
+            anyhow::bail!(t!(
+                "系统 SHA-256 计算失败：NTSTATUS 0x{s:08x}",
+                "the system SHA-256 failed: NTSTATUS 0x{s:08x}"
+            ));
+        }
+    }
+    Ok(out.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// The calling thread's last Win32 error, named. APIs that report failure through a sentinel

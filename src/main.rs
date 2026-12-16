@@ -178,6 +178,28 @@ enum Cmd {
         #[arg(long)]
         path: Option<PathBuf>,
     },
+    /// Subscribe-style rule lists: fetch, inspect, or drop a cached one
+    Feed {
+        /// Fetch this one list instead of the ones the config declares
+        #[arg(long)]
+        url: Option<String>,
+        /// Refuse to publish unless the body hashes to this SHA-256
+        #[arg(long, requires = "url")]
+        pin: Option<String>,
+        /// Report what is cached, without touching the network
+        #[arg(long)]
+        show: bool,
+        /// Machine-readable cache report
+        #[arg(long)]
+        json: bool,
+        /// Drop a cached list (needs --url), or every cached list with --all
+        #[arg(long)]
+        forget: bool,
+        /// All lists at once: the ones the config declares when fetching, the ones the cache holds
+        /// when forgetting — which is how a list removed from the file still gets cleaned up
+        #[arg(long)]
+        all: bool,
+    },
     /// What the guard can currently see and touch
     Status {
         #[arg(long)]
@@ -264,6 +286,14 @@ fn main() -> anyhow::Result<()> {
             dry_run,
         } => gui::run(load_config(config, mode, interval, lang)?, dry_run),
         Cmd::Config { init, path } => config_cmd(init, path),
+        Cmd::Feed {
+            url,
+            pin,
+            show,
+            json,
+            forget,
+            all,
+        } => feed_cmd(url, pin, show, json, forget, all),
         Cmd::Status { rules, json } => status_cmd(rules, json),
         Cmd::Probe { seconds, dump } => probe_cmd(seconds, dump),
     }
@@ -426,6 +456,57 @@ fn registry(path: Option<PathBuf>) -> std::sync::Arc<Registry> {
         None => Registry::builtin(),
     };
     std::sync::Arc::new(reg)
+}
+
+/// The table `status` counts against, and the sentence it owes when that table could not be built.
+///
+/// [`registry`] answers for the commands that act, where the operator names the file on the command line.
+/// `status` reports a run it is not part of, and the run has its own source:
+/// [`crate::guard::Engine::start`] lays `cfg.rules` over the built-ins and only then adds the subscribed rows.
+/// Built the flag's way, `status` asked [`Registry::admits`] about the wrong table — a feed row whose id one of
+/// the local file's rules already holds was counted as loaded, and the per-list line called that list in effect
+/// while the engine dropped the row and cut nothing for it. So the precedence here is the engine's: an explicit
+/// `--rules` overrides, otherwise the configured file, otherwise the built-in table.
+///
+/// `cfg_said` is why a config could not be read, and it only speaks where no table was named: an unreadable
+/// config means the configured rules file is unknown, which is a table this run could not have built either.
+/// A machine with no config file has not lost anything, and a `--rules` the operator typed is a table whether
+/// or not the config parses.
+///
+/// A file that cannot be read ends the engine rather than quietly narrowing it, so the built-in table this
+/// returns for those cases is not the table a run uses, and counts taken from it are said as such.
+fn status_registry(
+    flag: Option<PathBuf>,
+    cfg: Option<&Config>,
+    cfg_said: Option<&str>,
+) -> (std::sync::Arc<Registry>, Option<String>) {
+    let named = flag
+        .clone()
+        .or_else(|| cfg.and_then(|c| c.rules.as_ref().map(PathBuf::from)));
+    let Some(p) = named else {
+        return (
+            std::sync::Arc::new(Registry::builtin()),
+            cfg_said.map(built_in_counts_note),
+        );
+    };
+    match Registry::builtin().with_file(&p) {
+        Ok(r) => (std::sync::Arc::new(r), None),
+        Err(e) => (
+            std::sync::Arc::new(Registry::builtin()),
+            Some(built_in_counts_note(&t!(
+                "规则文件 {p:?} 不可用（{e}）",
+                "the rules file {p:?} is not usable ({e})"
+            ))),
+        ),
+    }
+}
+
+/// The half every unusable-table reason shares: what the counts below therefore are.
+fn built_in_counts_note(why: &str) -> String {
+    t!(
+        "{why}：下面的计数来自内置规则表，那不是本次运行用的表",
+        "{why}; the counts below come from the built-in table, which is not the table this run would use"
+    )
 }
 
 /// A residual rate for an operator's line, or the phrase that says there was no rate to read.
@@ -841,20 +922,40 @@ fn block_domain(
     };
     let real: Vec<IpAddr> = addrs.iter().copied().filter(|a| pinnable(*a)).collect();
     let file = hosts_path()?;
+    let mut hosts_refused = false;
     if !no_hosts {
         let r = hosts::apply(&file, std::slice::from_ref(&write))?;
+        hosts_refused = r
+            .refused
+            .iter()
+            .any(|x| x == &write || x.starts_with(&format!("{write} ")));
         if let Some(w) = &suffix {
-            out.push(format!(
-                "hosts: {w} is a suffix, which hosts cannot express — sinkholed the apex {write} instead"
+            // The apex line is a claim about the file, so it waits for the report that says the entry went
+            // in — added now or already there — rather than repeating the intention the operator stated.
+            if !hosts_refused {
+                out.push(format!(
+                    "hosts: {w} is a suffix, which hosts cannot express — sinkholed the apex {write} instead"
+                ));
+            }
+        }
+        for x in &r.released {
+            let why = x.clone();
+            out.push(t!(
+                "hosts：{why} 是受保护的分发域名，早前写入的条目已撤下",
+                "hosts: took {why} out of the region — this build protects that name"
             ));
         }
-        match r.added.first() {
-            Some(_) => out.push(format!(
+        match (r.added.first(), hosts_refused) {
+            (Some(_), _) => out.push(format!(
                 "hosts: {write} -> {} in {}",
                 hosts::SINK4,
                 file.display()
             )),
-            None => out.push(format!(
+            // The refusal below says what happened. "Already sinkholed" here would describe an entry
+            // this build refuses to write, and the operator would go and look for a block that is not
+            // in the file.
+            (None, true) => {}
+            (None, false) => out.push(format!(
                 "hosts: {write} already sinkholed in {}",
                 file.display()
             )),
@@ -863,6 +964,9 @@ fn block_domain(
             out.push(format!("hosts: original kept at {}", b.display()));
         }
         for x in &r.refused {
+            // A refusal is the receipt for the one thing this call did not do, and it is printed whether or
+            // not the name came from widening a suffix: a run that pinned addresses and quietly dropped the
+            // name the operator typed is the run they have to be able to see.
             out.push(format!("hosts: refused {x}"));
         }
     } else {
@@ -898,10 +1002,22 @@ fn block_domain(
             }
         }
     }
-    if pinned.is_empty() && no_hosts {
-        // With hosts skipped, the pin *is* the block. Reporting success having installed nothing
-        // would leave the operator defending a peer that was never touched.
-        anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
+    if pinned.is_empty() && (no_hosts || hosts_refused) {
+        // Both halves below are a nonzero exit, and the lines above may describe a change that already
+        // happened: a protected entry taken out of hosts is a file the operator has to know was edited.
+        // Printing the report first keeps the failure the failure and loses the receipt.
+        println!("{}", out.join("\n"));
+        if no_hosts {
+            // With hosts skipped, the pin *is* the block. Reporting success having installed nothing
+            // would leave the operator defending a peer that was never touched.
+            anyhow::bail!("{d}: no WFP filter was installed, so nothing was blocked");
+        }
+        // The other half of the same promise: hosts was not allowed to take the name, so a quiet
+        // success here reports a block that exists in neither layer.
+        anyhow::bail!(t!(
+            "{d}：hosts 拒绝写入这个域名，也没有装上 WFP 过滤器，等于没有阻断",
+            "{d}: hosts refused this name and no WFP filter went in, so nothing was blocked"
+        ));
     }
     // A ledger that refuses the pins hides them from `unblock --domain`, which finds filters only
     // through the record. The hosts half really did land and is undone by that same command, so the
@@ -2404,6 +2520,344 @@ fn guard_cmd(
     guard::run(load_config(config, mode, interval, lang)?, windows, dry_run)
 }
 
+/// Fetch, inspect, or drop a subscribed rule list.
+///
+/// Nothing here decides what the guard enforces: it moves bytes into the cache and reports what they
+/// turned into. Enabling a cached list is the config's job (`feeds` plus `use_feeds`), because the
+/// alternative is a command that silently changes what an elevated process cuts.
+fn feed_cmd(
+    url: Option<String>,
+    pin: Option<String>,
+    show: bool,
+    json: bool,
+    forget: bool,
+    all: bool,
+) -> anyhow::Result<()> {
+    let cfg = match Config::default_path().filter(|p| p.exists()) {
+        Some(p) => Config::load(&p).unwrap_or_else(|e| {
+            eprintln!("[config] {}: {e}", p.display());
+            Config::default()
+        }),
+        None => Config::default(),
+    };
+    // `--show` reads the cache and nothing else, so it still answers on a machine with no network.
+    if show || (url.is_none() && !forget && !all) {
+        return feed_show(&cfg, url.as_deref(), json);
+    }
+    if forget {
+        let targets: Vec<String> = match (&url, all) {
+            (Some(u), _) => vec![u.clone()],
+            // Every URL the cache holds, read off the sidecars rather than off the config: a list removed
+            // from the file is the one nobody would name by hand, and a declared URL that was never fetched
+            // has nothing on disk to drop.
+            (None, true) => rules::feed::cached_urls(),
+            (None, false) => {
+                anyhow::bail!(t!(
+                    "删除订阅缓存需要 --url，或明确用 --all 删除全部",
+                    "dropping a cached feed needs --url, or --all to mean every cached one"
+                ))
+            }
+        };
+        let mut left: Vec<String> = Vec::new();
+        let mut gone: Vec<String> = Vec::new();
+        // Held apart from `left` until the sweep below has run: a body that refused the pointer-driven drop
+        // can be taken seconds later by the grouped one, and a failure this command exits on has to be one
+        // the disk still agrees with.
+        let mut refused: Vec<(String, String)> = Vec::new();
+        for u in &targets {
+            let why = rules::feed::shown_url(u);
+            match rules::feed::forget(u) {
+                Ok(()) => gone.push(why),
+                Err(e) => refused.push((u.clone(), format!("{why}: {e}"))),
+            }
+        }
+        // Whatever the pointers could not account for: a generation whose sidecar is truncated or missing
+        // never reaches `cached_urls`, and a cleanup that exits successfully with it still in the cache
+        // directory is a cleanup step that got reported as finished. One hold per feed covers a body and its
+        // pointer together, so a refresh running beside this cannot have a new generation deleted out from
+        // under it.
+        if url.is_none() && all {
+            let (swept, kept) = rules::feed::forget_all();
+            gone.extend(swept);
+            left.extend(kept);
+            // Reconciled against the sweep rather than trusted from the earlier attempt: the grouped pass
+            // takes one hold per feed and retries what the pointer-driven drop could not, so a name whose
+            // files are gone now was a failure a moment ago and is not one the operator has to act on.
+            for (u, line) in refused.drain(..) {
+                if rules::feed::still_cached(&u) {
+                    left.push(line);
+                } else {
+                    gone.push(rules::feed::shown_url(&u));
+                }
+            }
+        }
+        for (_, line) in refused {
+            left.push(line);
+        }
+        // The same rule as everywhere else in this command: `--json` answers with one document on stdout
+        // and nothing else, so the prose below — including which names are still on disk — goes to stderr.
+        if json {
+            for l in &left {
+                eprintln!("{l}");
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "dropped": gone, "left": left,
+                }))?
+            );
+        } else {
+            for l in &left {
+                println!("{}", t!("未删除 {l}", "not dropped {l}"));
+            }
+            for d in &gone {
+                println!("{}", t!("已删除缓存：{d}", "cache dropped: {d}"));
+            }
+            println!(
+                "{}",
+                t!(
+                "缓存删掉不等于解除处置：已经写进 hosts 的域名用 unblock --domain 或 unblock-all 还原",
+                "dropping a cache is not a release: names already in the hosts file go back through \
+                 `unblock --domain` or `unblock-all`"
+            )
+            );
+        }
+        // A command that says what it could not do and still exits 0 is a cleanup step that gets
+        // reported as finished. The names that are still on disk are the part worth a non-zero exit.
+        if !left.is_empty() {
+            let n = left.len();
+            let list = left.join(", ");
+            anyhow::bail!(t!(
+                "{n} 份订阅缓存没有删掉：{list}",
+                "{n} cached feed(s) could not be dropped: {list}"
+            ));
+        }
+        return Ok(());
+    }
+    let targets: Vec<String> = match &url {
+        Some(u) => vec![u.clone()],
+        None => feed_list(&cfg),
+    };
+    if targets.is_empty() {
+        anyhow::bail!(t!(
+            "配置里没有订阅地址：在 config.json 的 \"feeds\" 里写一个 https 清单地址",
+            "the config names no feed: put an https list URL in \"feeds\" in config.json"
+        ));
+    }
+    let mut failed = 0usize;
+    let mut docs: Vec<rules::feed::Meta> = Vec::new();
+    for u in &targets {
+        match rules::feed::fetch(u, pin.as_deref()) {
+            Ok((meta, _)) => {
+                let declared = cfg.feeds.iter().any(|x| x == &meta.url);
+                if json {
+                    // The receipt is printed on the same stdout a dashboard keeps, and a private list is
+                    // often addressed `list.json?token=…`: what leaves here is the report projection, not
+                    // the string the cache is named after.
+                    docs.push(meta.for_report());
+                } else {
+                    print_feed_fetched(&meta, cfg.use_feeds, declared);
+                }
+            }
+            Err(e) => {
+                failed += 1;
+                // A rejected URL is repeated through `shown_url`, not as typed: the one string a
+                // subscription can carry that must not reach a scrollback is a `user:token@` in front of
+                // the host, and this line is exactly where an operator looks.
+                let why = rules::feed::shown_url(u);
+                if json {
+                    eprintln!(
+                        "{}",
+                        t!("订阅 {why} 失败：{e}", "the feed {why} failed: {e}")
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        t!("订阅 {why} 失败：{e}", "the feed {why} failed: {e}")
+                    );
+                    // The only claim this line can make is the one the disk supports. A refresh that lost its
+                    // pointer may still have a generation readable beside it, and a cache with neither leaves
+                    // nothing to load; asserting either answer without asking is how a failure receipt ends up
+                    // contradicting `feed --show` on the same machine. Asked through `load`, not through the
+                    // sidecar: a pointer that parses while its body is gone or no longer matches its digest is
+                    // a cache that does not read, and this line is a claim about what a restart can enforce.
+                    let holds = rules::feed::load(u).is_ok();
+                    println!(
+                        "{}",
+                        if holds {
+                            t!(
+                                "上一次的缓存仍读得到，规则表未改动",
+                                "the previous cache still reads; no rule table was changed"
+                            )
+                        } else {
+                            t!(
+                                "这个订阅当前没有读得出的缓存代，规则表未改动",
+                                "this feed has no cached generation that reads right now; no rule table was \
+                                 changed"
+                            )
+                        }
+                    );
+                }
+            }
+        }
+    }
+    // `--json` answers with a document. Prose in front of it is not a courtesy, it is a parse error for
+    // whatever piped this into a dashboard.
+    if !docs.is_empty() {
+        println!("{}", serde_json::to_string_pretty(&docs)?);
+        return Ok(());
+    }
+    if failed == targets.len() {
+        anyhow::bail!(t!("{failed} 个订阅全部失败", "all {failed} feed(s) failed"));
+    }
+    Ok(())
+}
+
+/// The URLs a run would fetch: everything the config declares.
+fn feed_list(cfg: &Config) -> Vec<String> {
+    cfg.feeds.clone()
+}
+
+fn feed_show(cfg: &Config, one: Option<&str>, json: bool) -> anyhow::Result<()> {
+    let mut metas = rules::feed::cached();
+    if let Some(u) = one {
+        if let Some(m) = rules::feed::read_meta(u) {
+            metas.retain(|x| x.url != m.url);
+            metas.push(m);
+        }
+    }
+    if json {
+        let out: Vec<_> = metas.iter().map(|m| m.for_report()).collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if metas.is_empty() {
+        println!(
+            "{}",
+            t!(
+                "缓存里没有订阅清单；内置规则照常生效",
+                "no subscribed list is cached; the built-in rules stand as they are"
+            )
+        );
+        println!(
+            "{}",
+            t!(
+                "取一份：pcdn-guard feed --url https://…/list.json",
+                "fetch one: pcdn-guard feed --url https://…/list.json"
+            )
+        );
+        return Ok(());
+    }
+    let in_effect = if cfg.use_feeds && !cfg.feeds.is_empty() {
+        t!("启用", "enabled")
+    } else {
+        t!("未启用", "disabled")
+    };
+    let n = metas.len();
+    println!(
+        "{}",
+        t!(
+            "已缓存订阅 {n} 份，当前配置{in_effect}",
+            "{n} subscribed list(s) cached; the current config has them {in_effect}"
+        )
+    );
+    for m in &metas {
+        let declared = !m.url.is_empty() && cfg.feeds.iter().any(|u| u == &m.url);
+        print_feed_meta(m, declared);
+    }
+    Ok(())
+}
+
+/// One cached feed, as a block of lines. The counts are the point: an operator deciding whether to
+/// trust a list needs to see what was *dropped* from it, not only what came in.
+fn print_feed_meta(m: &rules::feed::Meta, declared: bool) {
+    let age = m.shown_age();
+    let stale = if m.stale() {
+        t!("（已过期）", " (stale)")
+    } else {
+        String::new()
+    };
+    let state = if declared {
+        t!("配置已声明", "declared in config")
+    } else {
+        t!("配置未声明", "not declared in config")
+    };
+    let a = m.shown();
+    let r = m.rules;
+    let e = m.endpoints;
+    let fmt = m.format.clone();
+    let b = m.bytes;
+    let digest: String = m.sha256.chars().take(16).collect();
+    let (d, s2, o, k, p) = (
+        m.delivery,
+        m.syntax,
+        m.over_cap,
+        m.shadowed,
+        m.process_count,
+    );
+    println!("  {}", rules::feed::shown_url(&m.url));
+    println!(
+        "{}",
+        t!(
+            "    {a}：{r} 条规则 / {e} 个端点，{age}{stale}，{state}",
+            "    {a}: {r} rule(s) / {e} endpoint(s), {age}{stale}, {state}"
+        )
+    );
+    println!(
+        "{}",
+        t!(
+            "    指纹 {digest}（{fmt}，{b} 字节）",
+            "    digest {digest} ({fmt}, {b} bytes)"
+        )
+    );
+    if d + s2 + o + k + p > 0 {
+        println!("{}", t!(
+            "    已忽略：分发域名 {d} 条、格式不符 {s2} 条、超出上限 {o} 条、与内置同名 {k} 条、只点名进程 {p} 条",
+            "    skipped: {d} delivery name(s), {s2} malformed, {o} over the cap, {k} shadowed by a built-in, \
+             {p} naming only a process"
+        ));
+    }
+}
+
+/// What a fetch just produced, and what it will and will not do.
+///
+/// `enabled` is `use_feeds` and `declared` is whether the config names this URL: a list fetched from the
+/// command line is cached but unused, and saying "declared in config" over it would send the operator
+/// off to look for a setting they never wrote.
+fn print_feed_fetched(m: &rules::feed::Meta, enabled: bool, declared: bool) {
+    let host = rules::feed::shown_url(&m.url);
+    let r = m.rules;
+    let e = m.endpoints;
+    let a = m.shown();
+    println!(
+        "{}",
+        t!(
+            "订阅已缓存：{host} → {r} 条规则 / {e} 个端点（{a}）",
+            "feed cached: {host} → {r} rule(s) / {e} endpoint(s) ({a})"
+        )
+    );
+    println!(
+        "{}",
+        t!(
+        "远程清单只给名字与出处：进程匹配会被去掉，端点进隔离层，要切断它请用 block --domain <域名>；处置仍看本地规则",
+        "a remote list supplies names and attribution only: its process matchers are dropped, its endpoints \
+         land in the quarantine, and cutting one is your call through `block --domain <name>`; enforcement stays local"
+    )
+    );
+    if !enabled {
+        println!(
+            "{}",
+            t!(
+                "本次运行不会加载它：需要 config.json 里 \"use_feeds\": true",
+                "no run loads it yet: that needs \"use_feeds\": true in config.json"
+            )
+        );
+    }
+    if m.delivery + m.syntax + m.over_cap + m.shadowed + m.process_count > 0 {
+        print_feed_meta(m, declared);
+    }
+}
+
 fn config_cmd(init: bool, path: Option<PathBuf>) -> anyhow::Result<()> {
     let p = match path.or_else(Config::default_path) {
         Some(p) => p,
@@ -2468,6 +2922,9 @@ struct StatusReport {
     vendor_rules: usize,
     vendor_domains: usize,
     meeting_floor: usize,
+    /// Set when the rules file a run would use could not be read: the counts above are then the built-in
+    /// table, which is not the table enforcement matches against. `null` when they are the same table.
+    rules_note: Option<String>,
     wfp: &'static str,
     wfp_error: Option<String>,
     filters: Vec<FilterReport>,
@@ -2477,6 +2934,19 @@ struct StatusReport {
     hosts_backup: Option<String>,
     throttled: Vec<ThrottleReport>,
     blocked_images: Vec<String>,
+    /// Cached subscription lists, as the sidecar describes them. Reported whether or not they are in
+    /// effect, and with `feeds_enabled` beside them: a support report that showed only the count of
+    /// rules could not tell a fetched list from a built-in one.
+    feeds: Vec<rules::feed::Meta>,
+    feeds_enabled: bool,
+    /// Endpoints and rows the cache holds, summed from the sidecars — a list that was refused at load
+    /// still counts here, because these bytes are on disk.
+    feeds_cached_rules: usize,
+    feeds_cached_endpoints: usize,
+    /// What a run would actually merge. The difference between the two pairs *is* the feed that failed;
+    /// one number alone cannot say whether an empty table means "never fetched" or "fetched, refused".
+    feeds_loaded_rules: usize,
+    feeds_loaded_endpoints: usize,
 }
 
 #[derive(serde::Serialize)]
@@ -2494,8 +2964,47 @@ struct ThrottleReport {
     running: bool,
 }
 
+/// What a stale cached feed adds to its line.
+///
+/// The cache decides the age; the run decides whether the content is still in force. Printing the strong
+/// phrase beside a list whose rows never reached the table contradicts the line above it — `not loaded` with
+/// zero rules — and sends an operator looking for a merge that did not happen.
+fn stale_note(used: bool) -> String {
+    if used {
+        t!(
+            "（过期，仍按上次内容）",
+            " (stale, last content still used)"
+        )
+    } else {
+        t!("（过期）", " (stale)")
+    }
+}
+
 fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
-    let reg = registry(rules);
+    // Read before the registry and before the JSON branch: the table these counts answer for is the one
+    // `Engine::start` builds — `cfg.rules` over the built-ins, subscribed rows after — and both reports answer
+    // the same question, one of them machine-parsed: which names on this machine came from somebody else's
+    // server, and which of them a run would actually take.
+    let mut cfg_said: Option<String> = None;
+    let fcfg = match Config::default_path().filter(|p| p.exists()) {
+        Some(p) => match Config::load(&p) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                // A diagnostic, not part of the report: `status --json` is what a dashboard reads, and a
+                // sentence ahead of the document makes the pipe fail on a machine whose config has a
+                // comma in the wrong place. The document carries the same failure in `rules_note`.
+                let path = p.display();
+                eprintln!("config: {path} is not usable ({e}); feeds reported from the cache only",);
+                cfg_said = Some(t!(
+                    "配置文件 {path} 不可用（{e}）",
+                    "the config file {path} is not usable ({e})"
+                ));
+                None
+            }
+        },
+        None => None,
+    };
+    let (reg, rules_note) = status_registry(rules, fcfg.as_ref(), cfg_said.as_deref());
     let hosts_file = hosts::path();
     let hosts_text = hosts_file.as_ref().and_then(|f| std::fs::read(f).ok());
     let sinkholed: Vec<String> = hosts_text
@@ -2589,6 +3098,38 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
         })
         .collect();
 
+    // No config, or a config that declares nothing: the cache is still worth naming, or an operator
+    // who fetched a list and then deleted the config sees no trace of either.
+    let (feed_rows, feed_metas, feed_notes) = match &fcfg {
+        Some(c) if !c.feeds.is_empty() => rules::feed::load_all(&c.feeds),
+        _ => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let feeds_enabled = fcfg
+        .as_ref()
+        .is_some_and(|c| c.use_feeds && !c.feeds.is_empty());
+    // Two questions, two numbers, read from two places. The sidecars say what the cache *holds* — a list
+    // whose body stopped matching its recorded digest is still a cached list, and taking the figure from
+    // the load results would report it as never fetched at all. `feed_rows` says what a run would *merge*.
+    let on_disk = rules::feed::cached();
+    let cached_rules: usize = on_disk.iter().map(|m| m.rules).sum();
+    let cached_endpoints: usize = on_disk.iter().map(|m| m.endpoints).sum();
+    // Loaded means merged, and merged means *this* table: the engine lays the operator's file over the
+    // built-ins first and only then adds the subscribed rows, so a row answering to a local rule's id is
+    // cached, counted by its sidecar, and absent from every verdict. Summing `feed_rows` here reported a
+    // subscription the run had refused; asking the same registry the merge uses answers with what is in.
+    //
+    // Held as rows rather than reduced to two totals here, because the per-list line below asks the same
+    // question one list at a time.
+    let admitted = if feeds_enabled {
+        reg.admits(&feed_rows)
+    } else {
+        Vec::new()
+    };
+    let (loaded_rules, loaded_endpoints) = (
+        admitted.len(),
+        admitted.iter().map(|r| r.domains.len()).sum(),
+    );
+
     if json {
         println!(
             "{}",
@@ -2609,6 +3150,7 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                     .count(),
                 vendor_domains: vendor_domains.len(),
                 meeting_floor: config::MEETING.len() + config::MEETING_PATHS.len(),
+                rules_note,
                 wfp,
                 wfp_error,
                 filters,
@@ -2620,6 +3162,12 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
                 hosts_backup: hosts_backup.map(|b| b.to_string_lossy().into_owned()),
                 throttled,
                 blocked_images: blocked,
+                feeds: on_disk.iter().map(|m| m.for_report()).collect(),
+                feeds_enabled,
+                feeds_cached_rules: cached_rules,
+                feeds_cached_endpoints: cached_endpoints,
+                feeds_loaded_rules: loaded_rules,
+                feeds_loaded_endpoints: loaded_endpoints,
             })?
         );
         return Ok(());
@@ -2638,6 +3186,41 @@ fn status_cmd(rules: Option<PathBuf>, json: bool) -> anyhow::Result<()> {
             .count(),
         vendor_domains.len()
     );
+    if let Some(n) = &rules_note {
+        println!("  {n}");
+    }
+    let declared = fcfg.as_ref().map(|c| c.feeds.len()).unwrap_or(0);
+    if declared > 0 || !on_disk.is_empty() {
+        let state = if feeds_enabled {
+            t!("已启用", "in effect")
+        } else {
+            t!("未启用", "not loaded")
+        };
+        println!("{}", t!(
+            "feeds: 声明 {declared} 个地址，缓存 {cached_rules} 条规则 / {cached_endpoints} 个端点，本次载入 {loaded_rules} 条 / {loaded_endpoints} 个端点（{state}）",
+            "feeds: {declared} URL(s) declared, {cached_rules} rule(s) / {cached_endpoints} endpoint(s) cached, \
+             {loaded_rules} rule(s) / {loaded_endpoints} endpoint(s) loaded ({state})"
+        ));
+        for m in &on_disk {
+            let a = m.shown();
+            let age = m.shown_age();
+            // A sidecar says how old the cache is; only this run's merged rows say its content is in the table.
+            // `Meta::merged` read back off disk is always false — a sidecar records a fetch, not a verdict — so
+            // the pairing travels through the ids the load recorded instead, the same way the panel's flag does.
+            let used = feed_metas
+                .iter()
+                .any(|f| f.url.trim() == m.url.trim() && f.contributed(&admitted));
+            let stale = if m.stale() {
+                stale_note(used)
+            } else {
+                String::new()
+            };
+            println!("{}", t!("  {a}：{age}{stale}", "  {a}: {age}{stale}"));
+        }
+        for n in &feed_notes {
+            println!("  {n}");
+        }
+    }
     println!(
         "never auto-actioned: {} system process name(s), {} conferencing name(s), {} install path(s)",
         config::CRITICAL.len(),
@@ -2860,7 +3443,8 @@ mod tests {
     use super::{
         age_of_secs, blockable_config, keep_match, name_instance_stands, names_addr, pinnable,
         power_override_names, power_override_reaches, rank_target, recorded_pins, recovery_hint,
-        release_rows, same_endpoint, split_pins, throttle_floor, throttle_row_owed,
+        release_rows, same_endpoint, split_pins, stale_note, status_registry, throttle_floor,
+        throttle_row_owed,
     };
     use crate::collect::sampler::ProcStat;
     use crate::config;
@@ -3377,5 +3961,160 @@ mod tests {
             "pid 7 was BELOW_NORMAL (0x4000)"
         );
         assert_eq!(recovery_hint(&tgt(9, 0x1234)), "pid 9 was other (0x1234)");
+    }
+
+    /// A cached list this run put no rows of into the table is stale and nothing more. The strong phrase
+    /// belongs to a merge: beside a run that loaded nothing it contradicts the line above it, and beside a
+    /// list whose every row lost to a local rule it reports content as in force that no verdict ever saw.
+    #[test]
+    fn a_stale_feed_names_its_age_before_it_names_a_merge() {
+        let said = |used| crate::i18n::with_lang(crate::i18n::Lang::En, || stale_note(used));
+        let (used, idle) = (said(true), said(false));
+        assert!(
+            used.contains("stale, last content still used"),
+            "a merged list did not say so: {used}"
+        );
+        assert!(
+            idle.contains("stale"),
+            "an unmerged list lost its age: {idle}"
+        );
+        assert!(
+            !idle.contains("still used"),
+            "a list this run did not merge claimed its content was in force: {idle}"
+        );
+        let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || stale_note(false));
+        assert!(
+            !zh.contains("仍按上次内容"),
+            "the Chinese line made the same claim the English one refused: {zh}"
+        );
+    }
+
+    /// `status` has to count the table a run uses, and a run uses `cfg.rules`. Building the report's registry
+    /// from the command-line flag alone left the configured file out, so a feed row answering to an id the
+    /// operator's own file holds was counted as loaded — and the per-list line called that list in effect while
+    /// the engine dropped the row and cut nothing for its endpoints.
+    #[test]
+    fn status_counts_the_table_a_run_would_use() {
+        let dir = std::env::temp_dir().join(format!("pcdn-guard-statusreg-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |id: &str| -> crate::rules::Rule {
+            serde_json::from_str(&format!(
+                r#"{{"id":"{id}","family":"Feed","kind":"node-client","exe":["theirs.exe"],
+                    "domains":["feed.example"],"tier":"observe","conf":"verified","weight":1,"note":"f"}}"#
+            ))
+            .unwrap()
+        };
+        let base = crate::rules::Registry::builtin().rules.len();
+        let mut cfg = config::Config::default();
+        let (plain, note) = status_registry(None, Some(&cfg), None);
+        assert_eq!(
+            plain.rules.len(),
+            base,
+            "a config naming no file grew the table"
+        );
+        assert!(
+            note.is_none(),
+            "nothing failed and a note appeared: {note:?}"
+        );
+        let file = dir.join("local.json");
+        std::fs::write(
+            &file,
+            r#"[{"id":"zz-status-local","family":"Local","kind":"node-client","exe":["mine.exe"],
+                 "tier":"observe","conf":"verified","weight":1,"note":"mine"}]"#,
+        )
+        .unwrap();
+        cfg.rules = Some(file.to_string_lossy().into_owned());
+        let (reg, note) = status_registry(None, Some(&cfg), None);
+        assert!(
+            note.is_none(),
+            "a readable rules file was reported as broken"
+        );
+        assert_eq!(
+            reg.rules.len(),
+            base + 1,
+            "status counted the built-ins while its config named a local table"
+        );
+        assert!(
+            reg.admits(&[row("zz-status-local")]).is_empty(),
+            "a feed row a local rule already holds was counted as loaded"
+        );
+        assert_eq!(
+            reg.admits(&[row("zz-status-new")]).len(),
+            1,
+            "the configured table dropped a row it had no reason to drop"
+        );
+        // An explicit flag still wins over the config, which is what every acting command does.
+        let flag = dir.join("flag.json");
+        std::fs::write(&flag, "[]").unwrap();
+        let (over, note) = status_registry(Some(flag), Some(&cfg), None);
+        assert!(
+            note.is_none(),
+            "an explicit empty table was called unusable"
+        );
+        assert_eq!(
+            over.rules.len(),
+            base,
+            "the configured file overrode the --rules the operator named"
+        );
+        // A configured file that cannot be read is the engine's failure, so built-in counts have to say so.
+        cfg.rules = Some(dir.to_string_lossy().into_owned());
+        let (gone, _) = status_registry(None, Some(&cfg), None);
+        assert_eq!(gone.rules.len(), base);
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            status_registry(None, Some(&cfg), None)
+                .1
+                .expect("an unreadable rules file left the report silent")
+        });
+        assert!(
+            en.contains("not the table this run would use"),
+            "the fallback was reported as the table: {en}"
+        );
+        assert!(
+            !en.contains("local.json"),
+            "the note printed a path it did not need: {en}"
+        );
+        let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || {
+            status_registry(None, Some(&cfg), None)
+                .1
+                .expect("the Chinese note was missing")
+        });
+        assert!(zh.contains("内置规则表"), "{zh}");
+        // A config that will not load is a table the run could not have built either, and the report says so.
+        let broken = "the config file C:\\x\\config.json is not usable (a comma went missing)";
+        let en = crate::i18n::with_lang(crate::i18n::Lang::En, || {
+            status_registry(None, None, Some(broken))
+                .1
+                .expect("a broken config left the report silent")
+        });
+        assert!(
+            en.contains("a comma went missing"),
+            "the note lost the reason: {en}"
+        );
+        assert!(
+            en.contains("not the table this run would use"),
+            "built-in counts after a broken config were reported as the run's: {en}"
+        );
+        let zh = crate::i18n::with_lang(crate::i18n::Lang::Zh, || {
+            status_registry(None, None, Some("配置文件不可用"))
+                .1
+                .expect("the Chinese note was missing")
+        });
+        assert!(zh.contains("内置规则表"), "{zh}");
+        // A table the operator named with their own command line is a table, config or no config.
+        let (kept, note) = status_registry(Some(file), None, Some(broken));
+        assert!(
+            note.is_none(),
+            "an explicit --rules table was called into question: {note:?}"
+        );
+        assert_eq!(kept.rules.len(), base + 1);
+        // No config file is not a failure, and must not read as one.
+        let (absent, note) = status_registry(None, None, None);
+        assert_eq!(absent.rules.len(), base);
+        assert!(
+            note.is_none(),
+            "an absent config produced a warning: {note:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

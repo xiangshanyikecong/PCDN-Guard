@@ -22,8 +22,13 @@ pub const SINK6: &str = "::";
 pub struct Report {
     /// Newly sinkholed endpoints.
     pub added: Vec<String>,
-    /// Entries refused because they are not plain hostnames (a wildcard needs the DNS layer).
+    /// Entries refused, reason appended: a wildcard needs the DNS layer, and a delivery name must
+    /// never be blackholed no matter which rule asked for it.
     pub refused: Vec<String>,
+    /// Entries taken *out* of the region by this merge. A build that protects an apex has to undo the
+    /// entry an older one wrote under it, or the refusal above is a statement about new writes only
+    /// while the vendor's pictures stay broken on this machine.
+    pub released: Vec<String>,
     /// Endpoints now in the region, including the ones already there.
     pub total: usize,
     pub backup: Option<PathBuf>,
@@ -638,7 +643,29 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
         ))
     }
     let mut report = Report::default();
-    let mut have = domains(&text);
+    // The region as it stands, minus any name this build protects. Refusing to *add* a delivery domain
+    // is not the same as leaving one that is already there: an older build, or a build with a shorter
+    // protection list, wrote the line, and the pictures are still missing today because of it.
+    let mut have: Vec<String> = Vec::new();
+    for d in domains(&text) {
+        if crate::rules::is_delivery(&d) {
+            report.released.push(d);
+        } else {
+            have.push(d);
+        }
+    }
+    // The strict reader above decides what this build is willing to write back out, and it is the wrong
+    // instrument for the other half of the question: a row an earlier build left as
+    // `0.0.0.0 img.qpic.cn # legacy` reads its last token as `old`, so `domains` never sees the name and
+    // the entry keeps starving the vendor's pictures while the run reports that nothing needed releasing.
+    // Release detection therefore uses the reader that follows a name through a comment.
+    for d in region_names(&text) {
+        if crate::rules::is_delivery(&d) && !report.released.contains(&d) {
+            report.released.push(d);
+        }
+    }
+    report.released.sort();
+    report.released.dedup();
     for d in add {
         let d = canonical(d);
         if !valid(&d) {
@@ -652,6 +679,16 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
             }
             continue;
         }
+        // Checked here rather than in the caller because this is the one door: a rule that names
+        // `img.qpic.cn`, an operator file that names it, and a future list that swallows it all
+        // arrive through the same function. hosts is machine-wide, so the app the operator is
+        // trying to keep working is the one that loses its pictures.
+        if crate::rules::is_delivery(&d) {
+            report
+                .refused
+                .push(format!("{d} (delivery domain: never sinkholed)"));
+            continue;
+        }
         if !have.contains(&d) {
             have.push(d.clone());
             report.added.push(d);
@@ -660,7 +697,7 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
     have.sort();
     have.dedup();
     report.total = have.len();
-    if report.added.is_empty() {
+    if report.added.is_empty() && report.released.is_empty() {
         if locate(&text).is_some() {
             let bak = backup_path(file);
             report.backup = bak.exists().then_some(bak);
@@ -668,7 +705,15 @@ pub fn apply(file: &Path, add: &[String]) -> anyhow::Result<Report> {
         return Ok(report);
     }
     report.backup = backup(file)?;
-    let wrote = commit(file, &text, &splice(&text, &have))?;
+    // Releasing the last entry in the region has to take the region's header out with it, the same way
+    // `remove` does: a marker block that promises endpoints and holds none is what a later run reads as
+    // "the tool's own section is empty, so it is safe to delete".
+    let next = if have.is_empty() {
+        strip(&text).unwrap_or_else(|| text.clone())
+    } else {
+        splice(&text, &have)
+    };
+    let wrote = commit(file, &text, &next)?;
     report.readonly_pending = wrote == Written::BitPending;
     flush_if_system(file);
     if report.readonly_pending {
@@ -1027,6 +1072,144 @@ mod tests {
         cleanup(&f);
     }
 
+    /// A rule can be wrong about a name and the file still cannot be: a keyword list that grows into
+    /// `qpic.cn` blackholes Tencent's pictures, and the operator reads that as a broken app rather
+    /// than a broken rule. The peer name in the same call has to survive the trip.
+    #[test]
+    fn a_delivery_name_is_refused_even_when_a_rule_asks() {
+        let f = tmp("hosts4");
+        std::fs::write(&f, stock()).unwrap();
+        let r = apply(
+            &f,
+            &[
+                "p2p.qpic.cn".into(),
+                "GTIMG.com".into(),
+                "mcdn.bilivideo.cn".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            r.added,
+            vec!["mcdn.bilivideo.cn".to_string()],
+            "the peer endpoint was refused too: {:?}",
+            r.added
+        );
+        assert_eq!(
+            r.refused.len(),
+            2,
+            "a delivery host was accepted: {:?}",
+            r.refused
+        );
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("qpic"),
+            "a delivery host reached the file: {text}"
+        );
+        assert!(
+            text.contains("mcdn.bilivideo.cn"),
+            "the cuttable name did not: {text}"
+        );
+        cleanup(&f);
+    }
+
+    /// A protection list that grows has to undo what an earlier build wrote, not just decline to add
+    /// more: the operator's pictures stay broken either way, and a refusal line beside an entry that is
+    /// still in the file describes a block that is in fact live.
+    #[test]
+    fn a_name_that_became_protected_is_taken_back_out_of_the_region() {
+        let f = tmp("hosts-released");
+        std::fs::write(&f, stock()).unwrap();
+        // A protected name cannot arrive through `apply`, so the older build's row is written directly:
+        // what is under test is the merge reading the region, not how the bytes got there.
+        let seeded = splice(
+            &std::fs::read(&f).unwrap(),
+            &["img.qpic.cn".to_string(), "mcdn.bilivideo.cn".to_string()],
+        );
+        std::fs::write(&f, &seeded).unwrap();
+        let r = apply(&f, &["peer.example.net".into()]).unwrap();
+        assert_eq!(
+            r.released,
+            vec!["img.qpic.cn".to_string()],
+            "the protected row stayed put: {:?}",
+            r.released
+        );
+        assert_eq!(r.added, vec!["peer.example.net".to_string()]);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("img.qpic.cn"),
+            "the delivery name is still sinkholed: {text}"
+        );
+        assert!(
+            text.contains("mcdn.bilivideo.cn"),
+            "a peer name was lost: {text}"
+        );
+        assert!(
+            text.contains("peer.example.net"),
+            "the new name is missing: {text}"
+        );
+        cleanup(&f);
+    }
+
+    /// A protected name on a row an older build annotated, with nothing else for the run to do. The
+    /// strict reader takes the *last* token of a line, so it reads `build` where the entry says
+    /// `img.qpic.cn`, never sees the name, and reports a region with nothing to release — while the row
+    /// keeps starving the vendor's pictures. Release detection therefore goes through the reader that
+    /// follows a name into the comment, and a release with no additions still has to commit.
+    #[test]
+    fn a_protected_row_with_a_note_behind_it_is_taken_back_too() {
+        let f = tmp("hosts-released-noted");
+        std::fs::write(&f, stock()).unwrap();
+        let legacy = format!(
+            "{BEGIN}\r\n0.0.0.0\timg.qpic.cn # written by an older build\r\n0.0.0.0\tpeer.example.net\r\n{END}\r\n"
+        );
+        std::fs::write(&f, legacy.as_bytes()).unwrap();
+        // Nothing to add: the only thing this call can do is take the protected row out.
+        let r = apply(&f, &[]).unwrap();
+        assert_eq!(
+            r.released,
+            vec!["img.qpic.cn".to_string()],
+            "a noted row was not read back as an entry: {:?}",
+            r.released
+        );
+        assert!(r.added.is_empty(), "an entry was invented: {:?}", r.added);
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            !text.contains("img.qpic.cn"),
+            "the delivery name is still sinkholed: {text}"
+        );
+        assert!(
+            text.contains("peer.example.net"),
+            "the peer row an operator wrote was lost: {text}"
+        );
+        assert_eq!(
+            domains(&std::fs::read(&f).unwrap()),
+            vec!["peer.example.net"]
+        );
+        cleanup(&f);
+    }
+
+    /// Releasing the last entry in the region leaves no empty marker block behind, which is what
+    /// `remove` does and what a later `clear` has to agree with.
+    #[test]
+    fn releasing_the_only_entry_closes_the_region() {
+        let f = tmp("hosts-release-last");
+        std::fs::write(&f, stock()).unwrap();
+        std::fs::write(
+            &f,
+            splice(&std::fs::read(&f).unwrap(), &["p.qpic.cn".to_string()]),
+        )
+        .unwrap();
+        let r = apply(&f, &[]).unwrap();
+        assert_eq!(r.released, vec!["p.qpic.cn".to_string()]);
+        assert_eq!(r.total, 0);
+        assert_eq!(
+            std::fs::read(&f).unwrap(),
+            stock(),
+            "an empty region was left in the file"
+        );
+        cleanup(&f);
+    }
+
     #[test]
     fn injection_and_junk_are_refused() {
         assert!(valid("mcdn.bilivideo.cn"));
@@ -1077,7 +1260,7 @@ mod tests {
 
     #[test]
     fn remove_takes_one_entry_and_keeps_the_rest() {
-        let f = tmp("hosts4");
+        let f = tmp("hosts-remove");
         std::fs::write(&f, stock()).unwrap();
         apply(&f, &["a.com".to_string(), "b.com".to_string()]).unwrap();
         assert_eq!(remove(&f, &["a.com".to_string()]).unwrap(), 1);

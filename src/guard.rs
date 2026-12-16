@@ -103,7 +103,7 @@ pub struct Pin {
 
 /// Why a line was emitted, so a graphical front end can colour it without re-parsing text and
 /// the CLI can keep printing plain sentences.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// The periodic status heartbeat: printed bare, without the elapsed-seconds prefix.
     Pulse,
@@ -189,6 +189,13 @@ pub struct Panel {
     pub floor_bps: f64,
     pub max_actions: usize,
     pub release_windows: u32,
+    /// Subscribed rule lists this run knows about. Present whether or not they were merged, and each one
+    /// says for itself through `merged`: a support report that showed only a rule count could not tell a
+    /// fetched name from a built-in one, which is the question the report exists to answer.
+    pub feeds: Vec<crate::rules::feed::Meta>,
+    /// The config switch, kept beside the per-list answer because the two say different things: this is
+    /// what the operator asked for, `merged` is what this run did.
+    pub feeds_on: bool,
 }
 
 impl Panel {
@@ -259,6 +266,12 @@ pub struct Engine {
     lines: Vec<Line>,
     rows: Vec<ProcRow>,
     snap: Option<Snapshot>,
+    /// The subscription lists this run knows about, from the sidecars read at start: the ones that
+    /// merged when `use_feeds` is on, otherwise every cached list. Each carries its own `merged`, so a
+    /// list that is on disk but was never declared cannot render as in effect. Copied to the panel so a
+    /// front end can answer "whose list named this endpoint, and how old is it" without touching the
+    /// disk or the network while the loop runs.
+    feed_metas: Vec<crate::rules::feed::Meta>,
 }
 
 impl Engine {
@@ -266,19 +279,66 @@ impl Engine {
         // The GUI builds its config from live panel numbers, so the window is checked here as well
         // as on the CLI paths: this is the last point before a sampler thread starts sleeping on it.
         cfg.check()?;
-        let reg = match &cfg.rules {
-            Some(p) => std::sync::Arc::new(
-                Registry::builtin()
-                    .with_file(std::path::Path::new(p))
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
+        let mut reg = match &cfg.rules {
+            // Applied to the built-ins first, in the order the operator wrote it: which of two local
+            // rules a process reaches is decided by this file, and by nothing a server sent.
+            Some(p) => Registry::builtin()
+                .with_file(std::path::Path::new(p))
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "rules {p}: {e} — the file a config names has to exist; use \"rules\": \
                              null for the built-in registry"
-                        )
-                    })?,
-            ),
-            None => std::sync::Arc::new(Registry::builtin()),
+                    )
+                })?,
+            None => Registry::builtin(),
         };
+        // Feeds go in after the local table, and a feed that cannot load is reported rather than fatal:
+        // the built-ins have to keep working when a publisher's server does not.
+        let mut feed_lines: Vec<Line> = Vec::new();
+        let feed_metas = if cfg.use_feeds && !cfg.feeds.is_empty() {
+            let (rows, mut metas, notes) = crate::rules::feed::load_all(&cfg.feeds);
+            for n in &notes {
+                feed_lines.push(Line {
+                    t: 0.0,
+                    kind: Kind::Fail,
+                    text: n.clone(),
+                });
+            }
+            // Merged once, and on failure the table is left exactly as it was: a feed whose rows clash
+            // with the built-ins (two lists naming one id) must not half-apply. A fetched row whose id
+            // one of the local rules already holds loses its place, and with it its endpoints — which is
+            // the price of the rule above, that a name from a server cannot decide what this machine's
+            // own file matches first. It is said per list rather than as one total, because a card that
+            // reads "in effect" for a list that contributed nothing describes a table the run does not have.
+            let admitted = reg.admits(&rows);
+            match reg.with_added_rows(&rows) {
+                Ok(next) => {
+                    reg = next;
+                    feed_lines.extend(admit_lists(&mut metas, &admitted));
+                }
+                Err(e) => {
+                    let e = e.to_string();
+                    feed_lines.push(Line {
+                        t: 0.0,
+                        kind: Kind::Fail,
+                        text: t!(
+                            "订阅规则与规则表冲突，已整体忽略：{e}",
+                            "the subscribed rows clashed with the table and were dropped together: {e}"
+                        ),
+                    });
+                }
+            }
+            // Reported as loaded or as dropped, either way: the panel's job is to say what the names
+            // came from, and a card that hides a list that failed to merge is how an operator ends up
+            // believing a subscription is working.
+            metas
+        } else {
+            // Not merged this run. Read the cache anyway, so the panel can tell "never fetched" from
+            // "fetched, and `use_feeds` is off" — the second one is a setting to find, the first is a
+            // command to run, and only the card distinguishes them.
+            crate::rules::feed::cached()
+        };
+        let reg = std::sync::Arc::new(reg);
         let sampler = Sampler::start()?;
         // WFP needs admin; observe and soft-limit still work without it.
         let judge = Judge::new(reg.clone());
@@ -305,9 +365,10 @@ impl Engine {
             n: 0,
             spared_run: HashMap::new(),
             last_spared: HashMap::new(),
-            lines: Vec::new(),
+            lines: feed_lines,
             rows: Vec::new(),
             snap: None,
+            feed_metas,
         })
     }
 
@@ -513,7 +574,7 @@ impl Engine {
             // whitelist protects gets no endpoint cut either: `allow` means leave it alone. And
             // neither does one they just released by hand, or "restore" would last one window.
             if sink_open && spared_by.is_none() && !held {
-                if let Some(doms) = endpoints_for(&self.reg, v) {
+                if let Some(doms) = endpoints_for(&self.reg, v, self.cfg.sinkhole_quarantine) {
                     let more = endpoints_to_cut(
                         doms,
                         &self.sunk,
@@ -1047,10 +1108,24 @@ impl Engine {
                     self.say(
                         Kind::Sink,
                         &t!(
-                            "hosts：已拒绝 {x}（通配后缀要改 DNS 层）",
-                            "hosts: refused {x} (a suffix needs the DNS layer)"
+                            "hosts：已拒绝 {x}（原因见括号）",
+                            "hosts: refused {x} (the reason is in parentheses)"
                         ),
                     );
+                }
+                for x in &r.released {
+                    let d = x.clone();
+                    self.say(
+                        Kind::Sink,
+                        &t!(
+                            "hosts：{d} 是本版本保护的分发域名，早前写下的条目已撤下",
+                            "hosts: {d} is a delivery name this build protects, so the entry written under it has been taken back out"
+                        ),
+                    );
+                    self.sunk.remove(&d);
+                    // `own_hosts` keeps the name on purpose: the ledger entry this run did not write but
+                    // has just made untrue is retired by the flush, and a set that forgot the name would
+                    // leave `state.json` reporting a sinkhole that is no longer in the file.
                 }
                 if !r.added.is_empty() {
                     let added = r.added.len();
@@ -1532,6 +1607,8 @@ impl Engine {
             floor_bps: self.cfg.min_up_bps,
             max_actions: self.cfg.max_actions,
             release_windows: self.cfg.release_windows,
+            feeds: self.feed_metas.clone(),
+            feeds_on: self.cfg.use_feeds,
         }
     }
 
@@ -1696,6 +1773,73 @@ impl Engine {
     }
 }
 
+/// Say what each subscribed list actually contributed to the table this run, and set the flag the panel
+/// renders as "in effect".
+///
+/// Split out of the merge because it is the half that can be tested without a sampler, an elevated engine
+/// or a cache directory: given the rows the registry took and the lists those rows came from, it decides
+/// which list may claim to be loaded. `merged` used to be set for every list that reached this branch,
+/// which was true while the feeds were merged ahead of the operator's file and stopped being true the
+/// moment they went behind it — a list whose only row answered to a local rule's id entered nothing, and
+/// the same run could report it in effect with the cached counts beside it. Which rows came from which list is
+/// [`crate::rules::feed::Meta::rows_from`], so a status line asking the same question is answered by the same
+/// rule rather than by a second copy of it that drifts the first time admission changes.
+fn admit_lists(
+    metas: &mut [crate::rules::feed::Meta],
+    admitted: &[&crate::rules::Rule],
+) -> Vec<Line> {
+    let mut out = Vec::new();
+    for m in metas.iter_mut() {
+        let took = m.rows_from(admitted);
+        let left: Vec<String> = m
+            .ids
+            .iter()
+            .filter(|i| !took.iter().any(|r| &r.id == *i))
+            .cloned()
+            .collect();
+        m.merged = !took.is_empty();
+        let n = took.len();
+        let e: usize = took.iter().map(|r| r.domains.len()).sum();
+        let a = m.shown();
+        let age = m.shown_age();
+        let (kind, text) = if left.is_empty() {
+            (
+                Kind::Info,
+                t!(
+                    "订阅生效：{a}，{n} 条规则 / {e} 个端点，{age}（只给名字与出处，进程匹配已去掉，处置仍看本地规则）",
+                    "feed in effect: {a}, {n} rule(s) / {e} endpoint(s), {age} (names and attribution only; \
+                     its process matchers were dropped, enforcement stays local)"
+                ),
+            )
+        } else {
+            // Named rather than counted: the fix is to rename one of the two rules, and that needs the id,
+            // not the number of rows that lost to it.
+            let d = win::trunc(&left.join(", "), 80);
+            let l = left.len();
+            if took.is_empty() {
+                (
+                    Kind::Fail,
+                    t!(
+                        "订阅未生效：{a} 的 {l} 条规则与本地规则同名，一条都没有并入：{d}",
+                        "{a} merged nothing: its {l} row(s) answer to a local rule's id: {d}"
+                    ),
+                )
+            } else {
+                (
+                    Kind::Info,
+                    t!(
+                        "订阅部分生效：{a}，并入 {n} 条规则 / {e} 个端点，另有 {l} 条与本地同名未采纳：{d}",
+                        "{a} merged part of itself: {n} rule(s) / {e} endpoint(s) in, {l} row(s) left out \
+                         for answering to a local rule's id: {d}"
+                    ),
+                )
+            }
+        };
+        out.push(Line { t: 0.0, kind, text });
+    }
+    out
+}
+
 /// Whether a live datagram cut earns the step up to a full block.
 ///
 /// The cut already closed the UDP path, so anything still moving on that endpoint has to be TCP, and
@@ -1730,14 +1874,32 @@ fn earns_block(
 
 /// The endpoints that go with the family a verdict blames. Gated on the same evidence bar as
 /// an action, because a sinkhole is the harsher lever: it affects every process on the machine
-/// and survives the run. A free function on purpose — it is called from inside the verdict loop,
-/// where the judge's mutable borrow is still live and a `&self` method would overlap it.
-fn endpoints_for<'r>(reg: &'r Registry, v: &crate::score::Verdict) -> Option<&'r [String]> {
+/// and survives the run. A quarantined family waits for `sinkhole_quarantine` on top of that bar —
+/// an unconfirmed name is not the same claim as a confirmed one, and hard-block mode alone does not
+/// upgrade a guess into a fact.
+///
+/// `v.rule` is the id of the *process* row the judge matched, so a row that names only endpoints — a
+/// built-in vendor family with no executable, or any subscribed list, which [`crate::rules::feed`]
+/// strips of matchers before it reaches the table — never appears here. Its endpoints are still real
+/// and still listed in `status`, and cutting them stays an act the operator names: one endpoint with
+/// `block --domain <name>`, or the whole family once those names are written into the local rule file,
+/// which is the layer this lookup is allowed to act on. Feeding a fetched domain list straight into the
+/// sinkhole would be exactly the authority this layer refuses, and it would be machine-wide for every
+/// process at once.
+///
+/// Free function on purpose — it is called from inside the verdict loop, where the judge's mutable
+/// borrow is still live and a `&self` method would overlap it.
+fn endpoints_for<'r>(
+    reg: &'r Registry,
+    v: &crate::score::Verdict,
+    quarantine: bool,
+) -> Option<&'r [String]> {
     if v.level < Level::Suspect {
         return None;
     }
     let id = v.rule.as_deref()?;
     reg.find(id)
+        .filter(|r| r.conf == crate::rules::Conf::Verified || quarantine)
         .filter(|r| !r.domains.is_empty())
         .map(|r| r.domains.as_slice())
 }
@@ -3571,11 +3733,11 @@ pub fn forget_host(domain: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        action_stands, adopt_rows, claim_holds, earns_block, endpoints_to_cut, finalise_row,
-        fold_row, fold_rows, handover_owned, merge_record, orphaned_by_store, owed_anywhere,
-        owes_catch_up, reconcile, recover_row, refused_all, release_sweep, released_hosts,
-        restorable_row, restore_outcome, restore_row, retires_pin, rollback_row, row_stands,
-        row_survives, settle_row, wanted, Seen,
+        action_stands, admit_lists, adopt_rows, claim_holds, earns_block, endpoints_to_cut,
+        finalise_row, fold_row, fold_rows, handover_owned, merge_record, orphaned_by_store,
+        owed_anywhere, owes_catch_up, reconcile, recover_row, refused_all, release_sweep,
+        released_hosts, restorable_row, restore_outcome, restore_row, retires_pin, rollback_row,
+        row_stands, row_survives, settle_row, wanted, Kind, Seen,
     };
     use crate::collect::procs;
     use crate::enforce::throttle;
@@ -5347,5 +5509,73 @@ mod tests {
             merge_record(stamped, written).power,
             "the union an instance owes was refused along with the one nobody inherits"
         );
+    }
+
+    /// `merged` is what the panel renders as "in effect", and since the subscribed rows go *behind* the
+    /// operator's file, a list can reach the merge and contribute nothing: every one of its rows answers
+    /// to an id this machine already holds and is dropped. Reporting that list as in effect, with the
+    /// counts its cache happens to hold, is how an operator ends up defending a name no rule carries.
+    #[test]
+    fn a_list_shadowed_by_the_local_table_is_not_reported_in_effect() {
+        use crate::rules::feed::Meta;
+        use crate::rules::{Conf, Rule, Tier};
+        let row = |id: &str, domains: &[&str]| Rule {
+            id: id.into(),
+            family: "F".into(),
+            kind: crate::rules::Kind::VendorNet,
+            exe: Vec::new(),
+            path: Vec::new(),
+            domains: domains.iter().map(|d| d.to_string()).collect(),
+            tier: Tier::Observe,
+            conf: Conf::Suspect,
+            weight: 1,
+            note: String::new(),
+        };
+        let list = |ids: &[&str]| Meta {
+            url: "https://pub.example/lists/community.json".into(),
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            rules: ids.len(),
+            endpoints: 4,
+            ..Default::default()
+        };
+        // Two feeds, and the registry took one row out of the six they offered.
+        let mut metas = vec![list(&["qykernel"]), list(&["mine-net", "vendor-x"])];
+        let rows = [row("mine-net", &["a.example", "b.example"])];
+        let admitted: Vec<&Rule> = rows.iter().collect();
+        let lines = admit_lists(&mut metas, &admitted);
+
+        assert!(
+            !metas[0].merged,
+            "a fully shadowed list claimed to be merged"
+        );
+        assert!(metas[1].merged, "a list with a row in the table is merged");
+        assert_eq!(lines.len(), 2, "one line per list, either way");
+        assert_eq!(
+            lines[0].kind,
+            Kind::Fail,
+            "nothing entered the table and the run called it information"
+        );
+        // The id is the actionable half: the fix is to rename one of the two rules.
+        assert!(
+            lines[0].text.contains("qykernel"),
+            "the shadowed row was not named: {}",
+            lines[0].text
+        );
+        assert!(
+            lines[1].text.contains("vendor-x"),
+            "the row left out of a partial merge was not named: {}",
+            lines[1].text
+        );
+        // A partial list reports what entered, not what the cache holds: two endpoints here, four there.
+        assert!(
+            lines[1].text.contains("2"),
+            "the admitted endpoint count is missing: {}",
+            lines[1].text
+        );
+        // A list that named no ids at all merged nothing, whatever its sidecar claims.
+        let mut orphan = vec![list(&[])];
+        let l = admit_lists(&mut orphan, &[]);
+        assert!(!orphan[0].merged, "an empty list reported itself in effect");
+        assert_eq!(l.len(), 1);
     }
 }

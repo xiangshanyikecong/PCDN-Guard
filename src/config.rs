@@ -152,8 +152,19 @@ pub struct Config {
     /// Sinkhole the vendor PCDN endpoints in the hosts file while hard-blocking. Needed for the
     /// players that run P2P inside their own process, where there is no helper to cut.
     pub sinkhole_domains: bool,
+    /// Also cut the quarantined endpoints: names the field has not confirmed, or whose cost is
+    /// telemetry and game patches rather than an upload. Off, because an unproven row should not be
+    /// able to break something by default.
+    pub sinkhole_quarantine: bool,
     /// JSON rule registry merged over the built-in rules.
     pub rules: Option<String>,
+    /// https URLs of subscribed rule lists, cached under `%LOCALAPPDATA%\pcdn-guard\feeds`.
+    /// Declaring one does not use it; see `use_feeds`.
+    pub feeds: Vec<String>,
+    /// Merge the cached feeds into the rule table. Off by default: a fetched list is somebody else's
+    /// text deciding what this machine can see, and it is capped to attribution and endpoints
+    /// (`rules::feed`) even when it is on — but the operator still asks for it explicitly.
+    pub use_feeds: bool,
     /// Append every decision to this file as JSON lines.
     pub log: Option<String>,
     /// Panel language. `zh` is the default; `--lang` overrides it for one run.
@@ -172,7 +183,12 @@ impl Default for Config {
             allow: Vec::new(),
             // Only ever reached from `--mode hard-block`, which is itself opt-in and needs admin.
             sinkhole_domains: true,
+            // Unlike the above, this stays off even in hard-block: it widens the blast radius of a
+            // row nobody has confirmed, which is not what "hard" was ever promised to mean.
+            sinkhole_quarantine: false,
             rules: None,
+            feeds: Vec::new(),
+            use_feeds: false,
             log: None,
             language: Lang::default(),
         }
@@ -483,7 +499,10 @@ pub const SAMPLE: &str = r#"{
   "min_up_bps": 262144.0,
   "allow": ["myapp.exe", "*steam*"],
   "sinkhole_domains": true,
+  "sinkhole_quarantine": false,
   "rules": null,
+  "feeds": [],
+  "use_feeds": false,
   "log": "decisions.log",
   "language": "zh"
 }
@@ -907,9 +926,16 @@ mod tests {
         let cfg: Config = serde_json::from_str(super::SAMPLE).unwrap();
         assert_eq!(cfg.release_windows, 3);
         assert!(cfg.sinkhole_domains);
+        // The quarantine stays closed in a fresh config: hard-block is the operator opting into
+        // force, not into every row we happen to have shipped.
+        assert!(!cfg.sinkhole_quarantine);
         // `null`, not `"rules.json"`: the sample has to start a working engine on its own, and a
         // registry path is the one key whose value is a file the operator has to create first.
         assert_eq!(cfg.rules, None);
+        // A shipped sample that subscribed to something would fetch a third party's list on a fresh
+        // install, before anybody decided that was what they wanted.
+        assert!(cfg.feeds.is_empty());
+        assert!(!cfg.use_feeds);
     }
 
     /// A config written before `language` existed still speaks Chinese — the field is defaulted,

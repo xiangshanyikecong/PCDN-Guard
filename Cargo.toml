@@ -3,6 +3,8 @@ name = "pcdn-guard"
 version = "0.1.0"
 edition = "2021"
 description = "Detect and stop PCDN clients from eating your upload bandwidth"
+# The code. The bundled vendor endpoint list in src/rules/mod.rs is derived from a CC BY-SA 4.0
+# community registry and stays under that licence: see LICENSE-data.md.
 license = "Apache-2.0"
 
 [[bin]]
@@ -32,6 +34,9 @@ serde_json = "1"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
+    # BCryptOpenAlgorithmProvider / BCryptHash: naming the bytes of a fetched rule list, so the
+    # operator can pin a version they approved. The OS provides it; no new dependency does.
+    "Win32_Security_Cryptography",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
     "Win32_System_WindowsProgramming",
